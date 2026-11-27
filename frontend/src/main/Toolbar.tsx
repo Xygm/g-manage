@@ -329,6 +329,7 @@ const sorts: { value: Sort; label: string }[] = [
   { value: "colab", label: "按剩余 Colab CU" },
   { value: "api", label: "按 API 赠金状态" },
   { value: "quota", label: "按反重力剩余额度" },
+  { value: "mail", label: "按未读邮件" },
   { value: "days", label: "按登录天数" },
   { value: "email", label: "按邮箱" },
 ];

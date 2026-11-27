@@ -822,6 +822,11 @@ export async function restoreBackup(backup: unknown) {
   return r;
 }
 
+/** 读一次这个号 Gmail 的未读邮件：后台借用这个号的浏览器登录状态读取，浏览器开着时内核会报错。 */
+export async function readMail(a: Account) {
+  replaceAccount(await api.refreshMail(a.id));
+}
+
 export async function switchClient(a: Account, target: ClientTarget) {
   if (app.get().switching) return;
   app.set({ switching: target });

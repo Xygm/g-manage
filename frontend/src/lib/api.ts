@@ -64,6 +64,7 @@ export const api = {
   exportBackup: () => request<{ path: string; count: number }>("POST", "/api/backup/export"),
   restoreBackup: (backup: unknown) => request<RestoreResult>("POST", "/api/backup/restore", backup),
   deleteAccount: (id: number, keepalive = false) => request<void>("DELETE", `/api/accounts/${id}`, undefined, keepalive),
+  refreshMail: (id: number) => request<Account>("POST", `/api/accounts/${id}/mail/refresh`),
   setTags: (id: number, tags: string[]) => request<Account>("PUT", `/api/accounts/${id}/tags`, { tags }),
   patchPerks: (id: number, patch: PerksPatch) => request<Account>("PATCH", `/api/accounts/${id}/perks`, patch),
   refreshAccountPerks: (id: number) => request<Account>("POST", `/api/accounts/${id}/perks/refresh`),

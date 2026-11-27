@@ -58,6 +58,9 @@ type Account struct {
 
 	PerksJSON string `json:"-"`        // AccountPerks 的 JSON，空 = 还没记过会员权益
 	PerksAt   int64  `json:"perks_at"` // 最近一次自动同步会员权益的时间（Unix 秒）
+
+	MailJSON string `json:"-"`       // MailInfo 的 JSON（Gmail 未读邮件），空 = 还没读过
+	MailAt   int64  `json:"mail_at"` // 最近一次读取 Gmail 的时间（Unix 秒）
 }
 
 type Settings struct {
@@ -279,6 +282,8 @@ CREATE TABLE IF NOT EXISTS settings (
 		{"service_checked_at", `INTEGER NOT NULL DEFAULT 0`},
 		{"perks_json", `TEXT NOT NULL DEFAULT ''`},
 		{"perks_at", `INTEGER NOT NULL DEFAULT 0`},
+		{"mail_json", `TEXT NOT NULL DEFAULT ''`},
+		{"mail_at", `INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if err := addColumnIfMissing(db, "accounts", c.name, c.def); err != nil {
 			db.Close()
@@ -313,16 +318,25 @@ func addColumnIfMissing(db *sql.DB, table, column, def string) error {
 
 const accountCols = `id, email, note, tags, login_date, risk_days, pwd_changed_date, proxy, profile_dir, chrome_profile, created_at,
 	refresh_token, quota_json, quota_error, quota_at, password, totp_secret, pending_password, previous_password, device_profile, switched_at,
-	service_disabled, service_error_id, appeal_at, service_checked_at, perks_json, perks_at`
+	service_disabled, service_error_id, appeal_at, service_checked_at, perks_json, perks_at, mail_json, mail_at`
 
 func scanAccount(row interface{ Scan(...any) error }) (Account, error) {
 	var a Account
 	var tagsRaw string
 	err := row.Scan(&a.ID, &a.Email, &a.Note, &tagsRaw, &a.LoginDate, &a.RiskDays, &a.PwdChangedDate, &a.Proxy, &a.ProfileDir, &a.ChromeProfile, &a.CreatedAt,
 		&a.RefreshToken, &a.QuotaJSON, &a.QuotaError, &a.QuotaAt, &a.Password, &a.TotpSecret, &a.PendingPassword, &a.PreviousPassword, &a.DeviceProfile, &a.SwitchedAt,
-		&a.ServiceDisabled, &a.ServiceErrorID, &a.AppealAt, &a.ServiceCheckedAt, &a.PerksJSON, &a.PerksAt)
+		&a.ServiceDisabled, &a.ServiceErrorID, &a.AppealAt, &a.ServiceCheckedAt, &a.PerksJSON, &a.PerksAt, &a.MailJSON, &a.MailAt)
 	a.Tags = decodeTags(tagsRaw)
 	return a, err
+}
+
+// SetMail 记录一次 Gmail 读取结果和时间。
+func (s *Store) SetMail(id int64, info MailInfo) error {
+	raw, err := json.Marshal(info)
+	if err != nil {
+		return err
+	}
+	return affectedOne(s.db.Exec(`UPDATE accounts SET mail_json = ?, mail_at = ? WHERE id = ?`, string(raw), time.Now().Unix(), id))
 }
 
 func (s *Store) ListAccounts() ([]Account, error) {

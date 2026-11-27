@@ -108,7 +108,7 @@ export const hasUrgentBilling = (a: Account, now = Date.now()) => Boolean(billin
 export const isPaidAccount = (a: Account) => isPaidTier(effectiveTier(a));
 
 export type Scope = "all" | "paid" | "billing";
-export type Sort = "smart" | "email" | "days" | "quota" | "renewal" | "flow" | "colab" | "api";
+export type Sort = "smart" | "email" | "days" | "quota" | "renewal" | "flow" | "colab" | "api" | "mail";
 
 function minQuota(a: Account): number {
   let m = 2;
@@ -127,6 +127,13 @@ function apiCreditScore(a: Account): number {
   if (p?.api_credit_claimed_month === currentMonthStr()) return 500;
   if (isPaidTier(effectiveTier(a))) return 100; // 待领排在无资格免费号前面
   return -1;
+}
+
+/** 未读邮件排序：有 Google 安全提醒的排最前，其次按未读数；没读过 / 没登录的排最后。 */
+function mailScore(a: Account): number {
+  const m = a.mail;
+  if (m?.status !== "ok") return -1;
+  return (m.items?.some((i) => i.security) ? 10_000 : 0) + m.unread;
 }
 
 /** clients 是各客户端当前登录的号，默认排序把这些号放最上面。 */
@@ -154,6 +161,8 @@ export function comparer(sort: Sort, desc: boolean, clients: readonly ClientStat
         return (x, y) => (y.perks?.colab_cu ?? -1) - (x.perks?.colab_cu ?? -1);
       case "api":
         return (x, y) => apiCreditScore(y) - apiCreditScore(x);
+      case "mail":
+        return (x, y) => mailScore(y) - mailScore(x);
       default: {
         const inUse = new Set(clients.map((c) => c.account_id));
         return (x, y) => {
