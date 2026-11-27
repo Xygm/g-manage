@@ -911,6 +911,7 @@ const importStatusText: Record<ImportResult["status"], string> = {
   updated: "已补全空着的字段",
   unchanged: "已在列表里，没有要补的",
   error: "失败",
+  skipped: "没导入",
 };
 
 export function BulkImportSheet() {
@@ -989,6 +990,7 @@ export function BulkImportSheet() {
           <p className="text-sm text-ink-2">
             新增 {count("created")} 个，补全 {count("updated")} 个，{count("unchanged")} 个没有变化
             {count("error") > 0 && <span className="text-danger">，{count("error")} 个失败</span>}
+            {count("skipped") > 0 && <span className="text-danger">，{count("skipped")} 个 Token 查不出邮箱，没导入</span>}
             {(tokenOk > 0 || tokenBad > 0) && (
               <>
                 ；Refresh Token {tokenOk} 个能用
@@ -1001,7 +1003,7 @@ export function BulkImportSheet() {
               <li key={i} className="flex items-start gap-3 rounded-[6px] px-2.5 py-1.5 text-sm">
                 <span className="min-w-0 flex-1 truncate font-medium text-ink">{r.email}</span>
                 <span className="flex shrink-0 flex-col items-end text-right text-xs">
-                  <span className={r.status === "error" ? "text-danger" : r.status === "unchanged" ? "text-ink-3" : "text-ok"}>
+                  <span className={r.status === "error" || r.status === "skipped" ? "text-danger" : r.status === "unchanged" ? "text-ink-3" : "text-ok"}>
                     {importStatusText[r.status]}
                     {r.error ? `：${r.error}` : ""}
                   </span>
@@ -1015,9 +1017,9 @@ export function BulkImportSheet() {
       ) : (
         <div className="flex flex-col gap-3">
           <p className="text-sm text-ink-2">
-            一行一个号，用 <code className="font-mono text-xs">----</code>、制表符（直接从 Excel 复制）或 <code className="font-mono text-xs">|</code> 分隔。
+            一行一个号，用 <code className="font-mono text-xs">----</code>、制表符（直接从 Excel 复制）或 <code className="font-mono text-xs">|</code> 分隔，顺序随意。
             自动认出邮箱、密码、2FA 密钥和 <code className="font-mono text-xs">1//</code> 开头的 Refresh Token，第二个邮箱记为辅助邮箱放进备注。
-            已在列表里的号只补空着的字段，不覆盖已有的。
+            只贴 Refresh Token 也行，导入时用它查出邮箱，查不出的不导入。已在列表里的号只补空着的字段，不覆盖已有的。
           </p>
           <textarea
             value={text}
@@ -1034,7 +1036,11 @@ export function BulkImportSheet() {
                   <span className="w-7 shrink-0 text-right text-2xs text-ink-3 tnum">{r.line}</span>
                   {r.item ? (
                     <>
-                      <span className="min-w-0 flex-1 truncate font-medium text-ink">{r.item.email}</span>
+                      {r.item.email ? (
+                        <span className="min-w-0 flex-1 truncate font-medium text-ink">{r.item.email}</span>
+                      ) : (
+                        <span className="min-w-0 flex-1 truncate text-ink-3">导入时用 Token 查邮箱</span>
+                      )}
                       <span className="flex shrink-0 items-center gap-1">
                         {r.item.password && <FieldChip>密码</FieldChip>}
                         {r.item.totp_secret && <FieldChip>2FA</FieldChip>}
@@ -1045,8 +1051,10 @@ export function BulkImportSheet() {
                           {r.item.note}
                         </span>
                       )}
-                      <span className={cx("w-[88px] shrink-0 text-right text-xs", existing.has(r.item.email) ? "text-warn" : "text-ok")}>
-                        {existing.has(r.item.email) ? "已有，只补空的" : "新号"}
+                      <span
+                        className={cx("w-[88px] shrink-0 text-right text-xs", !r.item.email ? "text-ink-3" : existing.has(r.item.email) ? "text-warn" : "text-ok")}
+                      >
+                        {!r.item.email ? "待确认" : existing.has(r.item.email) ? "已有，只补空的" : "新号"}
                       </span>
                     </>
                   ) : (

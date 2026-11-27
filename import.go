@@ -76,14 +76,15 @@ type importItem struct {
 
 type importResult struct {
 	Email  string `json:"email"`
-	Status string `json:"status"` // created / updated / unchanged / error
+	Status string `json:"status"` // created / updated / unchanged / error / skipped（只有 Token、换不出邮箱，没导入）
 	Error  string `json:"error,omitempty"`
 	// Token 只在这一行带了 Refresh Token 时有值：ok = 能用；bad = 不能用（原因在 TokenError）。
 	Token      string `json:"token,omitempty"`
 	TokenError string `json:"token_error,omitempty"`
 }
 
-// importAccounts 批量导入；带了 Refresh Token 的行会顺手验证它是不是这个号的、能不能查到额度。
+// importAccounts 批量导入。没写邮箱、只带 Refresh Token 的行先用 Token 查出邮箱，查不出的跳过不导入；
+// 带了 Token 的行会顺手验证它是不是这个号的、能不能查到额度。
 func (a *App) importAccounts(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Items []importItem `json:"items"`
@@ -102,18 +103,25 @@ func (a *App) importAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
 	results := make([]importResult, len(req.Items))
+	a.resolveTokenEmails(ctx, req.Items, results, st)
+
 	type tokenCheck struct {
 		idx int
 		id  int64
 	}
 	var checks []tokenCheck
 	for i, it := range req.Items {
+		res := &results[i]
+		if res.Status == "skipped" {
+			continue
+		}
 		acc := Account{
 			Email: it.Email, Note: it.Note, Password: it.Password, TotpSecret: it.TotpSecret, RefreshToken: it.RefreshToken,
 			LoginDate: today(), RiskDays: st.DefaultRiskDays,
 		}
-		res := &results[i]
 		res.Email = it.Email
 		if err := acc.normalize(); err != nil {
 			res.Status, res.Error = "error", err.Error()
@@ -131,8 +139,6 @@ func (a *App) importAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
-	defer cancel()
 	sem := make(chan struct{}, 4) // 与刷新额度同样的并发上限
 	var wg sync.WaitGroup
 	for _, c := range checks {
@@ -153,30 +159,64 @@ func (a *App) importAccounts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
+// resolveTokenEmails 给没写邮箱、只带 Refresh Token 的行用 Token 查出邮箱（走默认代理），查不出的标成 skipped。
+func (a *App) resolveTokenEmails(ctx context.Context, items []importItem, results []importResult, st Settings) {
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i := range items {
+		if items[i].Email != "" || items[i].RefreshToken == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			email, err := tokenEmail(ctx, items[i].RefreshToken, st.DefaultProxy)
+			if err != nil {
+				rt := items[i].RefreshToken
+				results[i] = importResult{Email: "Token " + rt[:min(len(rt), 10)] + "…", Status: "skipped", Error: err.Error()}
+				return
+			}
+			items[i].Email = email
+		}(i)
+	}
+	wg.Wait()
+}
+
+// tokenEmail 用 Refresh Token 换 access token，再读出它属于哪个邮箱。
+func tokenEmail(ctx context.Context, refreshToken, proxy string) (string, error) {
+	g, err := newGoogleClient(proxy)
+	if err != nil {
+		return "", err
+	}
+	tok, _, err := g.refreshAccess(ctx, refreshToken)
+	if err != nil {
+		if errors.Is(err, ErrTokenRevoked) {
+			return "", errors.New("Token 已失效")
+		}
+		var ge *googleError
+		if errors.As(err, &ge) && (strings.Contains(ge.body, "unauthorized_client") || strings.Contains(ge.body, "invalid_client")) {
+			return "", errors.New("Token 不是 Antigravity 签发的")
+		}
+		return "", fmt.Errorf("验证 Token 失败：%w", err)
+	}
+	email, err := g.userEmail(ctx, tok.AccessToken)
+	if err != nil {
+		return "", fmt.Errorf("读取 Token 所属账号失败：%w", err)
+	}
+	return email, nil
+}
+
 // checkImportedToken 确认导入的 Refresh Token 属于这个邮箱（不是就清掉，免得切号切成别的号），再查一次额度。
 func (a *App) checkImportedToken(ctx context.Context, id int64, st Settings) error {
 	acc, err := a.store.GetAccount(id)
 	if err != nil {
 		return err
 	}
-	g, err := newGoogleClient(proxyFor(acc, st))
+	email, err := tokenEmail(ctx, acc.RefreshToken, proxyFor(acc, st))
 	if err != nil {
-		return err
-	}
-	tok, _, err := g.refreshAccess(ctx, acc.RefreshToken)
-	if err != nil {
-		if errors.Is(err, ErrTokenRevoked) {
-			return errors.New("Token 已失效，需要重新授权")
-		}
-		var ge *googleError
-		if errors.As(err, &ge) && (strings.Contains(ge.body, "unauthorized_client") || strings.Contains(ge.body, "invalid_client")) {
-			return errors.New("Token 不是 Antigravity 签发的，需要在本程序里重新授权")
-		}
-		return fmt.Errorf("验证 Token 失败：%w", err)
-	}
-	email, err := g.userEmail(ctx, tok.AccessToken)
-	if err != nil {
-		return fmt.Errorf("读取 Token 所属账号失败：%w", err)
+		return fmt.Errorf("%v，需要在本程序里重新授权", err)
 	}
 	if !sameGoogleAccount(email, acc.Email) {
 		if err := a.store.SetRefreshToken(acc.ID, ""); err != nil {

@@ -143,7 +143,7 @@ export interface ImportItem {
 
 export interface ImportResult {
   email: string;
-  status: "created" | "updated" | "unchanged" | "error";
+  status: "created" | "updated" | "unchanged" | "error" | "skipped";
   error?: string;
   token?: "ok" | "bad";
   token_error?: string;

@@ -17,7 +17,8 @@ function isTotpSecret(s: string): boolean {
 
 /**
  * 智能识别整行账号文本，如「邮箱----密码----辅助邮箱----2FA----Refresh Token」或 Excel 制表符分隔，替用户分拣字段。
- * 第一个邮箱是账号本身，其余邮箱记成「辅助邮箱」放进备注。不像整行账号文本时返回 null。
+ * 第一个邮箱是账号本身，其余邮箱记成「辅助邮箱」放进备注。没有邮箱但有 Refresh Token 时照样返回（email 为空，
+ * 导入时由内核用 Token 查出邮箱）。不像整行账号文本时返回 null。
  */
 export function parseSmartLine(raw: string): ParsedLine | null {
   const s = raw.trim();
@@ -33,8 +34,8 @@ export function parseSmartLine(raw: string): ParsedLine | null {
   const parts = s.split(SEPARATOR).map((p) => p.trim()).filter(Boolean);
   if (parts.length < 2) return null;
   const emailIdx = parts.findIndex((p) => EMAIL.test(p));
-  if (emailIdx < 0) return null;
-  const out: ParsedLine = { email: parts[emailIdx].toLowerCase() };
+  if (emailIdx < 0 && !parts.some((p) => REFRESH_TOKEN.test(p))) return null;
+  const out: ParsedLine = emailIdx < 0 ? {} : { email: parts[emailIdx].toLowerCase() };
   const notes: string[] = [];
   parts.forEach((item, idx) => {
     if (idx === emailIdx) return;
@@ -54,25 +55,29 @@ export interface ImportRow {
   problem?: string; // 认不出来或重复时的原因
 }
 
-/** 把粘贴的多行文本逐行解析成导入项；只有一个邮箱的行也算（只建号不带其它字段）。同一个邮箱只取第一次出现的那行。 */
+/**
+ * 把粘贴的多行文本逐行解析成导入项。只有一个邮箱的行也算（只建号不带其它字段）；只有 Refresh Token、没有邮箱的行
+ * email 留空，导入时用 Token 查邮箱，查不出就不导入。同一个邮箱或同一个 Token 只取第一次出现的那行。
+ */
 export function parseImportText(text: string): ImportRow[] {
   const rows: ImportRow[] = [];
   const seen = new Set<string>();
   text.split(/\r?\n/).forEach((raw, i) => {
     const s = raw.trim();
     if (!s) return;
-    // 先按整行拆；拆不出来再看是不是单独一个邮箱（宽松的邮箱正则会把「邮箱----密码」整串也当成邮箱）
-    const parsed = parseSmartLine(s) ?? (EMAIL.test(s) ? { email: s.toLowerCase() } : null);
-    if (!parsed?.email) {
-      rows.push({ line: i + 1, item: null, problem: "没认出邮箱" });
+    // 先按整行拆；拆不出来再看是不是单独一个邮箱或单独一个 Token（宽松的邮箱正则会把「邮箱----密码」整串也当成邮箱）
+    const parsed = parseSmartLine(s) ?? (EMAIL.test(s) ? { email: s.toLowerCase() } : REFRESH_TOKEN.test(s) ? { refresh_token: s } : null);
+    const key = parsed?.email || parsed?.refresh_token;
+    if (!parsed || !key) {
+      rows.push({ line: i + 1, item: null, problem: "没认出邮箱，也没有 1// 开头的 Refresh Token" });
       return;
     }
-    if (seen.has(parsed.email)) {
-      rows.push({ line: i + 1, item: null, problem: `和前面的 ${parsed.email} 重复，跳过` });
+    if (seen.has(key)) {
+      rows.push({ line: i + 1, item: null, problem: parsed.email ? `和前面的 ${parsed.email} 重复，跳过` : "和前面的 Token 重复，跳过" });
       return;
     }
-    seen.add(parsed.email);
-    rows.push({ line: i + 1, item: { ...parsed, email: parsed.email } });
+    seen.add(key);
+    rows.push({ line: i + 1, item: { ...parsed, email: parsed.email ?? "" } });
   });
   return rows;
 }
