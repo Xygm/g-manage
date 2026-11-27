@@ -59,7 +59,6 @@ type AccountView struct {
 	HasPending  bool          `json:"has_pending_password"` // 有生成了但还没确认的新密码
 	Quota       *QuotaInfo    `json:"quota"`
 	Perks       *AccountPerks `json:"perks"`
-	Mail        *MailInfo     `json:"mail"`
 }
 
 func daysBetween(from, to string) int {
@@ -95,12 +94,6 @@ func (a *App) view(acc Account, now string) AccountView {
 		var p AccountPerks
 		if json.Unmarshal([]byte(acc.PerksJSON), &p) == nil && !p.isEmpty() {
 			v.Perks = &p
-		}
-	}
-	if acc.MailJSON != "" {
-		var m MailInfo
-		if json.Unmarshal([]byte(acc.MailJSON), &m) == nil {
-			v.Mail = &m
 		}
 	}
 	v.Status, v.RiskLeft = accountStatus(acc, now)
@@ -154,7 +147,6 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("PUT /api/accounts/{id}/tags", a.updateTags)
 	mux.HandleFunc("PATCH /api/accounts/{id}/perks", a.patchAccountPerks)
 	mux.HandleFunc("POST /api/accounts/{id}/perks/refresh", a.refreshOneAccountPerks)
-	mux.HandleFunc("POST /api/accounts/{id}/mail/refresh", a.refreshAccountMail)
 	mux.HandleFunc("POST /api/perks/refresh", a.refreshAllPerks)
 	mux.HandleFunc("POST /api/accounts/{id}/open", a.openAccount)
 	mux.HandleFunc("POST /api/accounts/{id}/authorize", a.authorize)

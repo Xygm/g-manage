@@ -6,7 +6,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import {
   appealAccount, app, authorize, cancelAwaitAuth, cancelPasswordChange, canSwitch, checkAccountService, CLIENTS, clientsOf, confirmPasswordChange,
-  copyPassword, copyPlain, copyTotp, deleteWithUndo, detachOneChrome, inputOf, markChanged, openTarget, openUrl, patchPerks, readMail, refreshOne,
+  copyPassword, copyPlain, copyTotp, deleteWithUndo, detachOneChrome, inputOf, markChanged, openTarget, openUrl, patchPerks, refreshOne,
   refreshPerksOne, regeneratePassword, reveal, saveAccount, setTagColor, setTags, startPasswordChange, switchClient, unlock,
 } from "../lib/app";
 import {
@@ -19,7 +19,7 @@ import { useNow } from "../lib/hooks";
 import { useStore, shallowEqual } from "../lib/store";
 import { fade, shake, spring, swap } from "../lib/motion";
 import { errText } from "../lib/toast";
-import type { Account, ClientStatus, MailItem } from "../lib/types";
+import type { Account, ClientStatus } from "../lib/types";
 import { Button, CopyButton, IconButton, Tooltip, cx, useFlash } from "../ui/button";
 import { Avatar, MiniRing, Pill, QuotaBar, TAG_HUES, TagChip, TotpDigits, TotpRing, tagHue } from "../ui/display";
 import { Collapse } from "../ui/form";
@@ -48,7 +48,6 @@ export function Inspector({ id, inDrawer }: { id: number; inDrawer?: boolean }) 
         {urgentBill && <PerksCard a={a} />}
         <StatusCard a={a} />
         <CredentialsCard a={a} />
-        <MailCard a={a} />
         <QuotaCard a={a} />
         {!urgentBill && <PerksCard a={a} />}
         <DetailsCard a={a} />
@@ -1590,157 +1589,5 @@ function DetailsCard({ a }: { a: Account }) {
         onConfirm={() => detachOneChrome(a)}
       />
     </Card>
-  );
-}
-
-/* ───────── Gmail 未读邮件 ───────── */
-
-function MailCard({ a }: { a: Account }) {
-  const now = useNow(30_000);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-  useEffect(() => setErr(""), [a.id]);
-  if (a.chrome_profile) return null; // 关联日常 Chrome 资料的号没有自带浏览器，读不了
-
-  const m = a.mail;
-  const items = m?.items ?? [];
-  const read = async () => {
-    setBusy(true);
-    setErr("");
-    try {
-      await readMail(a);
-    } catch (e) {
-      setErr(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Card>
-      <CardTitle
-        right={
-          <>
-            {m?.status === "ok" && m.unread > 0 && (
-              <Pill tone="accent" className="h-5">
-                {m.unread} 封未读
-              </Pill>
-            )}
-            {a.mail_at > 0 && (
-              <Tooltip label={fmtTime(a.mail_at)}>
-                <span className={cx("text-xs text-ink-3", busy && "breathe")}>{busy ? "正在读取" : `${fromNow(a.mail_at, now)}同步`}</span>
-              </Tooltip>
-            )}
-            <IconButton icon={RefreshCw} label="读取这个号 Gmail 的未读邮件（这个号的浏览器要先关掉）" size="xs" busy={busy} onClick={read} />
-          </>
-        }
-      >
-        Gmail 收件箱
-      </CardTitle>
-
-      <Collapse open={!!err}>
-        {err && (
-          <div className="mb-2.5 flex items-start gap-2 rounded-[6px] bg-warn-soft px-2.5 py-2 text-xs text-warn">
-            <AlertTriangle size={13} strokeWidth={2.2} className="mt-px shrink-0" />
-            <div className="min-w-0 flex-1">
-              <p>{err}</p>
-              {m?.status === "ok" && <p className="mt-0.5 text-ink-3">下面是上次（{fromNow(a.mail_at, now)}）读到的结果</p>}
-              <button type="button" onClick={() => openTarget(a, "mail")} className="mt-1 font-semibold underline-offset-2 hover:underline">
-                直接在浏览器里看 →
-              </button>
-            </div>
-          </div>
-        )}
-      </Collapse>
-
-      {!a.mail_at ? (
-        <div className="flex flex-col items-start gap-2">
-          <p className="text-sm text-ink-3">还没读取过这个号的邮件</p>
-          <Button size="sm" variant="primary" icon={Mail} busy={busy} onClick={read}>
-            读取未读邮件
-          </Button>
-          <p className="text-2xs text-ink-3">用这个号自带浏览器的登录状态读取，不用另外授权；读的时候这个号的浏览器要关着。</p>
-        </div>
-      ) : m?.status === "needs_login" ? (
-        <div className="flex flex-col items-start gap-2">
-          <p className="text-sm text-danger">这个号的浏览器还没登录 Gmail，或登录已失效</p>
-          <Button size="sm" variant="primary" onClick={() => openTarget(a, "mail")}>
-            打开浏览器去登录 →
-          </Button>
-          <p className="text-2xs text-ink-3">登录完关掉浏览器，再点右上角 ↻ 读取。</p>
-        </div>
-      ) : items.length === 0 ? (
-        <p className="flex items-center gap-1.5 text-sm text-ink-2">
-          <Check size={14} strokeWidth={2.4} className="text-ok" /> 没有未读邮件
-        </p>
-      ) : (
-        <ul className="-mx-1 flex flex-col gap-0.5">
-          {items.map((it, i) => (
-            <MailRow key={i} a={a} it={it} now={now} />
-          ))}
-        </ul>
-      )}
-
-      {a.mail_at > 0 && m?.status === "ok" && (
-        <div className="mt-2 flex items-center gap-2 border-t border-line pt-2">
-          <p className="min-w-0 flex-1 truncate text-2xs text-ink-3">
-            只显示未读邮件{m.unread > items.length ? `（共 ${m.unread} 封，这里显示最近 ${items.length} 封）` : ""} · 点一封在浏览器里打开
-          </p>
-          <Button size="xs" variant="ghost" icon={ExternalLink} onClick={() => openTarget(a, "mail")}>
-            打开 Gmail
-          </Button>
-        </div>
-      )}
-    </Card>
-  );
-}
-
-function MailRow({ a, it, now }: { a: Account; it: MailItem; now: number }) {
-  return (
-    <li>
-      <div
-        role="button"
-        tabIndex={0}
-        onClick={() => openUrl(a, it.link)}
-        onKeyDown={(e) => e.key === "Enter" && openUrl(a, it.link)}
-        className={cx(
-          "flex cursor-pointer flex-col gap-0.5 rounded-[6px] px-2 py-1.5 transition-colors duration-[120ms] hover:bg-fill",
-          it.security && "bg-danger-soft hover:bg-danger-soft",
-        )}
-      >
-        <div className="flex items-center gap-1.5">
-          <span className={cx("size-1.5 shrink-0 rounded-full", it.security ? "bg-danger-dot" : "bg-accent")} />
-          <Tooltip label={it.from_email}>
-            <span className="min-w-0 truncate text-sm font-medium text-ink">{it.from}</span>
-          </Tooltip>
-          {it.security && (
-            <Pill tone="danger" className="h-[18px] shrink-0 text-2xs">
-              安全提醒
-            </Pill>
-          )}
-          <span className="flex-1" />
-          <Tooltip label={fmtTime(it.at)}>
-            <span className="shrink-0 text-2xs text-ink-3">{fromNow(it.at, now)}</span>
-          </Tooltip>
-        </div>
-        <p className={cx("truncate pl-3 text-sm", it.security ? "text-danger" : "text-ink")}>{it.subject || "（无标题）"}</p>
-        <div className="flex items-center gap-2 pl-3">
-          <p className="min-w-0 flex-1 truncate text-xs text-ink-3">{it.snippet}</p>
-          {it.code && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                copyPlain(it.code!, `验证码 ${it.code} 已复制`);
-              }}
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] bg-ok-soft px-2 font-mono text-xs font-semibold text-ok hover:brightness-95"
-            >
-              {it.code}
-              <Copy size={11} strokeWidth={2.2} />
-            </button>
-          )}
-        </div>
-      </div>
-    </li>
   );
 }

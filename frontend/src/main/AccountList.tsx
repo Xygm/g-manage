@@ -646,34 +646,6 @@ function RowCell({
       );
     }
 
-    case "mail": {
-      const m = a.mail;
-      if (!m || m.status !== "ok") {
-        return (
-          <div style={style} className="relative shrink-0">
-            <QuietDash hint={m ? "这个号的浏览器还没登录 Gmail" : "还没读取过这个号的 Gmail"} />
-          </div>
-        );
-      }
-      const security = m.items?.filter((i) => i.security).length ?? 0;
-      return (
-        <div style={style} className="relative flex shrink-0 justify-end">
-          <Tooltip label={security ? `${m.unread} 封未读，其中 ${security} 封是 Google 安全提醒` : `${m.unread} 封未读邮件`}>
-            {security ? (
-              <span className="inline-flex h-5 items-center gap-0.5 rounded-full bg-danger-soft px-1.5 text-xs font-medium text-danger tnum">
-                <AlertTriangle size={10} strokeWidth={2.4} />
-                {m.unread}
-              </span>
-            ) : m.unread > 0 ? (
-              <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-accent px-1.5 text-xs font-medium text-accent-fg tnum">{m.unread}</span>
-            ) : (
-              <span className="block text-right text-xs text-ink-3 tnum">0</span>
-            )}
-          </Tooltip>
-        </div>
-      );
-    }
-
     case "quota": {
       if (a.has_token && a.quota && !(a.service_disabled && a.appeal_at > 0)) {
         const gp = g === null ? null : pct(g);

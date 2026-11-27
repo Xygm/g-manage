@@ -89,7 +89,6 @@ export interface Account {
   quota_error: string;
   quota_at: number;
   perks_at: number;
-  mail_at: number; // 最近一次读取 Gmail 的时间（Unix 秒），0 = 没读过
   service_disabled: boolean;
   service_error_id: string;
   appeal_at: number;
@@ -105,25 +104,6 @@ export interface Account {
   has_pending_password: boolean;
   quota: QuotaInfo | null;
   perks: AccountPerks | null;
-  mail: MailInfo | null;
-}
-
-/** Gmail 未读邮件（借用这个号浏览器的登录状态读取，只有标题和摘要）。 */
-export interface MailItem {
-  from: string;
-  from_email: string;
-  subject: string;
-  snippet: string;
-  link: string;
-  at: number;
-  security?: boolean; // Google 发来的账号安全提醒
-  code?: string; // 认出的验证码
-}
-
-export interface MailInfo {
-  status: "ok" | "needs_login";
-  unread: number;
-  items: MailItem[] | null;
 }
 
 export type ClientTarget = "agy" | "ide" | "classic";
@@ -210,7 +190,7 @@ export interface ChromeProfile {
   account_id: number;
 }
 
-export type ListColId = "tags" | "status" | "flow" | "colab" | "api" | "renewal" | "mail" | "quota" | "totp";
+export type ListColId = "tags" | "status" | "flow" | "colab" | "api" | "renewal" | "quota" | "totp";
 
 export interface UIPrefs {
   lightweight: boolean;

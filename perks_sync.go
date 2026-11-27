@@ -742,27 +742,27 @@ func collectAllPerksOnSession(ctx context.Context, cli *cdpClient, sessionID str
 	}, nil
 }
 
-// runHeadless 在这个号自带浏览器的资料目录里拉起无头 Chrome，附着到一个页面执行 fn，结束后优雅关掉浏览器。
-// 手动打开的浏览器不挂调试通道（Google 登录页会因此拒绝登录），所以浏览器开着时直接报错；
-// 运行期间用户点「打开浏览器」会抢占让路（preemptPatrol）。权益同步和读取 Gmail 共用。
-func (a *App) runHeadless(parentCtx context.Context, acc Account, st Settings, timeout time.Duration, fn func(ctx context.Context, cli *cdpClient, sessionID string) error) error {
+// syncAccountPerks 执行单个账号的自动权益同步：浏览器关着时拉起无头实例抓完优雅落盘退出。
+// 手动打开的浏览器不挂调试通道（Google 登录页会因此拒绝登录），所以开着窗口时不同步。
+func (a *App) syncAccountPerks(parentCtx context.Context, acc Account, st Settings) (Account, error) {
 	if acc.ChromeProfile != "" {
-		return errors.New("该账号仍关联日常 Chrome 资料，请先在下方资料卡点「改为自带」")
+		return acc, errors.New("该账号仍关联日常 Chrome 资料，请先在下方资料卡点「改为自带」后再自动同步")
 	}
 	chrome, err := findChrome(st.ChromePath)
 	if err != nil {
-		return err
+		return acc, err
 	}
 	dir := filepath.Clean(a.profilePath(acc))
 	if chromeRunning(dir) {
-		return errors.New("这个号的浏览器正开着，请先关掉该浏览器窗口再试")
+		return acc, errors.New("这个号的浏览器正开着，请先关掉该浏览器窗口再同步")
 	}
 
-	ctx, cancel := context.WithTimeout(parentCtx, timeout)
+	// 浏览器未开，启动受控无头实例，支持被用户点击「打开浏览器」随时抢占让路。
+	ctx, cancel := context.WithTimeout(parentCtx, 55*time.Second)
 	handle := &patrolHandle{cancel: cancel, done: make(chan struct{})}
 	if _, loaded := a.patrolJobs.LoadOrStore(dir, handle); loaded {
 		cancel()
-		return errors.New("这个号的浏览器正在后台读取数据，请稍后再试")
+		return acc, errors.New("这个号的会员权益正在同步中")
 	}
 	defer func() {
 		cancel()
@@ -773,11 +773,11 @@ func (a *App) runHeadless(parentCtx context.Context, acc Account, st Settings, t
 	unlock := a.lockBrowser(acc)
 	if chromeRunning(dir) {
 		unlock()
-		return errors.New("这个号的浏览器刚被打开，请稍后再试")
+		return acc, errors.New("这个号的浏览器刚被打开，请稍后再试")
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		unlock()
-		return err
+		return acc, err
 	}
 	_ = os.Remove(filepath.Join(dir, "DevToolsActivePort"))
 
@@ -799,7 +799,7 @@ func (a *App) runHeadless(parentCtx context.Context, acc Account, st Settings, t
 	cmd := exec.Command(chrome, args...)
 	if err := cmd.Start(); err != nil {
 		unlock()
-		return fmt.Errorf("启动后台 Chrome 失败：%w", err)
+		return acc, fmt.Errorf("启动后台 Chrome 失败：%w", err)
 	}
 	unlock() // 启动后立即释放目录锁，绝不在耗时网络采集期间阻塞其它操作
 
@@ -829,7 +829,7 @@ func (a *App) runHeadless(parentCtx context.Context, acc Account, st Settings, t
 
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
 		if ctx.Err() != nil {
-			return errors.New("已为打开浏览器让路，操作已取消")
+			return acc, errors.New("已为打开浏览器让路，同步已取消")
 		}
 		dctx, dcancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 		c, derr := dialCDPFromDir(dctx, dir)
@@ -841,7 +841,7 @@ func (a *App) runHeadless(parentCtx context.Context, acc Account, st Settings, t
 		time.Sleep(200 * time.Millisecond)
 	}
 	if cli == nil {
-		return errors.New("等待浏览器调试通道就绪超时")
+		return acc, errors.New("等待浏览器调试通道就绪超时")
 	}
 
 	var targets struct {
@@ -851,7 +851,7 @@ func (a *App) runHeadless(parentCtx context.Context, acc Account, st Settings, t
 		} `json:"targetInfos"`
 	}
 	if err := cli.call(ctx, "", "Target.getTargets", nil, &targets); err != nil {
-		return err
+		return acc, err
 	}
 	var pageTargetID string
 	for _, ti := range targets.TargetInfos {
@@ -865,7 +865,7 @@ func (a *App) runHeadless(parentCtx context.Context, acc Account, st Settings, t
 			TargetID string `json:"targetId"`
 		}
 		if err := cli.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"}, &created); err != nil {
-			return err
+			return acc, err
 		}
 		pageTargetID = created.TargetID
 	}
@@ -874,26 +874,14 @@ func (a *App) runHeadless(parentCtx context.Context, acc Account, st Settings, t
 		SessionID string `json:"sessionId"`
 	}
 	if err := cli.call(ctx, "", "Target.attachToTarget", map[string]any{"targetId": pageTargetID, "flatten": true}, &attached); err != nil {
-		return err
+		return acc, err
 	}
-	if err := fn(ctx, cli, attached.SessionID); err != nil {
-		if ctx.Err() != nil {
-			return errors.New("操作已取消或超时")
-		}
-		return err
-	}
-	return nil
-}
 
-// syncAccountPerks 执行单个账号的自动权益同步：浏览器关着时拉起无头实例抓完优雅落盘退出。
-func (a *App) syncAccountPerks(parentCtx context.Context, acc Account, st Settings) (Account, error) {
-	var mergeFn func(*AccountPerks) (bool, error)
-	err := a.runHeadless(parentCtx, acc, st, 55*time.Second, func(ctx context.Context, cli *cdpClient, sessionID string) error {
-		var err error
-		mergeFn, err = collectAllPerksOnSession(ctx, cli, sessionID, acc)
-		return err
-	})
+	mergeFn, err := collectAllPerksOnSession(ctx, cli, attached.SessionID, acc)
 	if err != nil {
+		if ctx.Err() != nil {
+			return acc, errors.New("同步已取消或超时")
+		}
 		return acc, err
 	}
 	return a.store.UpdatePerks(acc.ID, mergeFn)
