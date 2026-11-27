@@ -1,15 +1,18 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Check, ChevronDown, Copy, Fingerprint } from "lucide-react";
+import { Check, ChevronDown, Copy, Download, Fingerprint, Upload } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api } from "../lib/api";
-import { app, canSwitch, CLIENTS, copyPlain, reloadAccounts, saveAccount, saveSettings } from "../lib/app";
+import {
+  app, canSwitch, CLIENTS, copyPlain, exportBackup, importAccounts, reloadAccounts, restoreBackup, saveAccount, saveSettings, unlock,
+} from "../lib/app";
+import { parseImportText, parseSmartLine } from "../lib/lineparse";
 import { modLabel } from "../lib/bridge";
 import { todayStr } from "../lib/format";
 import { useStore } from "../lib/store";
 import { fade, spring } from "../lib/motion";
 import { setThemePref, useThemePref, type ThemePref } from "../lib/theme";
 import { errText, toast } from "../lib/toast";
-import type { AccountInput, ChromeProfile, ClientStatus, Settings } from "../lib/types";
+import type { AccountInput, ChromeProfile, ClientStatus, ImportResult, Settings } from "../lib/types";
 import { Button, Spinner, cx } from "../ui/button";
 import { Avatar } from "../ui/display";
 import { Collapse, Field, Segmented, TextInput } from "../ui/form";
@@ -19,46 +22,11 @@ import { ConfirmPop, Sheet } from "../ui/overlay";
 function fieldOf(msg: string, names: string[]): string {
   const rules: [RegExp, string][] = [
     [/邮箱/, "email"], [/首次登录|登录日期/, "login_date"], [/改密日期/, "pwd_changed_date"], [/默认风控期/, "default_risk_days"], [/风控期/, "risk_days"],
-    [/额度门槛|额度池/, "next_threshold"], [/Chrome 路径/i, "chrome_path"], [/个人资料文件夹/, "chrome_profile"], [/用户数据目录/, "profile_dir"],
+    [/额度门槛|额度池/, "next_threshold"], [/自动刷新/, "auto_refresh_minutes"], [/低额度提醒/, "low_quota_alert"],
+    [/Chrome 路径/i, "chrome_path"], [/个人资料文件夹/, "chrome_profile"], [/用户数据目录/, "profile_dir"],
     [/代理/, names.includes("default_proxy") ? "default_proxy" : "proxy"], [/2FA|密钥/i, "totp_secret"], [/Token/i, "refresh_token"], [/标签/, "tags"],
   ];
   return rules.find(([re, n]) => re.test(msg) && names.includes(n))?.[1] ?? "";
-}
-
-/** 智能识别整行账号文本（如 邮箱----密码----2FA 或 Excel 制表符分隔），替用户分拣字段。 */
-function parseSmartLine(raw: string): Partial<Pick<AccountInput, "email" | "password" | "totp_secret" | "note">> | null {
-  const s = raw.trim();
-  if (!s || (!s.includes("----") && !s.includes("——") && !s.includes("\t") && !s.includes("|") && !s.startsWith("otpauth://"))) {
-    return null;
-  }
-  if (s.startsWith("otpauth://")) {
-    try {
-      const m = decodeURIComponent(s).match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
-      return { email: m ? m[1].toLowerCase() : undefined, totp_secret: s };
-    } catch {
-      return { totp_secret: s };
-    }
-  }
-  const parts = s.split(/\s*(?:----+|--+|——+|\t|\|)\s*/).map((p) => p.trim()).filter(Boolean);
-  if (parts.length < 2) return null;
-  const emailIdx = parts.findIndex((p) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p));
-  if (emailIdx < 0) return null;
-  const email = parts[emailIdx].toLowerCase();
-  const rest = parts.filter((_, idx) => idx !== emailIdx);
-  let password = "";
-  let totp = "";
-  const notes: string[] = [];
-  for (const item of rest) {
-    const compact = item.replace(/\s+/g, "");
-    if (!totp && (item.startsWith("otpauth://") || (/^[A-Z2-7]+=*$/i.test(compact) && compact.length >= 16 && compact.length <= 64))) {
-      totp = item;
-    } else if (!password) {
-      password = item;
-    } else {
-      notes.push(item);
-    }
-  }
-  return { email, password: password || undefined, totp_secret: totp || undefined, note: notes.length ? notes.join(" · ") : undefined };
 }
 
 /* ───────── 添加 / 编辑账号 ───────── */
@@ -177,7 +145,15 @@ export function AccountSheet() {
         }}
         className="flex flex-col gap-3.5"
       >
-        <Field label="邮箱" error={e("email")} hint={!editId ? "支持直接粘贴「邮箱----密码----2FA」整行自动分拣" : undefined}>
+        {!editId && (
+          <p className="-mb-1 text-xs text-ink-3">
+            一次要加很多个？
+            <button type="button" onClick={() => app.set({ sheet: { kind: "bulk" } })} className="ml-1 font-medium text-accent hover:underline">
+              批量导入 →
+            </button>
+          </p>
+        )}
+        <Field label="邮箱" error={e("email")} hint={!editId ? "支持直接粘贴「邮箱----密码----辅助邮箱----2FA----Refresh Token」整行自动分拣" : undefined}>
           {(id) => (
             <TextInput
               id={id}
@@ -195,10 +171,12 @@ export function AccountSheet() {
                   email: parsed.email ?? prev.email,
                   password: parsed.password ?? prev.password,
                   totp_secret: parsed.totp_secret ?? prev.totp_secret,
+                  refresh_token: parsed.refresh_token ?? prev.refresh_token,
                   note: parsed.note ?? prev.note,
                 }));
+                if (parsed.refresh_token) setMore(true);
                 setErr(null);
-                const filled = [parsed.email && "邮箱", parsed.password && "密码", parsed.totp_secret && "2FA", parsed.note && "备注"].filter(Boolean);
+                const filled = [parsed.email && "邮箱", parsed.password && "密码", parsed.totp_secret && "2FA", parsed.refresh_token && "Refresh Token", parsed.note && "备注"].filter(Boolean);
                 if (filled.length > 1) toast.ok(`已自动填入${filled.join("、")}`);
               }}
               placeholder="name@gmail.com"
@@ -345,6 +323,8 @@ export function SettingsSheet() {
   const [f, setF] = useState<Settings | null>(null);
   const [riskStr, setRiskStr] = useState("7");
   const [threshStr, setThreshStr] = useState("10");
+  const [autoStr, setAutoStr] = useState("30");
+  const [alertStr, setAlertStr] = useState("20");
   const [initialJson, setInitialJson] = useState("");
   const [err, setErr] = useState<{ field: string; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -352,17 +332,25 @@ export function SettingsSheet() {
   useEffect(() => {
     if (open && settings) {
       const init = { ...settings };
+      const nums = {
+        riskStr: String(settings.default_risk_days),
+        threshStr: String(settings.next_threshold ?? 10),
+        autoStr: String(settings.auto_refresh_minutes ?? 30),
+        alertStr: String(settings.low_quota_alert ?? 20),
+      };
       setF(init);
-      setRiskStr(String(settings.default_risk_days));
-      setThreshStr(String(settings.next_threshold ?? 10));
-      setInitialJson(JSON.stringify({ ...init, riskStr: String(settings.default_risk_days), threshStr: String(settings.next_threshold ?? 10) }));
+      setRiskStr(nums.riskStr);
+      setThreshStr(nums.threshStr);
+      setAutoStr(nums.autoStr);
+      setAlertStr(nums.alertStr);
+      setInitialJson(JSON.stringify({ ...init, ...nums }));
       setErr(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   if (!f) return <Sheet open={false} onClose={() => {}} title="">{null}</Sheet>;
-  const dirty = open && initialJson !== "" && JSON.stringify({ ...f, riskStr, threshStr }) !== initialJson;
+  const dirty = open && initialJson !== "" && JSON.stringify({ ...f, riskStr, threshStr, autoStr, alertStr }) !== initialJson;
 
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => {
     setF((x) => (x ? { ...x, [k]: v } : x));
@@ -372,22 +360,38 @@ export function SettingsSheet() {
   const submit = async () => {
     const parsedRisk = riskStr.trim() === "" ? NaN : Number(riskStr);
     const parsedThresh = threshStr.trim() === "" ? NaN : Number(threshStr);
+    const parsedAuto = autoStr.trim() === "" ? NaN : Number(autoStr);
+    const parsedAlert = alertStr.trim() === "" ? NaN : Number(alertStr);
     if (!Number.isInteger(parsedRisk) || parsedRisk < 0) {
       setErr({ field: "default_risk_days", msg: "默认风控期天数请填 0 或正整数" });
+      return;
+    }
+    if (!Number.isInteger(parsedAuto) || (parsedAuto !== 0 && (parsedAuto < 5 || parsedAuto > 1440))) {
+      setErr({ field: "auto_refresh_minutes", msg: "自动刷新间隔请填 5–1440 分钟，填 0 表示不自动刷新" });
       return;
     }
     if (switchable && (!Number.isInteger(parsedThresh) || parsedThresh < 0 || parsedThresh > 99)) {
       setErr({ field: "next_threshold", msg: "额度门槛请填 0–99 之间的整数" });
       return;
     }
+    if (switchable && (!Number.isInteger(parsedAlert) || parsedAlert < 0 || parsedAlert > 99)) {
+      setErr({ field: "low_quota_alert", msg: "低额度提醒请填 0–99 之间的整数，填 0 表示不提醒" });
+      return;
+    }
     setBusy(true);
     try {
-      await saveSettings({ ...f, default_risk_days: parsedRisk, next_threshold: switchable ? parsedThresh : f.next_threshold });
+      await saveSettings({
+        ...f,
+        default_risk_days: parsedRisk,
+        auto_refresh_minutes: parsedAuto,
+        next_threshold: switchable ? parsedThresh : f.next_threshold,
+        low_quota_alert: switchable ? parsedAlert : f.low_quota_alert,
+      });
       close();
       toast.ok("设置已保存");
     } catch (e) {
       const msg = errText(e);
-      setErr({ field: fieldOf(msg, ["default_proxy", "chrome_path", "chrome_user_data", "default_risk_days", "next_threshold"]), msg });
+      setErr({ field: fieldOf(msg, ["default_proxy", "chrome_path", "chrome_user_data", "default_risk_days", "next_threshold", "auto_refresh_minutes", "low_quota_alert"]), msg });
     } finally {
       setBusy(false);
     }
@@ -453,6 +457,50 @@ export function SettingsSheet() {
             {(id) => <TextInput id={id} mono value={f.default_proxy} onChange={(x) => set("default_proxy", x.target.value)} placeholder="http://127.0.0.1:7890（空着 = 直连）" aria-invalid={!!e("default_proxy")} />}
           </Field>
         </Section>
+        <Section title="额度">
+          <Field label="后台自动刷新" error={e("auto_refresh_minutes")} hint="程序开着时按这个间隔刷新所有已授权号的额度；填 0 = 不自动刷新">
+            {(id) => (
+              <label className="flex items-center gap-1.5 whitespace-nowrap text-sm text-ink-2">
+                <span>每</span>
+                <TextInput
+                  id={id}
+                  wide={false}
+                  inputMode="numeric"
+                  value={autoStr}
+                  onChange={(x) => {
+                    setAutoStr(x.target.value.replace(/[^\d]/g, "").slice(0, 4));
+                    if (err?.field === "auto_refresh_minutes") setErr(null);
+                  }}
+                  className="h-7 w-16 px-2 text-center tnum"
+                  aria-invalid={!!e("auto_refresh_minutes")}
+                />
+                <span>分钟刷新一次</span>
+              </label>
+            )}
+          </Field>
+          {switchable && (
+            <Field label="额度快用完时提醒" error={e("low_quota_alert")} hint="客户端正在用的号，Gemini 或 Claude 任一额度低于这个比例时弹系统通知；填 0 = 不提醒">
+              {(id) => (
+                <label className="flex items-center gap-1.5 whitespace-nowrap text-sm text-ink-2">
+                  <span>低于</span>
+                  <TextInput
+                    id={id}
+                    wide={false}
+                    inputMode="numeric"
+                    value={alertStr}
+                    onChange={(x) => {
+                      setAlertStr(x.target.value.replace(/[^\d]/g, "").slice(0, 2));
+                      if (err?.field === "low_quota_alert") setErr(null);
+                    }}
+                    className="h-7 w-14 px-2 text-center tnum"
+                    aria-invalid={!!e("low_quota_alert")}
+                  />
+                  <span>% 时提醒</span>
+                </label>
+              )}
+            </Field>
+          )}
+        </Section>
         <Section title="浏览器">
           <Field label="Chrome 程序" error={e("chrome_path")} hint="空着会自动找">
             {(id) => <TextInput id={id} mono value={f.chrome_path} onChange={(x) => set("chrome_path", x.target.value)} placeholder={chromeHint} aria-invalid={!!e("chrome_path")} />}
@@ -514,6 +562,7 @@ export function SettingsSheet() {
             </Button>
           </div>
           <p className="text-xs text-ink-3">账号、密码和 2FA 都存在这个文件夹里。换电脑时整个文件夹拷走就行。</p>
+          <BackupControls />
         </Section>
       </div>
     </Sheet>
@@ -739,4 +788,280 @@ export function ImportSheet() {
       )}
     </Sheet>
   );
+}
+
+/* ───────── 备份与恢复 ───────── */
+
+function BackupControls() {
+  const canUnlock = useStore(app, (s) => s.app?.capabilities.os_unlock ?? true);
+  const unlocked = useStore(app, (s) => s.vaultUntil > Date.now() / 1000);
+  const osUser = useStore(app, (s) => s.osUser);
+  const [asking, setAsking] = useState(false);
+  const [pw, setPw] = useState("");
+  const [pwErr, setPwErr] = useState("");
+  const [busy, setBusy] = useState<"" | "export" | "restore">("");
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const doExport = async () => {
+    setBusy("export");
+    try {
+      const r = await exportBackup();
+      setAsking(false);
+      toast.ok(`已导出 ${r.count} 个号，备份文件所在的文件夹已打开`, { action: { label: "复制路径", run: () => copyPlain(r.path, "备份文件路径已复制") } });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) setAsking(true);
+      else toast.err(errText(e));
+    } finally {
+      setBusy("");
+    }
+  };
+  const confirmPw = async () => {
+    if (!pw) return;
+    setPwErr("");
+    try {
+      await unlock(pw);
+      setPw("");
+    } catch (e) {
+      setPwErr(errText(e));
+      return;
+    }
+    await doExport();
+  };
+  const onFile = async (file: File | undefined) => {
+    if (!file) return;
+    let data: unknown;
+    try {
+      data = JSON.parse(await file.text());
+    } catch {
+      toast.err("读不懂这个文件，请选本程序导出的备份（.json）");
+      return;
+    }
+    setBusy("restore");
+    try {
+      const r = await restoreBackup(data);
+      toast.ok(`恢复好了：新增 ${r.created} 个号，补全 ${r.updated} 个，${r.unchanged} 个没有变化`);
+      if (r.failed?.length) toast.err(`${r.failed.length} 个号没能恢复：${r.failed.slice(0, 3).join("；")}${r.failed.length > 3 ? "…" : ""}`);
+    } catch (e) {
+      toast.err(errText(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="secondary" icon={Download} busy={busy === "export"} disabled={!canUnlock} onClick={() => (unlocked ? doExport() : setAsking(true))}>
+          导出备份
+        </Button>
+        <Button size="sm" variant="ghost" icon={Upload} busy={busy === "restore"} onClick={() => fileRef.current?.click()}>
+          从备份恢复
+        </Button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".json,application/json"
+          className="hidden"
+          onChange={(ev) => {
+            onFile(ev.target.files?.[0]);
+            ev.target.value = "";
+          }}
+        />
+      </div>
+      <Collapse open={asking && canUnlock}>
+        <div className="flex flex-col gap-1.5 rounded-[8px] bg-fill px-3 py-2.5">
+          <p className="text-xs text-ink-2">备份里有明文密码，导出前先输入电脑{osUser ? `（${osUser}）` : ""}的登录密码。</p>
+          <div className="flex items-center gap-2">
+            <TextInput
+              type="password"
+              value={pw}
+              onChange={(x) => {
+                setPw(x.target.value);
+                setPwErr("");
+              }}
+              onKeyDown={(ev) => {
+                if (ev.key === "Enter") {
+                  ev.preventDefault();
+                  confirmPw();
+                }
+              }}
+              aria-invalid={!!pwErr}
+              className="h-7"
+            />
+            <Button size="sm" variant="primary" disabled={!pw} busy={busy === "export"} onClick={confirmPw}>
+              验证并导出
+            </Button>
+          </div>
+          {pwErr && <p className="text-xs text-danger">{pwErr}</p>}
+        </div>
+      </Collapse>
+      <p className="text-xs text-ink-3">
+        {canUnlock
+          ? "导出账号、密码、2FA、Refresh Token、设备指纹、会员权益和设置，存到数据目录的 backups 文件夹。恢复时已有的号只补空着的字段，不覆盖现有数据。"
+          : "这个系统没法验证电脑密码，不能导出含密码的备份；恢复仍可用。"}
+      </p>
+    </div>
+  );
+}
+
+/* ───────── 批量导入 ───────── */
+
+const importStatusText: Record<ImportResult["status"], string> = {
+  created: "已添加",
+  updated: "已补全空着的字段",
+  unchanged: "已在列表里，没有要补的",
+  error: "失败",
+};
+
+export function BulkImportSheet() {
+  const open = useStore(app, (s) => s.sheet?.kind === "bulk");
+  const accounts = useStore(app, (s) => s.accounts);
+  const [text, setText] = useState("");
+  const [results, setResults] = useState<ImportResult[] | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setText("");
+      setResults(null);
+    }
+  }, [open]);
+
+  const rows = useMemo(() => parseImportText(text), [text]);
+  const existing = useMemo(() => new Set(accounts.map((a) => a.email.toLowerCase())), [accounts]);
+  const items = rows.flatMap((r) => (r.item ? [r.item] : []));
+  const close = () => app.set({ sheet: null });
+  const submit = async () => {
+    setBusy(true);
+    try {
+      setResults(await importAccounts(items));
+    } catch (e) {
+      toast.err(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const count = (st: ImportResult["status"]) => results?.filter((r) => r.status === st).length ?? 0;
+  const tokenOk = results?.filter((r) => r.token === "ok").length ?? 0;
+  const tokenBad = results?.filter((r) => r.token === "bad").length ?? 0;
+
+  return (
+    <Sheet
+      open={open}
+      onClose={close}
+      dirty={!results && text.trim() !== ""}
+      title="批量导入"
+      width={720}
+      footer={
+        results ? (
+          <>
+            <div className="flex-1" />
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setResults(null);
+                setText("");
+              }}
+            >
+              继续导入
+            </Button>
+            <Button variant="primary" onClick={close}>
+              完成
+            </Button>
+          </>
+        ) : (
+          <>
+            {busy && <p className="min-w-0 flex-1 truncate text-xs text-ink-3">正在导入，并逐个验证 Refresh Token 能不能用…</p>}
+            <div className="flex-1" />
+            <Button variant="ghost" onClick={close}>
+              取消
+            </Button>
+            <Button variant="primary" busy={busy} disabled={!items.length} onClick={submit}>
+              {items.length ? `导入 ${items.length} 个` : "导入"}
+            </Button>
+          </>
+        )
+      }
+    >
+      {results ? (
+        <div className="flex flex-col gap-3">
+          <p className="text-sm text-ink-2">
+            新增 {count("created")} 个，补全 {count("updated")} 个，{count("unchanged")} 个没有变化
+            {count("error") > 0 && <span className="text-danger">，{count("error")} 个失败</span>}
+            {(tokenOk > 0 || tokenBad > 0) && (
+              <>
+                ；Refresh Token {tokenOk} 个能用
+                {tokenBad > 0 && <span className="text-danger">，{tokenBad} 个不能用（需要在列表里重新「授权」）</span>}
+              </>
+            )}
+          </p>
+          <ul className="flex flex-col gap-0.5 rounded-[10px] bg-surface-2 p-1 shadow-[inset_0_0_0_0.5px_var(--line)]">
+            {results.map((r, i) => (
+              <li key={i} className="flex items-start gap-3 rounded-[6px] px-2.5 py-1.5 text-sm">
+                <span className="min-w-0 flex-1 truncate font-medium text-ink">{r.email}</span>
+                <span className="flex shrink-0 flex-col items-end text-right text-xs">
+                  <span className={r.status === "error" ? "text-danger" : r.status === "unchanged" ? "text-ink-3" : "text-ok"}>
+                    {importStatusText[r.status]}
+                    {r.error ? `：${r.error}` : ""}
+                  </span>
+                  {r.token === "ok" && <span className="text-ok">Token 能用，额度已查到</span>}
+                  {r.token === "bad" && <span className="max-w-[360px] text-danger">{r.token_error}</span>}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-3">
+          <p className="text-sm text-ink-2">
+            一行一个号，用 <code className="font-mono text-xs">----</code>、制表符（直接从 Excel 复制）或 <code className="font-mono text-xs">|</code> 分隔。
+            自动认出邮箱、密码、2FA 密钥和 <code className="font-mono text-xs">1//</code> 开头的 Refresh Token，第二个邮箱记为辅助邮箱放进备注。
+            已在列表里的号只补空着的字段，不覆盖已有的。
+          </p>
+          <textarea
+            value={text}
+            onChange={(x) => setText(x.target.value)}
+            spellCheck={false}
+            data-autofocus
+            placeholder={"name@gmail.com----密码----辅助邮箱@outlook.com----2FA密钥----1//0xxxxxxxx\nother@gmail.com----密码"}
+            className="h-40 w-full resize-y rounded-[10px] bg-fill px-3 py-2 font-mono text-xs text-ink outline-none placeholder:text-ink-3 focus:bg-surface focus:shadow-[0_0_0_1px_var(--accent),0_0_0_4px_var(--accent-soft)]"
+          />
+          {rows.length > 0 && (
+            <ul className="flex flex-col gap-0.5 rounded-[10px] bg-surface-2 p-1 shadow-[inset_0_0_0_0.5px_var(--line)]">
+              {rows.map((r) => (
+                <li key={r.line} className="flex items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-sm">
+                  <span className="w-7 shrink-0 text-right text-2xs text-ink-3 tnum">{r.line}</span>
+                  {r.item ? (
+                    <>
+                      <span className="min-w-0 flex-1 truncate font-medium text-ink">{r.item.email}</span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        {r.item.password && <FieldChip>密码</FieldChip>}
+                        {r.item.totp_secret && <FieldChip>2FA</FieldChip>}
+                        {r.item.refresh_token && <FieldChip>Token</FieldChip>}
+                      </span>
+                      {r.item.note && (
+                        <span className="max-w-[180px] shrink truncate text-xs text-ink-3" title={r.item.note}>
+                          {r.item.note}
+                        </span>
+                      )}
+                      <span className={cx("w-[88px] shrink-0 text-right text-xs", existing.has(r.item.email) ? "text-warn" : "text-ok")}>
+                        {existing.has(r.item.email) ? "已有，只补空的" : "新号"}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="min-w-0 flex-1 truncate text-xs text-danger">{r.problem}</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
+function FieldChip({ children }: { children: React.ReactNode }) {
+  return <span className="rounded-[5px] bg-accent-soft px-1.5 py-px text-2xs font-medium text-accent">{children}</span>;
 }

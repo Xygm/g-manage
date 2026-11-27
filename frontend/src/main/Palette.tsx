@@ -1,5 +1,5 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
-import { AlertTriangle, Crown, Download, ExternalLink, KeyRound, Lock, Monitor, Moon, Plus, RefreshCw, Search, Settings2, SkipForward, Sparkles, Sun, type LucideIcon } from "lucide-react";
+import { AlertTriangle, Crown, Download, ExternalLink, KeyRound, ListPlus, Lock, Monitor, Moon, Plus, RefreshCw, Search, Settings2, SkipForward, Sparkles, Sun, type LucideIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { accountById, app, canSwitch, CLIENTS, copyPassword, copyTotp, isUnlocked, lockVault, openTarget, refreshAll, refreshPerksAll, refreshPerksOne, resetListViewAuto, select, switchNext, visibleAccounts } from "../lib/app";
@@ -52,6 +52,8 @@ export function Palette() {
     const cmds: Cmd[] = [
       { id: "add", icon: Plus, label: "添加账号", keywords: "新建 add", kbd: modLabel("N"), run: () => app.set({ sheet: { kind: "add" } }) },
       { id: "import", icon: Download, label: "从 Chrome 导入", keywords: "import 导入", run: () => app.set({ sheet: { kind: "import" } }) },
+      { id: "bulk", icon: ListPlus, label: "批量导入账号", keywords: "import bulk 批量 导入 粘贴 refresh token", run: () => app.set({ sheet: { kind: "bulk" } }) },
+      { id: "backup", icon: Settings2, label: "备份与恢复", keywords: "backup restore export 备份 导出 恢复", run: () => app.set({ sheet: { kind: "settings" } }) },
       { id: "refresh", icon: RefreshCw, label: "刷新所有额度", keywords: "quota 额度 刷新", kbd: modLabel("⇧R"), run: refreshAll },
       { id: "settings", icon: Settings2, label: "打开设置", keywords: "settings 设置 代理", kbd: modLabel(","), run: () => app.set({ sheet: { kind: "settings" } }) },
     ];

@@ -89,11 +89,14 @@ const (
 	swpNoMove     = 0x0002
 	swpShowWindow = 0x0040
 
-	nimAdd     = 0
-	nimDelete  = 2
-	nifMessage = 1
-	nifIcon    = 2
-	nifTip     = 4
+	nimAdd      = 0
+	nimModify   = 1
+	nimDelete   = 2
+	nifMessage  = 1
+	nifIcon     = 2
+	nifTip      = 4
+	nifInfo     = 0x10
+	niifWarning = 2
 
 	tpmReturnCmd   = 0x0100
 	tpmRightButton = 0x0002
@@ -569,6 +572,24 @@ func trayData() notifyIconData {
 	tip, _ := windows.UTF16FromString("谷歌账号管理")
 	copy(d.Tip[:len(d.Tip)-1], tip)
 	return d
+}
+
+// uiNotify 在托盘图标上弹一条系统通知（Windows 10/11 显示为右下角的通知横幅）。可在任意线程调用。
+func uiNotify(title, msg string) {
+	if trayHwnd.Load() == 0 {
+		log.Printf("%s：%s", title, msg)
+		return
+	}
+	d := trayData()
+	d.Flags = nifInfo
+	d.InfoFlags = niifWarning
+	t, _ := windows.UTF16FromString(title)
+	m, _ := windows.UTF16FromString(msg)
+	copy(d.InfoTitle[:len(d.InfoTitle)-1], t)
+	copy(d.Info[:len(d.Info)-1], m)
+	if call(pShellNotifyIconW, nimModify, uintptr(unsafe.Pointer(&d))) == 0 {
+		log.Printf("弹系统通知失败：%s：%s", title, msg)
+	}
 }
 
 func addTrayIcon() bool {

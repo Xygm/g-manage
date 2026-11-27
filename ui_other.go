@@ -18,3 +18,5 @@ func uiShowMain()   {}
 func uiApplyPrefs() {}
 
 func showError(msg string) { fmt.Fprintln(os.Stderr, msg) }
+
+func uiNotify(title, msg string) { log.Printf("通知：%s：%s", title, msg) }

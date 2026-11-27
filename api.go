@@ -139,6 +139,9 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /oauth/callback", a.oauthCallback)
 	mux.HandleFunc("GET /api/accounts", a.listAccounts)
 	mux.HandleFunc("POST /api/accounts", a.createAccount)
+	mux.HandleFunc("POST /api/accounts/import", a.importAccounts)
+	mux.HandleFunc("POST /api/backup/export", a.exportBackup)
+	mux.HandleFunc("POST /api/backup/restore", a.restoreBackup)
 	mux.HandleFunc("PUT /api/accounts/{id}", a.updateAccount)
 	mux.HandleFunc("DELETE /api/accounts/{id}", a.deleteAccount)
 	mux.HandleFunc("PUT /api/accounts/{id}/tags", a.updateTags)
@@ -223,7 +226,12 @@ func writeErr(w http.ResponseWriter, err error) {
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(v); err != nil {
+	return readJSONLimit(w, r, v, 1<<20)
+}
+
+// readJSONLimit 同 readJSON，但允许更大的请求体（恢复备份时整份备份一次传上来）。
+func readJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(v); err != nil {
 		return errors.New("请求格式不对：" + err.Error())
 	}
 	return nil
@@ -585,35 +593,24 @@ func (a *App) refreshAllQuota(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	var only map[int64]bool
 	if raw := r.URL.Query().Get("ids"); raw != "" {
-		only = map[int64]bool{}
+		only := map[int64]bool{}
 		for _, s := range strings.Split(raw, ",") {
 			if id, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
 				only[id] = true
 			}
 		}
+		picked := accs[:0]
+		for _, acc := range accs {
+			if only[acc.ID] {
+				picked = append(picked, acc)
+			}
+		}
+		accs = picked
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
-
-	sem := make(chan struct{}, 4) // 并发上限，避免短时间内大量请求
-	var wg sync.WaitGroup
-	for _, acc := range accs {
-		if acc.RefreshToken == "" || (only != nil && !only[acc.ID]) {
-			continue
-		}
-		wg.Add(1)
-		go func(acc Account) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if err := a.refreshQuota(ctx, acc, st); err != nil {
-				log.Printf("刷新 %s 的额度失败：%v", acc.Email, err)
-			}
-		}(acc)
-	}
-	wg.Wait()
+	a.refreshQuotas(ctx, accs, st)
 	a.writeViews(w)
 }
 
@@ -673,6 +670,14 @@ func (a *App) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if st.NextThreshold < 0 || st.NextThreshold > 99 {
 		writeErr(w, errors.New("「切下个」的额度门槛要在 0–99% 之间"))
+		return
+	}
+	if st.AutoRefreshMinutes != 0 && (st.AutoRefreshMinutes < 5 || st.AutoRefreshMinutes > 1440) {
+		writeErr(w, errors.New("自动刷新间隔要在 5–1440 分钟之间，填 0 表示不自动刷新"))
+		return
+	}
+	if st.LowQuotaAlert < 0 || st.LowQuotaAlert > 99 {
+		writeErr(w, errors.New("低额度提醒门槛要在 0–99% 之间，填 0 表示不提醒"))
 		return
 	}
 	if st.DefaultProxy, err = normalizeProxy(st.DefaultProxy); err != nil {

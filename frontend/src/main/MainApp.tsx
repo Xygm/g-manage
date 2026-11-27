@@ -16,7 +16,7 @@ import { Toolbar } from "./Toolbar";
 import { AccountList } from "./AccountList";
 import { Inspector } from "./Inspector";
 import { Palette } from "./Palette";
-import { AccountSheet, ImportSheet, SettingsSheet } from "./Sheets";
+import { AccountSheet, BulkImportSheet, ImportSheet, SettingsSheet } from "./Sheets";
 import { ChromeBanner } from "./ChromeBanner";
 
 export function MainApp() {
@@ -157,6 +157,7 @@ export function MainApp() {
       <AccountSheet />
       <SettingsSheet />
       <ImportSheet />
+      <BulkImportSheet />
       <Toaster />
     </>
   );

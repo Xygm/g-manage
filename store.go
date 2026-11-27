@@ -70,9 +70,13 @@ type Settings struct {
 	ClassicPath     string            `json:"classic_path"`         // Antigravity 经典款程序路径，空 = 自动查找
 	NextPool        string            `json:"next_pool"`            // 「切下个」看哪个额度池：any / gemini / claude
 	NextThreshold   int               `json:"next_threshold"`       // 「切下个」要求该池剩余额度至少多少 %
+	// 后台每隔多少分钟刷新一次所有已授权号的额度，0 = 不自动刷新。
+	AutoRefreshMinutes int `json:"auto_refresh_minutes"`
+	// 客户端正在用的号，任一额度池剩余低于这个 % 时弹系统通知，0 = 不提醒。
+	LowQuotaAlert int `json:"low_quota_alert"`
 }
 
-var defaultSettings = Settings{DefaultRiskDays: 7, NextPool: poolAny, NextThreshold: 10}
+var defaultSettings = Settings{DefaultRiskDays: 7, NextPool: poolAny, NextThreshold: 10, AutoRefreshMinutes: 30, LowQuotaAlert: 20}
 
 // UIPrefs 是界面与托盘小窗的偏好，和设置弹窗分开存，避免保存设置时被覆盖。
 type UIPrefs struct {
@@ -350,13 +354,17 @@ func isUniqueErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
 }
 
+// CreateAccount 新建账号。导入 / 恢复时会带上改密流程、设备指纹、会员权益、停用状态等字段，平时这些都是零值；
+// CreatedAt 为 0 时取当前时间（恢复备份时保留原值）。
 func (s *Store) CreateAccount(a *Account) error {
-	a.CreatedAt = time.Now().Unix()
+	if a.CreatedAt == 0 {
+		a.CreatedAt = time.Now().Unix()
+	}
 	res, err := s.db.Exec(`INSERT INTO accounts (email, note, tags, login_date, risk_days, pwd_changed_date, proxy, profile_dir, chrome_profile, created_at, refresh_token,
-		password, totp_secret)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		password, totp_secret, pending_password, previous_password, device_profile, perks_json, service_disabled, service_error_id, appeal_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.Email, a.Note, encodeTags(a.Tags), a.LoginDate, a.RiskDays, a.PwdChangedDate, a.Proxy, a.ProfileDir, a.ChromeProfile, a.CreatedAt, a.RefreshToken,
-		a.Password, a.TotpSecret)
+		a.Password, a.TotpSecret, a.PendingPassword, a.PreviousPassword, a.DeviceProfile, a.PerksJSON, a.ServiceDisabled, a.ServiceErrorID, a.AppealAt)
 	if isUniqueErr(err) {
 		return ErrDuplicate
 	}
@@ -365,6 +373,16 @@ func (s *Store) CreateAccount(a *Account) error {
 	}
 	a.ID, err = res.LastInsertId()
 	return err
+}
+
+// UpdateImported 写回导入 / 恢复时补上的字段（调用方已在 fillBlanks 里决定了每个字段的最终值）。
+func (s *Store) UpdateImported(a Account) error {
+	s.perksMu.Lock() // perks_json 也在这里写，和权益同步的「读出 → 合并 → 写回」互斥
+	defer s.perksMu.Unlock()
+	return affectedOne(s.db.Exec(`UPDATE accounts SET note = ?, tags = ?, pwd_changed_date = ?, proxy = ?, refresh_token = ?, password = ?, totp_secret = ?,
+		pending_password = ?, previous_password = ?, device_profile = ?, perks_json = ? WHERE id = ?`,
+		a.Note, encodeTags(a.Tags), a.PwdChangedDate, a.Proxy, a.RefreshToken, a.Password, a.TotpSecret,
+		a.PendingPassword, a.PreviousPassword, a.DeviceProfile, a.PerksJSON, a.ID))
 }
 
 // UpdateAccount 更新编辑弹窗里的字段（不动标签，标签由列表行内 SetTags 独立保存）。

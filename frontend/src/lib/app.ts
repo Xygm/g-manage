@@ -5,7 +5,7 @@ import { comparer, hasUrgentBilling, matchesFilter, matchesScope, type Filter, t
 import { matchesQuery } from "./format";
 import { createStore } from "./store";
 import { errText, toast } from "./toast";
-import type { Account, AccountInput, AppInfo, ClientStatus, ClientTarget, ListColId, OpenTarget, PerksPatch, Settings } from "./types";
+import type { Account, AccountInput, AppInfo, ClientStatus, ClientTarget, ImportItem, ListColId, OpenTarget, PerksPatch, Settings } from "./types";
 
 export type UnlockThen = "reveal" | "copy" | "pwchange" | "pwresume";
 
@@ -41,7 +41,7 @@ export interface AppState {
   flash: { id: number; at: number } | null; // 刚完成一件事的账号：浅绿闪一下
   unlockFor: { id: number; then: UnlockThen } | null;
   pwchange: { id: number; current: string; next: string } | null;
-  sheet: null | { kind: "add" } | { kind: "edit"; id: number } | { kind: "settings" } | { kind: "import" };
+  sheet: null | { kind: "add" } | { kind: "edit"; id: number } | { kind: "settings" } | { kind: "import" } | { kind: "bulk" };
   palette: boolean;
   bannerDismissed: boolean;
 }
@@ -180,9 +180,19 @@ export async function loadAll() {
     scheduleVault();
     if (info.capabilities.switch_clients) loadClients();
     loadTotp();
+    startBackgroundSync();
   } catch (e) {
     app.set({ loaded: true, loadError: errText(e) });
   }
+}
+
+let syncTimer: ReturnType<typeof setInterval> | undefined;
+/** 内核会按设置定时刷新额度：界面每分钟静默拉一次账号列表，让后台刷新的结果自己显示出来。 */
+function startBackgroundSync() {
+  if (syncTimer) return;
+  syncTimer = setInterval(() => {
+    if (document.visibilityState === "visible") reloadAccountsQuiet();
+  }, 60_000);
 }
 
 export function setListView(next: ListViewPrefs) {
@@ -785,6 +795,31 @@ export async function saveAccount(input: AccountInput, id?: number): Promise<Acc
 export async function saveSettings(st: Settings) {
   const saved = await api.saveSettings(st);
   app.set({ settings: saved });
+}
+
+/** 批量导入：返回每一行的结果，并把列表换成导入后的最新数据。 */
+export async function importAccounts(items: ImportItem[]) {
+  const r = await api.importAccounts(items);
+  await reloadAccounts();
+  return r.results;
+}
+
+/** 导出备份（需要已验证电脑密码）。返回写好的文件路径和账号数。 */
+export async function exportBackup() {
+  try {
+    return await api.exportBackup();
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) setVault(0);
+    throw e;
+  }
+}
+
+/** 从备份文件恢复：已有的号只补空着的字段。 */
+export async function restoreBackup(backup: unknown) {
+  const r = await api.restoreBackup(backup);
+  const [st] = await Promise.all([api.settings(), reloadAccounts()]);
+  app.set({ settings: st.settings });
+  return r;
 }
 
 export async function switchClient(a: Account, target: ClientTarget) {

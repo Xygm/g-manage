@@ -128,6 +128,32 @@ export interface Settings {
   classic_path: string;
   next_pool: "any" | "gemini" | "claude";
   next_threshold: number;
+  auto_refresh_minutes: number; // 后台每隔多少分钟刷新一次额度，0 = 不自动刷新
+  low_quota_alert: number; // 客户端正在用的号低于这个 % 时弹系统通知，0 = 不提醒
+}
+
+/** 批量导入的一行（整行文本解析后的结果）。 */
+export interface ImportItem {
+  email: string;
+  password?: string;
+  totp_secret?: string;
+  refresh_token?: string;
+  note?: string;
+}
+
+export interface ImportResult {
+  email: string;
+  status: "created" | "updated" | "unchanged" | "error";
+  error?: string;
+  token?: "ok" | "bad";
+  token_error?: string;
+}
+
+export interface RestoreResult {
+  created: number;
+  updated: number;
+  unchanged: number;
+  failed: string[] | null;
 }
 
 export interface SettingsResponse {

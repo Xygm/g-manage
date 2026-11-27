@@ -70,6 +70,7 @@ func main() {
 		}
 	}()
 	go app.monitorServiceLogs()
+	go app.autoRefreshLoop()
 	log.Printf("已启动，数据目录：%s", dir)
 
 	runUI("http://"+*listenAddr+"/", dir, func() UIPrefs {

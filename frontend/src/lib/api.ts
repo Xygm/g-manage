@@ -1,6 +1,6 @@
 import type {
-  Account, AccountInput, AppInfo, ChromeProfile, ClientStatus, ClientTarget, OpenTarget, PerksPatch,
-  ServiceCheckResponse, Settings, SettingsResponse, SwitchResult, TotpResponse, UIPrefs,
+  Account, AccountInput, AppInfo, ChromeProfile, ClientStatus, ClientTarget, ImportItem, ImportResult, OpenTarget, PerksPatch,
+  RestoreResult, ServiceCheckResponse, Settings, SettingsResponse, SwitchResult, TotpResponse, UIPrefs,
 } from "./types";
 
 export class ApiError extends Error {
@@ -60,6 +60,9 @@ export const api = {
   accounts: () => request<Account[]>("GET", "/api/accounts"),
   createAccount: (b: AccountInput) => request<Account>("POST", "/api/accounts", b),
   updateAccount: (id: number, b: AccountInput) => request<Account>("PUT", `/api/accounts/${id}`, b),
+  importAccounts: (items: ImportItem[]) => request<{ results: ImportResult[] }>("POST", "/api/accounts/import", { items }),
+  exportBackup: () => request<{ path: string; count: number }>("POST", "/api/backup/export"),
+  restoreBackup: (backup: unknown) => request<RestoreResult>("POST", "/api/backup/restore", backup),
   deleteAccount: (id: number, keepalive = false) => request<void>("DELETE", `/api/accounts/${id}`, undefined, keepalive),
   setTags: (id: number, tags: string[]) => request<Account>("PUT", `/api/accounts/${id}/tags`, { tags }),
   patchPerks: (id: number, patch: PerksPatch) => request<Account>("PATCH", `/api/accounts/${id}/perks`, patch),

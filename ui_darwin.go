@@ -27,6 +27,7 @@ import "C"
 import (
 	"log"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"unsafe"
@@ -66,6 +67,15 @@ func uiShowMain() { C.gamShowMainAsync() }
 
 // uiApplyPrefs 可在任意线程调用：小窗偏好改了，让主线程重新读取并生效。
 func uiApplyPrefs() { C.gamApplyPrefsAsync() }
+
+// uiNotify 用 osascript 弹一条通知中心通知。可在任意线程调用。
+func uiNotify(title, msg string) {
+	esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	script := `display notification "` + esc.Replace(msg) + `" with title "` + esc.Replace(title) + `"`
+	if err := exec.Command("osascript", "-e", script).Run(); err != nil {
+		log.Printf("弹系统通知失败：%v（%s：%s）", err, title, msg)
+	}
+}
 
 func showError(msg string) {
 	if os.Getenv("GAM_HEADLESS") == "1" {
