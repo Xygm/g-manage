@@ -176,23 +176,29 @@ function ListHeader({
       </div>
       {cols.map((c) => {
         const active = !!c.sortKey && sort === c.sortKey && c.sortKey !== "smart";
-        const right = c.align === "right";
+        // 额度列内容是「进度条 + 百分比」两格，表头居中横跨两格，不只标在百分比上
+        const center = c.id === "quota";
+        const right = c.align === "right" && !center;
         if (!c.sortKey) {
           return (
-            <div key={c.id} style={{ width: c.width }} className={cx("shrink-0", right && "text-right")}>
+            <div key={c.id} style={{ width: c.width }} className={cx("shrink-0", right && "text-right", center && "text-center")}>
               {c.shortLabel}
             </div>
           );
         }
         return (
-          <div key={c.id} style={{ width: c.width }} className={cx("flex shrink-0 items-center", right ? "justify-end" : "justify-start")}>
+          <div
+            key={c.id}
+            style={{ width: c.width }}
+            className={cx("flex shrink-0 items-center", center ? "justify-center" : right ? "justify-end" : "justify-start")}
+          >
             <button
               type="button"
               title={`点击按「${c.label}」排序`}
               onClick={() => toggleSortBy(c.sortKey!)}
               className={cx(
                 "inline-flex h-5 items-center gap-0.5 rounded-[5px] px-1 transition-colors duration-[100ms] hover:bg-fill/80 hover:text-ink-2",
-                right ? "-mr-1" : "-ml-1",
+                right ? "-mr-1" : center ? "" : "-ml-1",
                 active && "font-semibold text-accent hover:text-accent",
               )}
             >
@@ -388,11 +394,24 @@ const Row = memo(function Row({
   );
 });
 
-/* ───────── 固定列宽单元格：像素级同轴对齐 + 三级静默空值 ───────── */
+/* ───────── 固定列宽单元格：像素级同轴对齐，空值统一显示 — ───────── */
 
-function QuietDash({ paid, hint }: { paid?: boolean; hint?: string }) {
-  const dash = <span className={cx("block select-none text-right text-xs", paid ? "text-ink-3/65" : "text-ink-3/30")}>—</span>;
+function QuietDash({ hint }: { hint?: string }) {
+  const dash = <span className="block select-none text-right text-xs text-ink-3/45">—</span>;
   return hint ? <Tooltip label={hint}>{dash}</Tooltip> : dash;
+}
+
+/**
+ * 额度列每一行都分成同样的两格：左格 32px 放图形（进度条 / 警告图标），右格 28px 放文字（百分比 / 异常 / —），
+ * 不同状态的行因此共用同一条左右边线，不会一行一个起点。
+ */
+function QuotaSlots({ left, right, rightCls }: { left?: React.ReactNode; right: React.ReactNode; rightCls?: string }) {
+  return (
+    <span className="flex items-center justify-end gap-1">
+      <span className="flex w-[32px] shrink-0 flex-col gap-[3px]">{left}</span>
+      <span className={cx("w-[28px] shrink-0 text-right text-xs tnum", rightCls)}>{right}</span>
+    </span>
+  );
 }
 
 function PerksShimmer() {
@@ -507,7 +526,7 @@ function RowCell({
       }
       return (
         <div style={style} className="relative shrink-0">
-          <QuietDash paid={paid} hint={paid ? "会员号尚未同步 Flow 积分，可在右侧卡片点 ↻ 读取" : undefined} />
+          <QuietDash hint={paid ? "会员号尚未同步 Flow 积分，可在右侧卡片点 ↻ 读取" : undefined} />
         </div>
       );
     }
@@ -522,12 +541,12 @@ function RowCell({
       }
       if (p?.colab_cu !== undefined) {
         const gpuTip = p.colab_gpus?.length ? ` · 可用 ${p.colab_gpus.slice(0, 4).join(" / ")}` : "";
+        // 列宽有限，整数显示（1,000 / 2,495）不带单位；精确值和单位在悬停提示里
         return (
           <div style={style} className="relative shrink-0">
-            <Tooltip label={`Colab 剩余 ${p.colab_cu} 计算单元${gpuTip}`}>
-              <span className={cx("flex items-baseline justify-end gap-0.5 text-sm font-medium tnum", p.colab_cu > 0 ? "text-ink" : "text-ink-3")}>
-                <span>{fmtCompactNum(p.colab_cu)}</span>
-                <span className="text-2xs font-normal text-ink-3">CU</span>
+            <Tooltip label={`Colab 剩余 ${p.colab_cu} 计算单元（CU）${gpuTip}`}>
+              <span className={cx("block text-right text-sm font-medium tnum", p.colab_cu > 0 ? "text-ink" : "text-ink-3")}>
+                {fmtCompactNum(Math.round(p.colab_cu))}
               </span>
             </Tooltip>
           </div>
@@ -535,7 +554,7 @@ function RowCell({
       }
       return (
         <div style={style} className="relative shrink-0">
-          <QuietDash paid={paid} hint={paid ? "会员号尚未同步 Colab 算力" : undefined} />
+          <QuietDash hint={paid ? "会员号尚未同步 Colab 算力" : undefined} />
         </div>
       );
     }
@@ -622,58 +641,49 @@ function RowCell({
       }
       return (
         <div style={style} className="relative shrink-0">
-          <QuietDash paid={paid} hint={paid ? "尚未记录订阅到期或扣费日" : undefined} />
+          <QuietDash hint={paid ? "尚未记录订阅到期或扣费日" : undefined} />
         </div>
       );
     }
 
     case "quota": {
-      if (a.service_disabled && a.appeal_at > 0) {
-        return (
-          <div style={style} className="relative shrink-0">
-            <QuietDash />
-          </div>
-        );
-      }
-      if (a.has_token && a.quota) {
+      if (a.has_token && a.quota && !(a.service_disabled && a.appeal_at > 0)) {
         const gp = g === null ? null : pct(g);
         const cp = c === null ? null : pct(c);
         const minP = gp !== null && cp !== null ? Math.min(gp, cp) : gp ?? cp;
         return (
-          <div style={style} className="relative shrink-0">
+          <div style={style} className={cx("relative shrink-0", qerr && "opacity-50")}>
             <Tooltip label={`Gemini ${gp === null ? "—" : gp + "%"} · Claude / GPT ${cp === null ? "—" : cp + "%"}（右侧显示较低池百分比）`}>
-              <span className={cx("flex items-center justify-end gap-1", qerr && "opacity-50")}>
-                <span className="flex w-[32px] shrink-0 flex-col gap-[3px]">
-                  <QuotaBar fraction={g} thin label="Gemini 剩余" />
-                  <QuotaBar fraction={c} thin label="Claude 剩余" className="[--bar-ok:var(--violet)]" />
-                </span>
-                <span
-                  className={cx(
-                    "w-[28px] shrink-0 text-right text-xs font-medium tnum",
-                    minP === null ? "text-ink-3" : minP <= 0 ? "text-danger" : minP < 20 ? "text-warn" : "text-ink-2",
-                  )}
-                >
-                  {minP === null ? "—" : `${minP}%`}
-                </span>
-              </span>
+              <QuotaSlots
+                left={
+                  <>
+                    <QuotaBar fraction={g} thin label="Gemini 剩余" />
+                    <QuotaBar fraction={c} thin label="Claude 剩余" className="[--bar-ok:var(--violet)]" />
+                  </>
+                }
+                right={minP === null ? "—" : `${minP}%`}
+                rightCls={cx("font-medium", minP === null ? "text-ink-3" : minP <= 0 ? "text-danger" : minP < 20 ? "text-warn" : "text-ink-2")}
+              />
             </Tooltip>
           </div>
         );
       }
-      if (qerr && !qerr.revoked) {
+      if (qerr && !qerr.revoked && !(a.service_disabled && a.appeal_at > 0)) {
         return (
-          <div style={style} className="relative flex shrink-0 justify-end">
+          <div style={style} className="relative shrink-0">
             <Tooltip label={qerr.text}>
-              <span className="inline-flex items-center gap-1 text-xs text-danger">
-                <AlertTriangle size={11} strokeWidth={2.1} /> 异常
-              </span>
+              <QuotaSlots
+                left={<AlertTriangle size={11} strokeWidth={2.1} className="self-end text-danger" />}
+                right="异常"
+                rightCls="text-danger"
+              />
             </Tooltip>
           </div>
         );
       }
       return (
         <div style={style} className="relative shrink-0">
-          <QuietDash />
+          <QuotaSlots right="—" rightCls="select-none text-ink-3/45" />
         </div>
       );
     }
@@ -681,7 +691,8 @@ function RowCell({
     case "totp":
       return (
         <div style={style} className="relative flex shrink-0 justify-end">
-          {a.has_totp && <TotpButton a={a} />}
+          {/* 空值的 — 与验证码按钮内文字右缘对齐（按钮有 4px 内边距） */}
+          {a.has_totp ? <TotpButton a={a} /> : <span className="pr-1"><QuietDash /></span>}
         </div>
       );
   }
