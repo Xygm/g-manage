@@ -1,12 +1,12 @@
 import { AnimatePresence, motion } from "motion/react";
-import { AlertTriangle, ArrowDownUp, Check, Crown, Search, SlidersHorizontal, Sparkles, Tag, X } from "lucide-react";
+import { AlertTriangle, ArrowDownUp, Check, Search, SlidersHorizontal, Sparkles, Tag, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { app, resetListViewAuto, select, setListView, toggleListCol, visibleAccounts } from "../lib/app";
 import { countColumnData, desiredColumns, LIST_COLUMNS } from "../lib/columns";
-import { accountNeedsAuth, accountNeedsPassword, hasUrgentBilling, healthOf, isPaidAccount, type Filter, type Sort } from "../lib/health";
+import { accountNeedsAuth, accountNeedsPassword, hasUrgentBilling, healthOf, tierGroupOf, type Filter, type Scope, type Sort, type TierGroup } from "../lib/health";
 import { useStore, shallowEqual } from "../lib/store";
 import { fade, spring } from "../lib/motion";
-import { IconButton, Kbd, Tooltip, cx } from "../ui/button";
+import { IconButton, Kbd, cx } from "../ui/button";
 import { TagChip, tagHue } from "../ui/display";
 import { Segmented, Switch, type SegItem } from "../ui/form";
 import { Menu, Popover } from "../ui/overlay";
@@ -15,7 +15,7 @@ export function Toolbar() {
   const counts = useStore(
     app,
     (s) => {
-      const c = { all: 0, disabled: 0, password: 0, auth: 0, risk: 0, changed: 0, billing: 0, paid: 0 };
+      const c = { all: 0, disabled: 0, password: 0, auth: 0, risk: 0, changed: 0, billing: 0, ultra: 0, pro: 0, free: 0 };
       for (const a of visibleAccounts(s)) {
         const h = healthOf(a);
         c.all++;
@@ -25,7 +25,8 @@ export function Toolbar() {
         if (h === "risk") c.risk++;
         if (h === "changed") c.changed++;
         if (hasUrgentBilling(a)) c.billing++;
-        if (isPaidAccount(a)) c.paid++;
+        const g = tierGroupOf(a);
+        if (g) c[g]++;
       }
       return c;
     },
@@ -60,6 +61,13 @@ export function Toolbar() {
     { value: "risk", label: "风控中", count: counts.risk, title: "还在风控期内的号" },
     { value: "changed", label: "已改密", count: counts.changed },
   ];
+  // 订阅档位快速筛选：只列出有号的档位（正在看的那档即使清零也保留，方便点回「全部」）。
+  const tierItems: SegItem<Scope>[] = [
+    { value: "all", label: "全部档位" },
+    ...(["ultra", "pro", "free"] as TierGroup[])
+      .filter((g) => counts[g] > 0 || scope === g)
+      .map((g) => ({ value: g, label: g === "ultra" ? "Ultra" : g === "pro" ? "Pro" : "Free", count: counts[g] })),
+  ];
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-1.5 pt-0.5">
       <div
@@ -90,16 +98,8 @@ export function Toolbar() {
             </motion.button>
           )}
         </AnimatePresence>
-        {(counts.paid > 0 || scope === "paid") && (
-          <Tooltip label={scope === "paid" ? `正在只看 Pro / Ultra（共 ${counts.paid} 个），再点恢复全部` : `只看 Pro / Ultra 会员号（${counts.paid} 个）`}>
-            <IconButton
-              icon={Crown}
-              label="只看 Pro / Ultra 会员号"
-              active={scope === "paid"}
-              onClick={() => app.set({ scope: scope === "paid" ? "all" : "paid" })}
-              className={cx(scope === "paid" && "!text-violet")}
-            />
-          </Tooltip>
+        {tierItems.length > 1 && (
+          <Segmented id="tier" size="sm" items={tierItems} value={scope === "billing" ? "all" : scope} onChange={(v) => app.set({ scope: v })} />
         )}
         <TagFilter />
         <ColumnsMenu />

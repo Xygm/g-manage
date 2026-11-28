@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { accountById, app, canSwitch, CLIENTS, copyPassword, copyTotp, isUnlocked, lockVault, openTarget, refreshAll, refreshPerksAll, refreshPerksOne, resetListViewAuto, select, switchNext, visibleAccounts } from "../lib/app";
 import { fuzzyScore } from "../lib/format";
-import { hasUrgentBilling, healthLabel, healthOf, isPaidAccount } from "../lib/health";
+import { hasUrgentBilling, healthLabel, healthOf, isPaidAccount, tierGroupOf } from "../lib/health";
 import { modLabel } from "../lib/bridge";
 import { useStore } from "../lib/store";
 import { fade, spring } from "../lib/motion";
@@ -74,8 +74,10 @@ export function Palette() {
     if (accounts.some((x) => hasUrgentBilling(x))) {
       cmds.push({ id: "f-bill", icon: AlertTriangle, label: "只看待退订 / 即将扣费的号", keywords: "筛选 待退订 扣费 自动续费 防反撸 billing", run: () => app.set({ filter: "all", scope: "billing", tag: "", query: "" }) });
     }
-    if (accounts.some((x) => isPaidAccount(x))) {
-      cmds.push({ id: "f-paid", icon: Crown, label: "只看 Pro / Ultra 会员号", keywords: "筛选 会员 pro ultra paid", run: () => app.set({ filter: "all", scope: "paid", tag: "", query: "" }) });
+    for (const [g, name] of [["ultra", "Ultra"], ["pro", "Pro"], ["free", "Free"]] as const) {
+      if (accounts.some((x) => tierGroupOf(x) === g)) {
+        cmds.push({ id: `f-${g}`, icon: Crown, label: `只看 ${name} 号`, keywords: `筛选 档位 会员 ${g} ${name}`, run: () => app.set({ filter: "all", scope: g, tag: "", query: "" }) });
+      }
     }
     cmds.push(
       { id: "f-dis", icon: AlertTriangle, label: "只看服务停用的号", keywords: "筛选 停用 封号 申诉 disabled", run: () => app.set({ filter: "disabled", scope: "all", tag: "", query: "" }) },

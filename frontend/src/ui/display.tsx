@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { memo, useEffect, useState } from "react";
 import { fade, spring } from "../lib/motion";
-import { isPaidTier, isUltraTier, level, pct, tierLabel } from "../lib/format";
+import { isUltraTier, level, pct, tierLabel } from "../lib/format";
 import { cx } from "./button";
 
 /* ───────── 数字滚动（计数、天数）：只滚变化的那一位，等宽不跳 ───────── */
@@ -214,17 +214,19 @@ export function Avatar({ src, email, size = 28, className }: { src?: string; ema
   );
 }
 
-/** 会员档位微徽标：带表面衬底与 0.5px 内描边，在浅蓝选中行上依然边界分明不融化。 */
+/** 档位微徽标：带表面衬底与 0.5px 内描边，在浅蓝选中行上依然边界分明不融化。Ultra 紫、Pro 蓝，Free 等其它档位灰。 */
 export function TierBadge({ tier, className }: { tier: string; className?: string }) {
-  if (!isPaidTier(tier)) return null;
-  const ultra = isUltraTier(tier);
+  if (!tier) return null;
+  const t = tier.toUpperCase();
   return (
     <span
       className={cx(
         "inline-flex h-[17px] shrink-0 items-center rounded-[5px] px-1 text-2xs font-semibold leading-none tracking-[0.01em]",
-        ultra
+        isUltraTier(t)
           ? "bg-[linear-gradient(180deg,color-mix(in_srgb,var(--violet)_16%,var(--surface)),color-mix(in_srgb,var(--violet)_9%,var(--surface)))] text-violet shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--violet)_32%,transparent)]"
-          : "bg-[color-mix(in_srgb,var(--accent)_11%,var(--surface))] text-accent shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--accent)_30%,transparent)]",
+          : t === "PRO"
+            ? "bg-[color-mix(in_srgb,var(--accent)_11%,var(--surface))] text-accent shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--accent)_30%,transparent)]"
+            : "bg-surface text-ink-3 shadow-[inset_0_0_0_0.5px_var(--line-strong)]",
         className,
       )}
     >

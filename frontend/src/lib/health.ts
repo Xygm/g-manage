@@ -1,5 +1,5 @@
 import type { Account, ClientStatus } from "./types";
-import { calendarDaysUntil, currentMonthStr, effectiveTier, humanQuotaError, isPaidTier } from "./format";
+import { calendarDaysUntil, currentMonthStr, effectiveTier, humanQuotaError, isPaidTier, isUltraTier } from "./format";
 
 /**
  * 系统替用户判断的「健康状态」（决定胶囊文案），优先级从高到低：
@@ -107,7 +107,18 @@ export function billingAlertOf(a: Account, now = Date.now()): BillingAlert | nul
 export const hasUrgentBilling = (a: Account, now = Date.now()) => Boolean(billingAlertOf(a, now)?.urgent);
 export const isPaidAccount = (a: Account) => isPaidTier(effectiveTier(a));
 
-export type Scope = "all" | "paid" | "billing";
+/** 订阅档位分组（Ultra 5x / 20x 都算 Ultra）；Enterprise 或还不知道档位的号不属于任何一组。 */
+export type TierGroup = "ultra" | "pro" | "free";
+export function tierGroupOf(a: Account): TierGroup | null {
+  const t = effectiveTier(a);
+  if (isUltraTier(t)) return "ultra";
+  if (t === "PRO") return "pro";
+  if (t === "FREE") return "free";
+  return null;
+}
+
+/** 列表范围：全部、只看待退订，或只看某个订阅档位。 */
+export type Scope = "all" | "billing" | TierGroup;
 export type Sort = "smart" | "email" | "days" | "quota" | "renewal" | "flow" | "colab" | "api";
 
 function minQuota(a: Account): number {
@@ -196,9 +207,9 @@ function rank(a: Account, h: Health, inUse: ReadonlySet<number>): number {
 }
 
 export function matchesScope(a: Account, scope: Scope): boolean {
-  if (scope === "paid") return isPaidAccount(a);
+  if (scope === "all") return true;
   if (scope === "billing") return hasUrgentBilling(a);
-  return true;
+  return tierGroupOf(a) === scope;
 }
 
 /** 筛选按「要做什么」分：停用申诉、改密、授权异常。 */
