@@ -15,7 +15,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -33,10 +39,232 @@ const (
 	oauthTokenURL = "https://oauth2.googleapis.com/token"
 	userInfoURL   = "https://www.googleapis.com/oauth2/v2/userinfo"
 
-	oauthUserAgent = "vscode/1.X.X (Antigravity/4.3.0)"
-	// Google 要求 UA 含 antigravity，且版本过旧会被拒。
-	upstreamUserAgent = "antigravity/hub/2.33.0 (aidev_client; os_type=windows; arch=amd64; cl=1023160026)"
+	defaultVSCodeVersion = "1.X.X"
+	defaultIDEVersion    = "4.3.0"
+	// Google 要求 UA 含 antigravity，且版本过旧会被拒；未探到本机更高版本时用此兜底。
+	defaultHubVersion = "2.33.0"
+	defaultHubCL      = "1023160026"
+	uaCacheTTL        = 30 * time.Minute
 )
+
+var (
+	reHubUA = regexp.MustCompile(`antigravity/hub/(\d+\.\d+\.\d+)(?:[^)\r\n]*?\bcl=(\d{6,}))?`)
+
+	uaMu       sync.Mutex
+	uaCachedAt time.Time
+	cachedOAuthUA, cachedUpstreamUA string
+)
+
+func parseSemver3(s string) ([3]int, bool) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+	if i := strings.IndexAny(s, "-+"); i >= 0 {
+		s = s[:i]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return [3]int{}, false
+	}
+	var out [3]int
+	for i, p := range parts {
+		if p == "" {
+			return [3]int{}, false
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return [3]int{}, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+func semverGreater(candidate, baseline string) bool {
+	a, ok1 := parseSemver3(candidate)
+	b, ok2 := parseSemver3(baseline)
+	if !ok1 || !ok2 {
+		return false
+	}
+	for i := range 3 {
+		if a[i] != b[i] {
+			return a[i] > b[i]
+		}
+	}
+	return false
+}
+
+func hubOSType(goos string) string {
+	switch goos {
+	case "windows", "darwin", "linux":
+		return goos
+	default:
+		return "windows"
+	}
+}
+
+func hubArch(goarch string) string {
+	switch goarch {
+	case "amd64", "arm64":
+		return goarch
+	default:
+		return "amd64"
+	}
+}
+
+func buildUpstreamUA(goos, goarch, hubVer, hubCL string) string {
+	if !semverGreater(hubVer, defaultHubVersion) {
+		hubVer = defaultHubVersion
+	}
+	if hubCL == "" {
+		hubCL = defaultHubCL
+	}
+	return fmt.Sprintf("antigravity/hub/%s (aidev_client; os_type=%s; arch=%s; cl=%s)",
+		hubVer, hubOSType(goos), hubArch(goarch), hubCL)
+}
+
+func buildOAuthUA(vscodeVer, ideVer string) string {
+	if v, ok := parseSemver3(vscodeVer); !ok || v[0] != 1 {
+		vscodeVer = defaultVSCodeVersion
+	}
+	if !semverGreater(ideVer, defaultIDEVersion) {
+		ideVer = defaultIDEVersion
+	}
+	return fmt.Sprintf("vscode/%s (Antigravity/%s)", vscodeVer, ideVer)
+}
+
+func readHeadTail(path string, chunk int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() <= 0 {
+		return ""
+	}
+	if info.Size() <= chunk*2 {
+		b, _ := io.ReadAll(io.LimitReader(f, chunk*2))
+		return string(b)
+	}
+	head := make([]byte, chunk)
+	n1, _ := f.Read(head)
+	tail := make([]byte, chunk)
+	n2, _ := f.ReadAt(tail, info.Size()-chunk)
+	return string(head[:n1]) + "\n" + string(tail[:n2])
+}
+
+func detectLocalClientVersions() (vscodeVer, ideVer, hubVer, hubCL string) {
+	vscodeVer, ideVer, hubVer, hubCL = defaultVSCodeVersion, defaultIDEVersion, defaultHubVersion, defaultHubCL
+
+	var logRoots []string
+	if v := os.Getenv("APPDATA"); v != "" {
+		logRoots = append(logRoots, v)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		logRoots = append(logRoots,
+			filepath.Join(home, "Library", "Application Support"),
+			filepath.Join(home, ".config"),
+		)
+	}
+	for _, root := range logRoots {
+		for _, folder := range []string{"Antigravity IDE", "antigravity-ide", "antigravity_ide", "Antigravity"} {
+			raw := readHeadTail(filepath.Join(root, folder, "logs", "language_server.log"), 64<<10)
+			for _, m := range reHubUA.FindAllStringSubmatch(raw, -1) {
+				if semverGreater(m[1], hubVer) || (m[1] == hubVer && m[2] != "" && hubCL == defaultHubCL) {
+					hubVer = m[1]
+					if m[2] != "" {
+						hubCL = m[2]
+					}
+				}
+			}
+		}
+	}
+
+	var appDirs []string
+	for _, exe := range append(exeCandidates(targetIDE), exeCandidates(targetClassic)...) {
+		appDirs = append(appDirs, filepath.Join(filepath.Dir(exe), "resources", "app"))
+	}
+	if runtime.GOOS == "darwin" {
+		bases := []string{"/Applications"}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			bases = append(bases, filepath.Join(home, "Applications"))
+		}
+		for _, base := range bases {
+			for _, app := range []string{"Antigravity IDE.app", "Antigravity.app"} {
+				appDirs = append(appDirs, filepath.Join(base, app, "Contents", "Resources", "app"))
+			}
+		}
+	}
+
+	seen := map[string]bool{}
+	for _, dir := range appDirs {
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		if raw, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
+			var pkg struct {
+				Version string `json:"version"`
+			}
+			if json.Unmarshal(raw, &pkg) == nil {
+				if v, ok := parseSemver3(pkg.Version); ok {
+					if v[0] == 1 && (vscodeVer == defaultVSCodeVersion || semverGreater(pkg.Version, vscodeVer)) {
+						vscodeVer = pkg.Version
+					} else if v[0] >= 4 && semverGreater(pkg.Version, ideVer) {
+						ideVer = pkg.Version
+					}
+				}
+			}
+		}
+		if raw, err := os.ReadFile(filepath.Join(dir, "product.json")); err == nil {
+			var prod map[string]any
+			if json.Unmarshal(raw, &prod) == nil {
+				for _, k := range []string{"ideVersion", "antigravityVersion", "applicationVersion", "version"} {
+					s, _ := prod[k].(string)
+					if v, ok := parseSemver3(s); ok && v[0] >= 4 && semverGreater(s, ideVer) {
+						ideVer = s
+					}
+				}
+			}
+		}
+		for _, ext := range []string{"antigravity", "google.antigravity", "google-antigravity", "jetski"} {
+			if raw, err := os.ReadFile(filepath.Join(dir, "extensions", ext, "package.json")); err == nil {
+				var pkg struct {
+					Version string `json:"version"`
+				}
+				if json.Unmarshal(raw, &pkg) == nil {
+					if v, ok := parseSemver3(pkg.Version); ok && (v[0] == 2 || v[0] == 3) && semverGreater(pkg.Version, hubVer) {
+						hubVer = pkg.Version
+					}
+				}
+			}
+		}
+	}
+	return vscodeVer, ideVer, hubVer, hubCL
+}
+
+func currentUserAgents() (oauthUA, upstreamUA string) {
+	now := time.Now()
+	uaMu.Lock()
+	defer uaMu.Unlock()
+	if cachedUpstreamUA != "" && now.Sub(uaCachedAt) < uaCacheTTL {
+		return cachedOAuthUA, cachedUpstreamUA
+	}
+	vscodeVer, ideVer, hubVer, hubCL := detectLocalClientVersions()
+	cachedOAuthUA = buildOAuthUA(vscodeVer, ideVer)
+	cachedUpstreamUA = buildUpstreamUA(runtime.GOOS, runtime.GOARCH, hubVer, hubCL)
+	uaCachedAt = now
+	return cachedOAuthUA, cachedUpstreamUA
+}
+
+func oauthUserAgent() string {
+	ua, _ := currentUserAgents()
+	return ua
+}
+
+func upstreamUserAgent() string {
+	_, ua := currentUserAgents()
+	return ua
+}
 
 var oauthScopes = strings.Join([]string{
 	"openid",
@@ -222,7 +450,7 @@ func (g *googleClient) postToken(ctx context.Context, form url.Values) (tokenRes
 		return tok, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", oauthUserAgent)
+	req.Header.Set("User-Agent", oauthUserAgent())
 	return tok, g.do(req, &tok)
 }
 
@@ -317,7 +545,7 @@ func (g *googleClient) postInternal(ctx context.Context, urls []string, accessTo
 		}
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", upstreamUserAgent)
+		req.Header.Set("User-Agent", upstreamUserAgent())
 		if lastErr = g.do(req, out); lastErr == nil {
 			return nil
 		}
@@ -479,7 +707,7 @@ func (g *googleClient) postSingle(ctx context.Context, u, accessToken string, pa
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", upstreamUserAgent)
+	req.Header.Set("User-Agent", upstreamUserAgent())
 	return g.do(req, out)
 }
 
@@ -489,7 +717,7 @@ func (g *googleClient) getSingle(ctx context.Context, u, accessToken string, out
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("User-Agent", upstreamUserAgent)
+	req.Header.Set("User-Agent", upstreamUserAgent())
 	return g.do(req, out)
 }
 

@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef } from "react";
 import {
-  app, deleteWithUndo, filteredAccounts, loadAll, moveSelection, openTarget, accountById, copyTotp,
+  app, deleteWithUndo, displayRows, loadAll, moveSelection, openTarget, accountById, copyTotp,
   copyPassword, refreshAll, refreshOne, reloadAccounts, select, visibleAccounts,
 } from "../lib/app";
 import { bindTitlebar, isNativeMac } from "../lib/bridge";
@@ -23,7 +23,7 @@ export function MainApp() {
   const wide = useMedia("(min-width: 1040px)");
   const loaded = useStore(app, (s) => s.loaded);
   const selectedId = useStore(app, (s) => s.selectedId);
-  const filtered = useStore(app, filteredAccounts);
+  const rows = useStore(app, displayRows);
   const hasDrawerSelection = useStore(app, (s) => !!s.selectedId && visibleAccounts(s).some((a) => a.id === s.selectedId));
   const headerRef = useRef<HTMLElement>(null);
 
@@ -35,11 +35,11 @@ export function MainApp() {
   // 宽屏下若未选中或当前选中项不在当前筛选结果里，自动选中当前列表首条，避免左右两侧错位。
   useEffect(() => {
     if (!wide || !loaded) return;
-    if (!filtered.length) return;
-    if (!selectedId || !filtered.some((a) => a.id === selectedId)) {
-      select(filtered[0].id);
+    if (!rows.length) return;
+    if (!selectedId || !rows.some((r) => r.a.id === selectedId)) {
+      select(rows[0].a.id);
     }
-  }, [wide, loaded, selectedId, filtered]);
+  }, [wide, loaded, selectedId, rows]);
 
   // 从浏览器授权完切回来时自动拉一次最新状态。
   useEffect(() => {

@@ -2,6 +2,7 @@
 // 窗口、菜单栏图标和两个 WKWebView 都在主线程上，由 NSApplication 的事件循环驱动。
 
 #import <Cocoa/Cocoa.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
 #include "_cgo_export.h"
@@ -679,5 +680,35 @@ void gamShowError(const char *msg) {
 		dispatch_sync(dispatch_get_main_queue(), show);
 	} else {
 		fprintf(stderr, "%s\n", s.UTF8String);
+	}
+}
+
+// gamPidHasWindow 检查指定 PID 是否仍持有正常应用层窗口（不含 OnScreenOnly，因此其它桌面空间、全屏、最小化及 ⌘H 隐藏均视为有窗口；不读 WindowName，零隐私弹窗）。
+int gamPidHasWindow(int pid) {
+	if (pid <= 0) return 0;
+	@autoreleasepool {
+		CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+		if (!list) return 1;
+		int found = 0;
+		CFIndex count = CFArrayGetCount(list);
+		for (CFIndex i = 0; i < count; i++) {
+			NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
+			NSNumber *owner = info[(__bridge NSString *)kCGWindowOwnerPID];
+			if (!owner || owner.intValue != pid) continue;
+			NSNumber *layer = info[(__bridge NSString *)kCGWindowLayer];
+			if (layer && layer.intValue != 0) continue;
+			NSNumber *alpha = info[(__bridge NSString *)kCGWindowAlpha];
+			if (alpha && alpha.doubleValue <= 0.01) continue;
+			NSDictionary *boundsDict = info[(__bridge NSString *)kCGWindowBounds];
+			CGRect bounds = CGRectZero;
+			if (boundsDict && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+				if (bounds.size.width >= 120.0 && bounds.size.height >= 80.0) {
+					found = 1;
+					break;
+				}
+			}
+		}
+		CFRelease(list);
+		return found;
 	}
 }

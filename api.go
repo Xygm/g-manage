@@ -413,6 +413,9 @@ func (a *App) launchFor(acc Account, url string) (warning string, err error) {
 		return "", err
 	}
 	defer a.lockBrowser(acc)()
+	if acc.ChromeProfile == "" {
+		retireDirtyChrome(a.profilePath(acc))
+	}
 	if err := a.syncBrowserPassword(acc, chrome, st); err != nil {
 		log.Printf("把 %s 的密码存进浏览器失败：%v", acc.Email, err)
 		warning = "密码没能存进浏览器：" + err.Error()

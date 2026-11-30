@@ -1,10 +1,10 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
-import { AlertTriangle, Crown, Download, ExternalLink, KeyRound, ListPlus, Lock, Monitor, Moon, Plus, RefreshCw, Search, Settings2, SkipForward, Sparkles, Sun, type LucideIcon } from "lucide-react";
+import { AlertTriangle, Crown, Download, ExternalLink, GitBranch, KeyRound, ListPlus, Lock, Monitor, Moon, Plus, RefreshCw, Search, Settings2, SkipForward, Sparkles, Sun, Users, type LucideIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { accountById, app, canSwitch, CLIENTS, copyPassword, copyTotp, isUnlocked, lockVault, openTarget, refreshAll, refreshPerksAll, refreshPerksOne, resetListViewAuto, select, switchNext, visibleAccounts } from "../lib/app";
+import { accountById, app, canSwitch, CLIENTS, copyPassword, copyTotp, familyTopology, isUnlocked, lockVault, openTarget, refreshAll, refreshPerksAll, refreshPerksOne, resetListViewAuto, select, switchNext, toggleFamilyTree, visibleAccounts } from "../lib/app";
 import { fuzzyScore } from "../lib/format";
-import { hasUrgentBilling, healthLabel, healthOf, isPaidAccount, tierGroupOf } from "../lib/health";
+import { hasFamilyAttention, hasOpenFamilySeats, hasUrgentBilling, healthLabel, healthOf, isExternalFamilyMember, tierGroupOf } from "../lib/health";
 import { modLabel } from "../lib/bridge";
 import { useStore } from "../lib/store";
 import { fade, spring } from "../lib/motion";
@@ -47,6 +47,8 @@ export function Palette() {
 
   const selectedId = useStore(app, (s) => s.selectedId);
   const isCustomCols = useStore(app, (s) => s.listView.mode === "custom");
+  const familyTree = useStore(app, (s) => s.familyTree);
+  const topo = useStore(app, familyTopology);
   const commands = useMemo<Cmd[]>(() => {
     const sel = selectedId ? accountById(selectedId) : undefined;
     const cmds: Cmd[] = [
@@ -57,12 +59,12 @@ export function Palette() {
       { id: "refresh", icon: RefreshCw, label: "刷新所有额度", keywords: "quota 额度 刷新", kbd: modLabel("⇧R"), run: refreshAll },
       { id: "settings", icon: Settings2, label: "打开设置", keywords: "settings 设置 代理", kbd: modLabel(","), run: () => app.set({ sheet: { kind: "settings" } }) },
     ];
-    if (accounts.some((x) => !x.chrome_profile && isPaidAccount(x))) {
-      cmds.push({ id: "sync-perks-all", icon: Crown, label: "同步所有会员号权益与积分", keywords: "perks flow colab 会员 积分 算力 同步 刷新", run: refreshPerksAll });
+    if (accounts.some((x) => !x.chrome_profile)) {
+      cmds.push({ id: "sync-perks-all", icon: Crown, label: "同步所有独立浏览器号的权益与家庭组归属", keywords: "perks flow colab family 会员 家庭组 归属 主号 积分 同步 刷新", run: refreshPerksAll });
     }
     if (sel) {
       if (!sel.chrome_profile) {
-        cmds.push({ id: "sync-perks-one", icon: RefreshCw, label: `同步 ${sel.email} 的会员权益`, keywords: "perks flow colab 同步 刷新 积分", run: () => refreshPerksOne(sel) });
+        cmds.push({ id: "sync-perks-one", icon: RefreshCw, label: `同步 ${sel.email} 的权益与家庭组归属`, keywords: "perks flow colab family 家庭组 主号 同步 刷新 积分", run: () => refreshPerksOne(sel) });
       }
       cmds.push(
         { id: "open-sub", icon: ExternalLink, label: `打开 ${sel.email} 的订阅管理`, keywords: "subscription google one 订阅 退订 自动续费", run: () => openTarget(sel, "subscriptions") },
@@ -74,6 +76,22 @@ export function Palette() {
     if (accounts.some((x) => hasUrgentBilling(x))) {
       cmds.push({ id: "f-bill", icon: AlertTriangle, label: "只看待退订 / 即将扣费的号", keywords: "筛选 待退订 扣费 自动续费 防反撸 billing", run: () => app.set({ filter: "all", scope: "billing", tag: "", query: "" }) });
     }
+    if (accounts.some((x) => hasOpenFamilySeats(x))) {
+      cmds.push({ id: "f-fam-open", icon: Users, label: "只看有空家庭车位的车头号", keywords: "筛选 家庭组 拼车 空位 车位 family seat", run: () => app.set({ filter: "all", scope: "family_open", tag: "", query: "" }) });
+    }
+    if (accounts.some((x) => hasFamilyAttention(x))) {
+      cmds.push({ id: "f-fam-due", icon: Users, label: "只看车位到期 / 漏开家庭共享的号", keywords: "筛选 家庭组 拼车 到期 共享 family", run: () => app.set({ filter: "all", scope: "family_due", tag: "", query: "" }) });
+    }
+    if (accounts.some((x) => isExternalFamilyMember(x, topo))) {
+      cmds.push({ id: "f-fam-ext", icon: Users, label: "只看外部家庭组的号（主号不在本库）", keywords: "筛选 外部 家庭组 外组 非本库 external family", run: () => app.set({ filter: "all", scope: "family_external", tag: "", query: "" }) });
+    }
+    cmds.push({
+      id: "toggle-fam-tree",
+      icon: GitBranch,
+      label: familyTree ? "关闭家庭组一拖五树状视图" : "开启家庭组一拖五树状折叠视图",
+      keywords: "家庭组 一拖五 树状 折叠 车头 子号 family tree",
+      run: toggleFamilyTree,
+    });
     for (const [g, name] of [["ultra", "Ultra"], ["pro", "Pro"], ["free", "Free"]] as const) {
       if (accounts.some((x) => tierGroupOf(x) === g)) {
         cmds.push({ id: `f-${g}`, icon: Crown, label: `只看 ${name} 号`, keywords: `筛选 档位 会员 ${g} ${name}`, run: () => app.set({ filter: "all", scope: g, tag: "", query: "" }) });
@@ -97,7 +115,7 @@ export function Palette() {
       }
     }
     return cmds;
-  }, [accounts, clients, isCustomCols, open, selectedId]);
+  }, [accounts, clients, familyTree, isCustomCols, open, selectedId, topo]);
 
   const items = useMemo<Item[]>(() => {
     const s = q.trim();

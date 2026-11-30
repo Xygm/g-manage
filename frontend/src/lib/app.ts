@@ -1,7 +1,10 @@
 import { api, ApiError } from "./api";
 import { copyText } from "./bridge";
 import { DEFAULT_CUSTOM_COLS, loadLocalListView, saveLocalListView, type ListViewPrefs } from "./columns";
-import { comparer, hasUrgentBilling, matchesFilter, matchesScope, type Filter, type Scope, type Sort } from "./health";
+import {
+  buildFamilyTopology, comparer, hasFamilyAttention, hasUrgentBilling, isExternalFamilyMember, matchesFilter, matchesScope,
+  type FamilyTopology, type Filter, type Scope, type Sort,
+} from "./health";
 import { matchesQuery } from "./format";
 import { createStore } from "./store";
 import { errText, toast } from "./toast";
@@ -27,6 +30,8 @@ export interface AppState {
   sort: Sort;
   sortDesc: boolean;
   listView: ListViewPrefs;
+  familyTree: boolean;
+  collapsedFamilies: number[];
   tag: string;
   query: string;
   selectedId: number;
@@ -41,7 +46,7 @@ export interface AppState {
   flash: { id: number; at: number } | null; // 刚完成一件事的账号：浅绿闪一下
   unlockFor: { id: number; then: UnlockThen } | null;
   pwchange: { id: number; current: string; next: string } | null;
-  sheet: null | { kind: "add" } | { kind: "edit"; id: number } | { kind: "settings" } | { kind: "import" } | { kind: "bulk" };
+  sheet: null | { kind: "add"; email?: string; note?: string } | { kind: "edit"; id: number } | { kind: "settings" } | { kind: "import" } | { kind: "bulk" };
   palette: boolean;
   bannerDismissed: boolean;
 }
@@ -72,6 +77,8 @@ export const app = createStore<AppState>({
   sort: "smart",
   sortDesc: true,
   listView: loadLocalListView(),
+  familyTree: readFlag("gam-family-tree"),
+  collapsedFamilies: [],
   tag: "",
   query: "",
   selectedId: 0,
@@ -133,11 +140,125 @@ export function filteredAccounts(s: AppState): Account[] {
   ) {
     return filtCache.out;
   }
+  const topo = s.scope === "family_external" ? familyTopology(s) : undefined;
   const out = vis
-    .filter((a) => matchesFilter(a, s.filter) && matchesScope(a, s.scope) && (!s.tag || a.tags.includes(s.tag)) && matchesQuery(a, s.query))
+    .filter((a) => matchesFilter(a, s.filter) && matchesScope(a, s.scope, topo) && (!s.tag || a.tags.includes(s.tag)) && matchesQuery(a, s.query))
     .sort(comparer(s.sort, s.sortDesc, s.clients));
   filtCache = { vis, clients: s.clients, filter: s.filter, scope: s.scope, tag: s.tag, sort: s.sort, sortDesc: s.sortDesc, query: s.query, out };
   return out;
+}
+
+let topoCache: { vis: Account[]; out: FamilyTopology } | null = null;
+export function familyTopology(s: AppState): FamilyTopology {
+  const vis = visibleAccounts(s);
+  if (topoCache && topoCache.vis === vis) return topoCache.out;
+  const out = buildFamilyTopology(vis);
+  topoCache = { vis, out };
+  return out;
+}
+
+export interface DisplayRow {
+  a: Account;
+  treeRole?: "manager" | "child";
+  childCount?: number;
+  collapsed?: boolean;
+  managerId?: number;
+  isLastChild?: boolean;
+  seatNote?: string;
+}
+
+let rowsCache: { filt: Account[]; vis: Account[]; tree: boolean; collapsed: number[]; out: DisplayRow[] } | null = null;
+export function displayRows(s: AppState): DisplayRow[] {
+  const filt = filteredAccounts(s);
+  const vis = visibleAccounts(s);
+  if (
+    rowsCache &&
+    rowsCache.filt === filt &&
+    rowsCache.vis === vis &&
+    rowsCache.tree === s.familyTree &&
+    rowsCache.collapsed === s.collapsedFamilies
+  ) {
+    return rowsCache.out;
+  }
+  if (!s.familyTree) {
+    const out = filt.map((a) => ({ a }));
+    rowsCache = { filt, vis, tree: false, collapsed: s.collapsedFamilies, out };
+    return out;
+  }
+
+  const topo = familyTopology(s);
+  const filtIds = new Set(filt.map((a) => a.id));
+  const collapsedSet = new Set(s.collapsedFamilies);
+  const sortedVis = [...vis].sort(comparer(s.sort, s.sortDesc, s.clients));
+  const emitted = new Set<number>();
+  const out: DisplayRow[] = [];
+
+  for (const mgr of sortedVis) {
+    if (emitted.has(mgr.id)) continue;
+    const links = topo.childrenOfManagerId.get(mgr.id) ?? [];
+    const localLinks = links.filter((x): x is { account: Account; seat: typeof x.seat } => Boolean(x.account && !emitted.has(x.account.id)));
+    const isMgr = mgr.perks?.family_role === "manager" || localLinks.length > 0;
+    if (!isMgr) continue;
+
+    const mgrMatches = filtIds.has(mgr.id);
+    const matchingChildren = localLinks.filter((x) => filtIds.has(x.account.id));
+    if (!mgrMatches && matchingChildren.length === 0) continue;
+
+    const childrenToShow = s.query || s.tag || s.filter !== "all" ? (mgrMatches ? localLinks : matchingChildren) : localLinks;
+    const isCollapsed = collapsedSet.has(mgr.id);
+    emitted.add(mgr.id);
+    out.push({
+      a: mgr,
+      treeRole: "manager",
+      childCount: childrenToShow.length,
+      collapsed: isCollapsed,
+    });
+
+    if (!isCollapsed) {
+      childrenToShow.forEach((item, idx) => {
+        if (emitted.has(item.account.id)) return;
+        emitted.add(item.account.id);
+        out.push({
+          a: item.account,
+          treeRole: "child",
+          managerId: mgr.id,
+          isLastChild: idx === childrenToShow.length - 1,
+          seatNote: item.seat.note,
+        });
+      });
+    } else {
+      // 折叠时隐藏名下队员，避免队员又掉到底部独立区重复出现
+      for (const item of childrenToShow) emitted.add(item.account.id);
+    }
+  }
+
+  for (const a of filt) {
+    if (!emitted.has(a.id)) {
+      emitted.add(a.id);
+      out.push({ a });
+    }
+  }
+
+  rowsCache = { filt, vis, tree: true, collapsed: s.collapsedFamilies, out };
+  return out;
+}
+
+export function toggleFamilyTree() {
+  const next = !app.get().familyTree;
+  try {
+    localStorage.setItem("gam-family-tree", next ? "1" : "0");
+  } catch {
+    /* 忽略 */
+  }
+  app.set({ familyTree: next });
+}
+
+export function toggleCollapseFamily(managerId: number) {
+  app.set((s) => ({
+    collapsedFamilies: s.collapsedFamilies.includes(managerId)
+      ? s.collapsedFamilies.filter((id) => id !== managerId)
+      : [...s.collapsedFamilies, managerId],
+  }));
 }
 
 export function accountById(id: number): Account | undefined {
@@ -400,6 +521,7 @@ const openTargetMsg: Record<OpenTarget, string> = {
   mail: "已打开 Gmail",
   password: "已打开改密页",
   one: "已打开 Google One 设置",
+  one_settings: "已打开 Google One 家庭共享设置",
   subscriptions: "已打开 Google 订阅管理",
   flow: "已打开 Flow",
   colab: "已打开 Colab",
@@ -424,10 +546,17 @@ export async function patchPerks(
   try {
     const saved = await api.patchPerks(a.id, patch);
     replaceAccount(saved);
+    if (patch.family_role !== undefined || patch.family_seats !== undefined || patch.family_manager !== undefined) {
+      await reloadAccountsQuiet();
+    }
     if (opts?.flash) flashDone(a.id);
-    // 若正在「待退订」筛选下把最后一个高危号处理完，自动平滑切回全部列表，避免页面悬空。
+    // 若正在「待退订」等专项筛选下把最后一个目标号处理完，自动平滑切回全部列表，避免页面悬空。
     const st = app.get();
     if (st.scope === "billing" && !visibleAccounts(st).some((x) => hasUrgentBilling(x))) {
+      app.set({ scope: "all" });
+    } else if (st.scope === "family_due" && !visibleAccounts(st).some((x) => hasFamilyAttention(x))) {
+      app.set({ scope: "all" });
+    } else if (st.scope === "family_external" && !visibleAccounts(st).some((x) => isExternalFamilyMember(x, familyTopology(st)))) {
       app.set({ scope: "all" });
     }
     if (opts?.okMsg) {
@@ -473,13 +602,26 @@ export async function refreshPerksOne(a: Account) {
   try {
     const saved = await api.refreshAccountPerks(a.id);
     replaceAccount(saved);
+    await reloadAccountsQuiet();
     if (saved.perks?.web_status === "needs_login") {
       toast.err("这个号的独立浏览器还没登录 Google，请先点「浏览器」登录一次");
     } else if (saved.perks?.web_status === "account_mismatch") {
       toast.err(saved.perks.web_error || "浏览器里登录的 Google 账号与该条目不一致");
     } else {
       flashDone(a.id);
-      toast.ok(`${a.email} 的 Flow 积分与会员权益已同步`);
+      const linked = familyTopology(app.get()).managerOfId.get(saved.id);
+      if (saved.perks?.family_role === "member") {
+        if (linked?.manager) {
+          toast.ok(`已同步 · 自动归属本库主号 ${linked.manager.email}`);
+        } else {
+          const extLabel = linked?.managerEmail || linked?.managerName || "主号不在本库";
+          toast.ok(`已同步 · 标识为外部家庭组（${extLabel}）`);
+        }
+      } else if (saved.perks?.family_role === "manager") {
+        toast.ok(`已同步 · 家庭组主号（${saved.perks.family_members || 1}/6 人）及会员权益已更新`);
+      } else {
+        toast.ok(`${a.email} 的会员权益与家庭组状态已同步`);
+      }
     }
   } catch (e) {
     toast.err(errText(e));
@@ -495,8 +637,8 @@ export async function refreshPerksAll() {
     const accounts = await api.refreshAllPerks();
     app.set({ accounts });
     const needLogin = accounts.filter((a) => a.perks?.web_status === "needs_login").length;
-    if (needLogin) toast.info(`会员权益已同步，其中 ${needLogin} 个号需在独立浏览器登录一次`);
-    else toast.ok("所有会员号的积分与附赠权益已同步");
+    if (needLogin) toast.info(`权益与家庭组已同步，其中 ${needLogin} 个号需在独立浏览器登录一次`);
+    else toast.ok("所有独立浏览器账号的会员权益与家庭组归属已同步");
   } catch (e) {
     toast.err(errText(e));
   } finally {
@@ -610,11 +752,11 @@ export async function appealAccount(a: Account) {
   }
 }
 
-export async function checkAccountService(a: Account) {
+export async function checkAccountService(a: Account, force = false) {
   if (app.get().checkingIds.includes(a.id)) return;
   app.set((s) => ({ checkingIds: [...s.checkingIds, a.id] }));
   try {
-    const r = await api.serviceCheck(a.id);
+    const r = await api.serviceCheck(a.id, force);
     app.set({ accounts: r.accounts });
     if (r.status === "disabled") {
       toast.err(r.message);
@@ -884,17 +1026,36 @@ export function select(id: number) {
   if (app.get().selectedId !== id) app.set({ selectedId: id, unlockFor: null });
 }
 
+/** 跨家庭组认亲互跳：若目标账号被当前筛选或树折叠隐藏，自动展开并放开筛选精准定位。 */
+export function jumpToAccount(id: number) {
+  const s = app.get();
+  if (displayRows(s).some((r) => r.a.id === id)) {
+    app.set({ selectedId: id, unlockFor: null });
+  } else {
+    app.set({
+      filter: "all",
+      scope: "all",
+      tag: "",
+      query: "",
+      collapsedFamilies: [],
+      selectedId: id,
+      unlockFor: null,
+    });
+  }
+  flashDone(id);
+}
+
 export function setFilter(filter: Filter) {
   app.set({ filter });
 }
 
 export function moveSelection(delta: number) {
   const s = app.get();
-  const list = filteredAccounts(s);
-  if (!list.length) return;
-  const i = list.findIndex((a) => a.id === s.selectedId);
-  const next = i < 0 ? (delta > 0 ? 0 : list.length - 1) : Math.max(0, Math.min(list.length - 1, i + delta));
-  const id = list[next].id;
+  const rows = displayRows(s);
+  if (!rows.length) return;
+  const i = rows.findIndex((r) => r.a.id === s.selectedId);
+  const next = i < 0 ? (delta > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, i + delta));
+  const id = rows[next].a.id;
   select(id);
   requestAnimationFrame(() => {
     document.querySelector<HTMLElement>(`[data-row="${id}"]`)?.focus({ preventScroll: true });

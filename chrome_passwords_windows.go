@@ -218,3 +218,11 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 func chromeTime(t time.Time) int64 {
 	return t.UnixMicro() + 11644473600*1_000_000
 }
+
+func retireDirtyChrome(userDataDir string) {
+	if userDataDir != "" && !chromeRunning(userDataDir) {
+		_ = os.Remove(filepath.Join(userDataDir, "DevToolsActivePort"))
+	}
+}
+
+func retireIdleBrowser(userDataDir string) {}

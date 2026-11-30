@@ -74,7 +74,7 @@ export const api = {
   markChanged: (id: number) => request<Account>("POST", `/api/accounts/${id}/password-changed`),
   refreshQuota: (ids?: number[]) => request<Account[]>("POST", ids && ids.length ? `/api/quota/refresh?ids=${ids.join(",")}` : "/api/quota/refresh"),
   appeal: (id: number) => request<{ warning: string }>("POST", `/api/accounts/${id}/appeal`),
-  serviceCheck: (id: number) => request<ServiceCheckResponse>("POST", `/api/accounts/${id}/service-check`),
+  serviceCheck: (id: number, force = false) => request<ServiceCheckResponse>("POST", `/api/accounts/${id}/service-check${force ? "?force=1" : ""}`),
   chromeProfiles: () => request<{ user_data: string; profiles: ChromeProfile[] }>("GET", "/api/chrome-profiles"),
   importProfiles: (dirs: string[]) => request<{ added: number; existed: number }>("POST", "/api/chrome-profiles/import", { dirs }),
   detachChrome: () => request<{ converted: number }>("POST", "/api/accounts/detach-chrome"),

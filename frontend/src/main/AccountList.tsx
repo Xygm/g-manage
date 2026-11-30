@@ -1,12 +1,15 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
-import { AlertTriangle, ArrowDown, ArrowUp, Download, Globe, Plus, SearchX, Sparkles } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowUp, ChevronDown, ChevronRight, Download, Globe, Plus, SearchX, Sparkles } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { app, clientsOf, CLIENTS, copyTotp, filteredAccounts, openTarget, select, toggleSortBy, visibleAccounts } from "../lib/app";
-import { resolveColumns, type ColSpec, type ResolvedLayout } from "../lib/columns";
-import { billingAlertOf, healthLabel, healthOf, type Health, type Sort } from "../lib/health";
 import {
-  apiCreditAmountLabel, currentMonthStr, effectiveTier, fmtCompactNum, humanQuotaError,
-  isPaidTier, pct, poolRemaining,
+  app, clientsOf, CLIENTS, copyTotp, displayRows, familyTopology, jumpToAccount, openTarget, select, toggleCollapseFamily,
+  toggleSortBy, visibleAccounts, type DisplayRow,
+} from "../lib/app";
+import { resolveColumns, type ColSpec, type ResolvedLayout } from "../lib/columns";
+import { billingAlertOf, familyAlertOf, healthLabel, healthOf, openFamilySeatsOf, type Health, type LinkedManager, type Sort } from "../lib/health";
+import {
+  apiCreditAmountLabel, currentMonthStr, effectiveRegion, effectiveTier, familyCooldownOf, fmtCompactNum, humanQuotaError,
+  isPaidTier, pct, poolRemaining, shortEmailPrefix,
 } from "../lib/format";
 import { modLabel } from "../lib/bridge";
 import { useStore, shallowEqual } from "../lib/store";
@@ -23,9 +26,10 @@ export function AccountList() {
   const loaded = useStore(app, (s) => s.loaded);
   const loadError = useStore(app, (s) => s.loadError);
   const allVisible = useStore(app, visibleAccounts);
-  const list = useStore(app, filteredAccounts);
+  const rows = useStore(app, displayRows);
+  const topo = useStore(app, familyTopology);
   const total = allVisible.length;
-  const viewKey = useStore(app, (s) => `${s.filter}|${s.scope}|${s.tag}|${s.sort}|${s.sortDesc ? "d" : "a"}|${s.query ? "q" : ""}`);
+  const viewKey = useStore(app, (s) => `${s.filter}|${s.scope}|${s.tag}|${s.sort}|${s.sortDesc ? "d" : "a"}|${s.familyTree ? "t" : ""}|${s.query ? "q" : ""}`);
   const filter = useStore(app, (s) => s.filter);
   const sort = useStore(app, (s) => s.sort);
   const sortDesc = useStore(app, (s) => s.sortDesc);
@@ -83,7 +87,7 @@ export function AccountList() {
     );
   }
 
-  if (list.length === 0) {
+  if (rows.length === 0) {
     return (
       <div ref={scroller} role="listbox" aria-label="账号" className="h-full overflow-hidden">
         <EmptyFiltered filter={filter} />
@@ -91,40 +95,42 @@ export function AccountList() {
     );
   }
 
-  const virtual = list.length > 36;
+  const virtual = rows.length > 36;
   const contentTop = Math.max(0, range.top - HEADER_H);
   const start = virtual ? Math.max(0, Math.floor(contentTop / ROW_H) - OVERSCAN) : 0;
-  const end = virtual ? Math.min(list.length, Math.ceil((contentTop + range.height) / ROW_H) + OVERSCAN) : list.length;
-  const slice = virtual ? list.slice(start, end) : list;
+  const end = virtual ? Math.min(rows.length, Math.ceil((contentTop + range.height) / ROW_H) + OVERSCAN) : rows.length;
+  const slice = virtual ? rows.slice(start, end) : rows;
   const padTop = start * ROW_H;
-  const padBottom = (list.length - end) * ROW_H;
+  const padBottom = (rows.length - end) * ROW_H;
   const curMonth = currentMonthStr();
 
   return (
     <div ref={scroller} role="listbox" aria-label="账号" className="thin-scroll relative h-full overflow-y-auto overscroll-contain">
-      <ListHeader cols={layout.cols} count={list.length} sort={sort} sortDesc={sortDesc} />
+      <ListHeader cols={layout.cols} count={rows.length} sort={sort} sortDesc={sortDesc} />
       <LayoutGroup id={`list-${viewKey}`}>
         <div className="relative px-1 pb-1" style={virtual ? { paddingTop: padTop + 2, paddingBottom: padBottom + 4 } : { paddingTop: 2 }}>
           {virtual ? (
-            slice.map((a, idx) => (
+            slice.map((r, idx) => (
               <Row
-                key={a.id}
-                a={a}
-                nextId={list[start + idx + 1]?.id}
+                key={r.a.id}
+                row={r}
+                linkedMgr={topo.managerOfId.get(r.a.id)}
+                nextId={rows[start + idx + 1]?.a.id}
                 layout={layout}
                 curMonth={curMonth}
-                isLast={start + idx === list.length - 1}
+                isLast={start + idx === rows.length - 1}
                 viewKey={viewKey}
                 animated={false}
               />
             ))
           ) : (
             <AnimatePresence initial={false}>
-              {slice.map((a, idx) => (
+              {slice.map((r, idx) => (
                 <Row
-                  key={a.id}
-                  a={a}
-                  nextId={slice[idx + 1]?.id}
+                  key={r.a.id}
+                  row={r}
+                  linkedMgr={topo.managerOfId.get(r.a.id)}
+                  nextId={slice[idx + 1]?.a.id}
                   layout={layout}
                   curMonth={curMonth}
                   isLast={idx === slice.length - 1}
@@ -136,7 +142,7 @@ export function AccountList() {
           )}
         </div>
       </LayoutGroup>
-      <ScrollSelectedIntoView scroller={scroller} list={list} />
+      <ScrollSelectedIntoView scroller={scroller} rows={rows} />
     </div>
   );
 }
@@ -215,25 +221,26 @@ function ListHeader({
 }
 
 /** 按行号精确滚动，并扣除 28px 吸顶表头高度，避免键盘 ↑ 切号时选中行钻到表头下面。 */
-function ScrollSelectedIntoView({ scroller, list }: { scroller: React.RefObject<HTMLDivElement | null>; list: Account[] }) {
+function ScrollSelectedIntoView({ scroller, rows }: { scroller: React.RefObject<HTMLDivElement | null>; rows: DisplayRow[] }) {
   const id = useStore(app, (s) => s.selectedId);
   useEffect(() => {
     const el = scroller.current;
     if (!el || !id) return;
-    const idx = list.findIndex((a) => a.id === id);
+    const idx = rows.findIndex((r) => r.a.id === id);
     if (idx < 0) return;
     const rowTop = HEADER_H + idx * ROW_H + 2;
     const rowBottom = rowTop + ROW_H + 4;
     if (rowTop < el.scrollTop + HEADER_H + 2) el.scrollTop = Math.max(0, rowTop - HEADER_H - 2);
     else if (rowBottom > el.scrollTop + el.clientHeight) el.scrollTop = rowBottom - el.clientHeight;
-  }, [id, list, scroller]);
+  }, [id, rows, scroller]);
   return null;
 }
 
 const toneOf: Record<Health, PillTone> = { disabled: "danger", pending: "warn", due: "warn", revoked: "danger", unauth: "neutral", risk: "neutral", changed: "ok" };
 
 const Row = memo(function Row({
-  a,
+  row,
+  linkedMgr,
   nextId,
   layout,
   curMonth,
@@ -241,7 +248,8 @@ const Row = memo(function Row({
   viewKey,
   animated,
 }: {
-  a: Account;
+  row: DisplayRow;
+  linkedMgr?: LinkedManager;
   nextId?: number;
   layout: ResolvedLayout;
   curMonth: string;
@@ -249,11 +257,12 @@ const Row = memo(function Row({
   viewKey: string;
   animated: boolean;
 }) {
+  const a = row.a;
   const selected = useStore(app, (s) => s.selectedId === a.id);
   const beforeSelected = useStore(app, (s) => nextId !== undefined && s.selectedId === nextId);
   const clients = useStore(app, (s) => clientsOf(s, a.id), (x, y) => x.length === y.length && x.every((c, i) => c.target === y[i].target));
   const awaiting = useStore(app, (s) => s.awaitingAuth.includes(a.id));
-  const syncingPerks = useStore(app, (s) => s.syncingPerksIds.includes(a.id) || (s.syncingAllPerks && !a.chrome_profile && isPaidTier(effectiveTier(a))));
+  const syncingPerks = useStore(app, (s) => s.syncingPerksIds.includes(a.id) || (s.syncingAllPerks && !a.chrome_profile));
   const flashAt = useStore(app, (s) => (s.flash?.id === a.id ? s.flash.at : 0));
   const colors = useStore(app, (s) => s.settings?.tag_colors);
   const tag = useStore(app, (s) => s.tag);
@@ -266,8 +275,11 @@ const Row = memo(function Row({
   const qerr = a.has_token && a.quota_error ? humanQuotaError(a.quota_error) : null;
   const g = poolRemaining(a.quota, "gemini");
   const c = poolRemaining(a.quota, "claude");
+  const isChild = row.treeRole === "child";
+  const hasTreeChildren = row.treeRole === "manager" && (row.childCount ?? 0) > 0;
+  const subNote = row.seatNote && !a.note ? `坑位：${row.seatNote}` : a.note;
 
-  const hasSubLine = layout.hasInlineStatus || Boolean(a.note) || (layout.hasInlineTags && a.tags.length > 0);
+  const hasSubLine = layout.hasInlineStatus || Boolean(subNote) || (layout.hasInlineTags && a.tags.length > 0);
 
   const inner = (
     <div
@@ -303,12 +315,70 @@ const Row = memo(function Row({
         />
       )}
 
-      <Avatar src={a.has_avatar ? `/api/accounts/${a.id}/avatar` : undefined} email={a.email} size={28} className="relative ml-0.5" />
+      {isChild && (
+        <span aria-hidden className="relative ml-2 mr-0.5 flex h-full w-3.5 shrink-0 items-center justify-center">
+          <span
+            className={cx(
+              "absolute left-1 w-px bg-line-strong",
+              row.isLastChild ? "top-0 h-1/2" : "inset-y-0",
+            )}
+          />
+          <span className="absolute left-1 top-1/2 h-px w-2.5 bg-line-strong" />
+        </span>
+      )}
+
+      <Avatar src={a.has_avatar ? `/api/accounts/${a.id}/avatar` : undefined} email={a.email} size={isChild ? 24 : 28} className="relative ml-0.5" />
 
       <div className="relative flex min-w-0 flex-1 flex-col justify-center pl-0.5">
         <div className="flex min-w-0 items-center gap-1">
           <span className={cx("truncate text-[13.5px] tracking-[-0.008em] text-ink", selected ? "font-semibold" : "font-medium")}>{a.email}</span>
           <TierBadge tier={tier} />
+          {!isChild && linkedMgr && !linkedMgr.isExternal && linkedMgr.manager && (
+            <Tooltip label={`已归属本库主号：${linkedMgr.manager.email}（点击跳转主号）`}>
+              <button
+                type="button"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  jumpToAccount(linkedMgr.manager!.id);
+                }}
+                className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded-[5px] bg-accent-soft px-1.5 text-2xs font-medium text-accent transition-colors duration-[100ms] hover:brightness-95"
+              >
+                <span>归属 · {shortEmailPrefix(linkedMgr.manager.email, 10)}</span>
+              </button>
+            </Tooltip>
+          )}
+          {linkedMgr?.isExternal && (() => {
+            const extRef = linkedMgr.managerEmail || linkedMgr.managerName || "";
+            const extShort = shortEmailPrefix(extRef, 10);
+            const extFull =
+              linkedMgr.managerEmail && linkedMgr.managerName
+                ? `${linkedMgr.managerEmail}（${linkedMgr.managerName}）`
+                : extRef || "主号未识别";
+            return (
+              <Tooltip label={`外部家庭组（主号不在本库）：${extFull}`}>
+                <span className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded-[5px] bg-warn-soft px-1.5 text-2xs font-medium text-warn">
+                  <span>{extShort ? `外部组 · ${extShort}` : "外部组"}</span>
+                </span>
+              </Tooltip>
+            );
+          })()}
+          {hasTreeChildren && (
+            <Tooltip label={row.collapsed ? `展开名下 ${row.childCount} 个本地队员号` : `折叠名下 ${row.childCount} 个本地队员号`}>
+              <button
+                type="button"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleCollapseFamily(a.id);
+                }}
+                className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded-[5px] bg-fill px-1 text-2xs font-medium text-ink-2 transition-colors duration-[100ms] hover:bg-fill-strong hover:text-ink"
+              >
+                {row.collapsed ? <ChevronRight size={10} strokeWidth={2.4} /> : <ChevronDown size={10} strokeWidth={2.4} />}
+                <span className="tnum">{row.childCount} 子号</span>
+              </button>
+            </Tooltip>
+          )}
           {clients.map((cl) => (
             <Tooltip key={cl.target} label={`${CLIENTS[cl.target].name} 正在用这个号`}>
               <span className="shrink-0 rounded-[5px] bg-accent px-1 text-2xs font-semibold leading-4 text-accent-fg shadow-[inset_0_0.5px_0_rgb(255_255_255/0.25)]">
@@ -320,7 +390,7 @@ const Row = memo(function Row({
         {hasSubLine && (
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-ink-3">
             {layout.hasInlineStatus && <StatusText a={a} h={h} awaiting={awaiting} bill={showBill ? bill : null} />}
-            {a.note && <span className="truncate">{a.note}</span>}
+            {subNote && <span className="truncate">{subNote}</span>}
             {layout.hasInlineTags && a.tags.length > 0 && (
               <span className="flex min-w-0 shrink-0 items-center gap-1">
                 {a.tags.slice(0, 2).map((t) => (
@@ -363,6 +433,7 @@ const Row = memo(function Row({
           c={c}
           colors={colors}
           activeTag={tag}
+          linkedMgr={linkedMgr}
         />
       ))}
 
@@ -436,6 +507,7 @@ function RowCell({
   c,
   colors,
   activeTag,
+  linkedMgr,
 }: {
   colId: ListColId;
   width: number;
@@ -454,6 +526,7 @@ function RowCell({
   c: number | null;
   colors: Record<string, string> | undefined;
   activeTag: string;
+  linkedMgr?: LinkedManager;
 }) {
   const p = a.perks;
   const style = { width };
@@ -592,6 +665,90 @@ function RowCell({
           <div style={style} className="relative shrink-0">
             <Tooltip label={`本月 ${p?.api_credit_total ? `$${p.api_credit_total}/月` : apiCreditAmountLabel(tier)} 赠金待激活或确认`}>
               <span className="block text-right text-xs font-medium text-warn">待领</span>
+            </Tooltip>
+          </div>
+        );
+      }
+      return (
+        <div style={style} className="relative shrink-0">
+          <QuietDash />
+        </div>
+      );
+    }
+
+    case "family": {
+      if (syncingPerks && !p?.family_role && !p?.family_seats?.length) {
+        return (
+          <div style={style} className="relative shrink-0">
+            <PerksShimmer />
+          </div>
+        );
+      }
+      const famAlert = familyAlertOf(a);
+      const reg = effectiveRegion(a);
+      const regTip = reg ? ` · ${reg}` : "";
+      if (famAlert) {
+        const short = famAlert.kind === "unshared" ? "未共享" : famAlert.kind === "seat_overdue" ? "车位超期" : "车位临期";
+        return (
+          <div style={style} className="relative shrink-0">
+            <Tooltip label={famAlert.hint}>
+              <span className={cx("block text-right text-xs font-medium", famAlert.tone === "danger" ? "text-danger" : "text-warn")}>
+                {short}
+              </span>
+            </Tooltip>
+          </div>
+        );
+      }
+      if (p?.family_role === "manager") {
+        const openSeats = openFamilySeatsOf(a);
+        const used = Math.max(0, 5 - openSeats);
+        return (
+          <div style={style} className="relative shrink-0">
+            <Tooltip label={`家庭组车头${regTip} · 已占 ${used}/5 席，空余 ${openSeats} 席`}>
+              <span className={cx("block text-right text-xs font-medium tnum", openSeats > 0 ? "text-ok" : "text-ink-3")}>
+                {openSeats > 0 ? `空 ${openSeats}/5` : "满 5/5"}
+              </span>
+            </Tooltip>
+          </div>
+        );
+      }
+      if (p?.family_role === "member" || linkedMgr) {
+        if (linkedMgr && !linkedMgr.isExternal && linkedMgr.manager) {
+          return (
+            <div style={style} className="relative shrink-0">
+              <Tooltip label={`本库家庭组子号 · 归属主号：${linkedMgr.manager.email}${regTip}`}>
+                <span className="block text-right text-xs font-medium text-accent">本库子号</span>
+              </Tooltip>
+            </div>
+          );
+        }
+        const extDesc =
+          linkedMgr?.managerEmail && linkedMgr?.managerName
+            ? `${linkedMgr.managerEmail}（${linkedMgr.managerName}）`
+            : linkedMgr?.managerEmail || linkedMgr?.managerName || "主号不在本库";
+        return (
+          <div style={style} className="relative shrink-0">
+            <Tooltip label={`外部家庭组 · 主号：${extDesc}${regTip}`}>
+              <span className="block text-right text-xs font-medium text-warn">外部组</span>
+            </Tooltip>
+          </div>
+        );
+      }
+      const cd = familyCooldownOf(p?.family_left_date);
+      if (cd?.active) {
+        return (
+          <div style={style} className="relative shrink-0">
+            <Tooltip label={`12 个月换组冷却中 · 还剩 ${cd.daysLeft} 天（至 ${cd.untilDate}）`}>
+              <span className="block text-right text-xs font-medium text-warn">冷却中</span>
+            </Tooltip>
+          </div>
+        );
+      }
+      if (p?.family_role === "none" && paid) {
+        return (
+          <div style={style} className="relative shrink-0">
+            <Tooltip label={`未建家庭组${regTip} · 可拉 5 个成员共享会员`}>
+              <span className="block text-right text-xs text-ink-3">未建组</span>
             </Tooltip>
           </div>
         );
@@ -767,6 +924,27 @@ function EmptyFiltered({ filter }: { filter: string }) {
   if (scope === "billing" && !app.get().query && !app.get().tag) {
     return (
       <Empty icon={Sparkles} title="没有急着退订的号" desc="5 天内自动扣费的号会出现在这里">
+        <Button onClick={reset}>查看全部账号</Button>
+      </Empty>
+    );
+  }
+  if (scope === "family_open" && !app.get().query && !app.get().tag) {
+    return (
+      <Empty icon={Sparkles} title="暂时没有空余车位" desc="未满员的车头号或尚未建组的 Pro / Ultra 会员号会出现在这里">
+        <Button onClick={reset}>查看全部账号</Button>
+      </Empty>
+    );
+  }
+  if (scope === "family_due" && !app.get().query && !app.get().tag) {
+    return (
+      <Empty icon={Sparkles} title="家庭组车位与共享都正常" desc="拼车席位临期或漏开 Google One 家庭共享的车头会出现在这里">
+        <Button onClick={reset}>查看全部账号</Button>
+      </Empty>
+    );
+  }
+  if (scope === "family_external" && !app.get().query && !app.get().tag) {
+    return (
+      <Empty icon={Sparkles} title="没有外部家庭组的账号" desc="加入了他人的外部家庭组（主号不在本库）的账号会在这里单独列出">
         <Button onClick={reset}>查看全部账号</Button>
       </Empty>
     );

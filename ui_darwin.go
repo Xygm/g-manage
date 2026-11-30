@@ -7,7 +7,7 @@ package main
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc
-#cgo LDFLAGS: -framework Cocoa -framework WebKit -framework QuartzCore
+#cgo LDFLAGS: -framework Cocoa -framework WebKit -framework QuartzCore -framework CoreGraphics
 #include <stdlib.h>
 
 void gamRun(const char *pageURL, int devtools);
@@ -21,6 +21,7 @@ void gamZoomWindow(int win);
 void gamSetClipboard(const char *text);
 void gamSetAppearance(const char *mode);
 void gamShowError(const char *msg);
+int gamPidHasWindow(int pid);
 */
 import "C"
 
@@ -136,3 +137,12 @@ func goGamLoadPrefs(lightweight, pinned *C.int) {
 
 //export goGamLog
 func goGamLog(msg *C.char) { log.Print(C.GoString(msg)) }
+
+// processHasVisibleWindow 判断指定 PID 在 macOS 上是否仍拥有至少一个实际窗口（含其它桌面空间、全屏、⌘M 最小化与 ⌘H 隐藏）。
+// 当用户在 Mac 上点红叉（⌘W）关光所有浏览器窗口、仅剩 Dock 驻留空壳进程时返回 false。
+func processHasVisibleWindow(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	return C.gamPidHasWindow(C.int(pid)) != 0
+}

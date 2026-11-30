@@ -24,6 +24,7 @@ export type OpenTarget =
   | "mail"
   | "password"
   | "one"
+  | "one_settings"
   | "subscriptions"
   | "flow"
   | "colab"
@@ -32,6 +33,23 @@ export type OpenTarget =
 
 export type BillingState = "" | "auto_renew" | "cancelled" | "expired";
 export type FamilyRole = "" | "none" | "manager" | "member";
+export type FamilySeatStatus = "" | "joined" | "invited";
+
+export interface FamilySeat {
+  slot: number;
+  email?: string;
+  name?: string;
+  status?: FamilySeatStatus;
+  note?: string;
+  expires_at?: string;
+}
+
+export interface FamilyRosterMember {
+  role: "manager" | "member" | "invited";
+  email?: string;
+  name?: string;
+  is_self?: boolean;
+}
 
 export interface AccountPerks {
   tier_override?: string;
@@ -52,6 +70,13 @@ export interface AccountPerks {
   family_role?: FamilyRole;
   family_members?: number;
   family_pending?: number;
+  family_seats?: FamilySeat[];
+  family_roster?: FamilyRosterMember[];
+  family_manager?: string;
+  family_manager_name?: string;
+  family_left_date?: string;
+  family_one_shared?: boolean;
+  account_region?: string;
   web_status?: string;
   billing_auth?: string;
   web_error?: string;
@@ -72,6 +97,14 @@ export interface PerksPatch {
   family_role?: FamilyRole;
   family_members?: number;
   family_pending?: number;
+  family_seats?: FamilySeat[];
+  family_roster?: FamilyRosterMember[];
+  family_manager?: string;
+  family_manager_name?: string;
+  family_left_date?: string;
+  family_one_shared?: boolean;
+  clear_family_one_shared?: boolean;
+  account_region?: string;
 }
 
 export interface Account {
@@ -190,7 +223,7 @@ export interface ChromeProfile {
   account_id: number;
 }
 
-export type ListColId = "tags" | "status" | "flow" | "colab" | "api" | "renewal" | "quota" | "totp";
+export type ListColId = "tags" | "status" | "flow" | "colab" | "api" | "family" | "renewal" | "quota" | "totp";
 
 export interface UIPrefs {
   lightweight: boolean;

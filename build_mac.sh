@@ -79,3 +79,22 @@ if command -v codesign >/dev/null; then
 	codesign --force --deep --sign - "$app" >/dev/null 2>&1 || echo "警告：codesign 临时签名失败" >&2
 fi
 echo "已生成 $app"
+
+# 可选传入目标安装目录（例如 ./build_mac.sh /Applications）：自动优雅退出正在运行的旧版并覆盖安装。
+if [ $# -ge 1 ] && [ -n "${1:-}" ]; then
+	target_dir="${1%/}"
+	dest="$target_dir/$name.app"
+	if pgrep -x gam >/dev/null 2>&1; then
+		echo "正在关闭运行中的 $name ..."
+		pkill -TERM -x gam >/dev/null 2>&1 || true
+		for _ in 1 2 3 4 5 6 7 8 9 10; do
+			pgrep -x gam >/dev/null 2>&1 || break
+			sleep 0.2
+		done
+	fi
+	rm -rf "$dest"
+	cp -R "$app" "$dest"
+	echo "已覆盖安装到 $dest"
+else
+	echo "提示：如需自动退出旧版并覆盖到「应用程序」，可运行：./build_mac.sh /Applications"
+fi

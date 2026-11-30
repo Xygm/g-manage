@@ -24,6 +24,7 @@ export const LIST_COLUMNS: ColSpec[] = [
   { id: "flow", label: "Flow 积分", shortLabel: "Flow", group: "perks", width: 52, align: "right", sortKey: "flow" },
   { id: "colab", label: "Colab 计算单元", shortLabel: "Colab", group: "perks", width: 56, align: "right", sortKey: "colab" },
   { id: "api", label: "API 月度赠金", shortLabel: "赠金", group: "perks", width: 44, align: "right", sortKey: "api" },
+  { id: "family", label: "家庭组席位", shortLabel: "家庭组", group: "perks", width: 64, align: "right", sortKey: "family" },
   { id: "renewal", label: "订阅账期 / 续费", shortLabel: "账期", group: "perks", width: 56, align: "right", sortKey: "renewal" },
   { id: "quota", label: "Antigravity 额度", shortLabel: "额度", group: "core", width: 66, align: "right", sortKey: "quota" },
   { id: "totp", label: "2FA 动态验证码", shortLabel: "2FA", group: "core", width: 82, align: "right" },
@@ -35,6 +36,7 @@ export const DEFAULT_CUSTOM_COLS: Record<ListColId, boolean> = {
   flow: true,
   colab: true,
   api: true,
+  family: true,
   renewal: true,
   quota: true,
   totp: true,
@@ -66,12 +68,13 @@ export function saveLocalListView(prefs: ListViewPrefs) {
 
 /** 统计当前可见账号中各列有实际数据的账号数（既供「智能自动」判断，也显示在配置菜单右侧作参考）。 */
 export function countColumnData(accounts: Account[]): Record<ListColId, number> {
-  const c: Record<ListColId, number> = { tags: 0, status: accounts.length, flow: 0, colab: 0, api: 0, renewal: 0, quota: 0, totp: 0 };
+  const c: Record<ListColId, number> = { tags: 0, status: accounts.length, flow: 0, colab: 0, api: 0, family: 0, renewal: 0, quota: 0, totp: 0 };
   for (const a of accounts) {
     if (a.tags.length > 0) c.tags++;
     if (a.perks?.flow_credits !== undefined) c.flow++;
     if (a.perks?.colab_cu !== undefined) c.colab++;
     if (a.perks?.api_credit_balance !== undefined || a.perks?.api_credit_claimed_month || isPaidTier(effectiveTier(a))) c.api++;
+    if (a.perks?.family_role || a.perks?.family_seats?.length || a.perks?.family_manager || a.perks?.family_left_date) c.family++;
     if (a.perks?.renewal_date || a.perks?.billing_state === "expired") c.renewal++;
     if (a.has_token && a.quota) c.quota++;
     if (a.has_totp) c.totp++;
@@ -91,6 +94,7 @@ export function desiredColumns(accounts: Account[], prefs: ListViewPrefs, sort: 
           flow: counts.flow > 0,
           colab: counts.colab > 0,
           api: counts.api > 0 && (accounts.some((a) => a.perks?.api_credit_balance !== undefined || Boolean(a.perks?.api_credit_claimed_month))),
+          family: counts.family > 0 && accounts.some((a) => a.perks?.family_role === "manager" || a.perks?.family_role === "member" || Boolean(a.perks?.family_seats?.length)),
           renewal: counts.renewal > 0,
           quota: counts.quota > 0 || accounts.some((a) => a.has_token),
           totp: counts.totp > 0,
@@ -100,6 +104,7 @@ export function desiredColumns(accounts: Account[], prefs: ListViewPrefs, sort: 
   if (sort === "flow") out.flow = true;
   else if (sort === "colab") out.colab = true;
   else if (sort === "api") out.api = true;
+  else if (sort === "family") out.family = true;
   else if (sort === "renewal") out.renewal = true;
   else if (sort === "quota") out.quota = true;
 
@@ -134,7 +139,7 @@ export function resolveColumns(accounts: Account[], containerWidth: number, pref
   };
 
   // 低优先级先退让；正在用于排序的列排在最后退让。
-  const dropOrder = (["tags", "api", "colab", "renewal", "flow", "status", "quota", "totp"] as ListColId[]).filter(
+  const dropOrder = (["tags", "family", "api", "colab", "renewal", "flow", "status", "quota", "totp"] as ListColId[]).filter(
     (id) => LIST_COLUMNS.find((c) => c.id === id)?.sortKey !== sort,
   );
 

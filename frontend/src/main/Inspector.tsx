@@ -1,27 +1,29 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import {
-  AlertTriangle, Check, ChevronDown, Copy, Crown, ExternalLink, Eye, EyeOff, Globe, KeyRound, Lock, Mail,
-  MoreHorizontal, Pencil, Plus, RefreshCw, Shield, ShieldCheck, Shuffle, Trash2, X,
+  AlertTriangle, ArrowUpRight, Check, ChevronDown, Clock, Copy, Crown, ExternalLink, Eye, EyeOff, Globe, KeyRound, Lock, Mail,
+  MoreHorizontal, Pencil, Plus, RefreshCw, Shield, ShieldCheck, Shuffle, Trash2, UserPlus, Users, X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   appealAccount, app, authorize, cancelAwaitAuth, cancelPasswordChange, canSwitch, checkAccountService, CLIENTS, clientsOf, confirmPasswordChange,
-  copyPassword, copyPlain, copyTotp, deleteWithUndo, detachOneChrome, inputOf, markChanged, openTarget, openUrl, patchPerks, refreshOne,
-  refreshPerksOne, regeneratePassword, reveal, saveAccount, setTagColor, setTags, startPasswordChange, switchClient, unlock,
+  copyPassword, copyPlain, copyTotp, deleteWithUndo, detachOneChrome, familyTopology, inputOf, jumpToAccount, markChanged, openTarget, openUrl,
+  patchPerks, refreshOne, refreshPerksOne, regeneratePassword, reveal, saveAccount, setTagColor, setTags, startPasswordChange, switchClient,
+  unlock, visibleAccounts,
 } from "../lib/app";
 import {
-  apiCreditAmountLabel, calendarDaysUntil, currentMonthStr, effectiveTier, fmtCountdown, fmtTime, fromNow,
-  humanQuotaError, isPaidTier, isUltraTier, pct, shortGroupName, tierLabel, windowLabel,
+  apiCreditAmountLabel, calendarDaysUntil, canonicalGmail, currentMonthStr, effectiveRegion, effectiveTier, familyCooldownOf,
+  fmtCountdown, fmtTime, fromNow, humanQuotaError, isPaidTier, isUltraTier, pct, REGION_CHOICES, regionLabel, sameGoogleEmail,
+  shortGroupName, tierLabel, todayStr, windowLabel,
 } from "../lib/format";
-import { accountNeedsAuth, billingAlertOf, healthOf } from "../lib/health";
+import { accountNeedsAuth, billingAlertOf, familyAlertOf, healthOf, openFamilySeatsOf, type LinkedChild, type LinkedManager } from "../lib/health";
 import { modLabel } from "../lib/bridge";
 import { useNow } from "../lib/hooks";
 import { useStore, shallowEqual } from "../lib/store";
 import { fade, shake, spring, swap } from "../lib/motion";
 import { errText } from "../lib/toast";
-import type { Account, ClientStatus } from "../lib/types";
+import type { Account, ClientStatus, FamilyRosterMember, FamilySeat } from "../lib/types";
 import { Button, CopyButton, IconButton, Tooltip, cx, useFlash } from "../ui/button";
-import { Avatar, MiniRing, Pill, QuotaBar, TAG_HUES, TagChip, TotpDigits, TotpRing, tagHue } from "../ui/display";
+import { Avatar, MiniRing, Pill, QuotaBar, TAG_HUES, TagChip, TierBadge, TotpDigits, TotpRing, tagHue } from "../ui/display";
 import { Collapse } from "../ui/form";
 import { AutoHeight, Card, CardTitle } from "../ui/layout";
 import { ConfirmPop, Menu, Popover } from "../ui/overlay";
@@ -282,6 +284,7 @@ function ActionsRow({ a }: { a: Account }) {
   const awaiting = useStore(app, (s) => s.awaitingAuth.includes(a.id));
   const switchable = useStore(app, () => canSwitch());
   const [more, setMore] = useState(false);
+  const [confirmProbe, setConfirmProbe] = useState(false);
   const moreRef = useRef<HTMLButtonElement>(null);
   return (
     <div className="relative mt-3 flex flex-wrap items-center gap-1.5">
@@ -306,7 +309,15 @@ function ActionsRow({ a }: { a: Account }) {
             { icon: Pencil, label: "编辑资料", kbd: modLabel("E"), onSelect: () => app.set({ sheet: { kind: "edit", id: a.id } }) },
             ...(a.has_token ? [{ icon: RefreshCw, label: "刷新额度", kbd: modLabel("R"), onSelect: () => refreshOne(a.id) }] : []),
             ...(!a.chrome_profile ? [{ icon: Crown, label: "同步会员权益", onSelect: () => refreshPerksOne(a) }] : []),
-            ...(a.has_token && !needAuth ? [{ icon: ShieldCheck, label: a.service_disabled ? "重新检测服务" : "检测服务可用性", onSelect: () => checkAccountService(a) }] : []),
+            ...(a.has_token && !needAuth
+              ? [
+                  {
+                    icon: ShieldCheck,
+                    label: a.service_disabled ? "重新检测服务" : "检测服务可用性…",
+                    onSelect: () => (a.service_disabled ? checkAccountService(a) : setConfirmProbe(true)),
+                  },
+                ]
+              : []),
             ...(a.has_token && !needAuth ? [{ icon: Shield, label: "重新授权", onSelect: () => authorize(a) }] : []),
             { icon: KeyRound, label: "打开 Google 改密页", onSelect: () => openTarget(a, "password") },
             "sep" as const,
@@ -315,6 +326,17 @@ function ActionsRow({ a }: { a: Account }) {
           ]}
         />
       </Popover>
+      <ConfirmPop
+        open={confirmProbe}
+        onClose={() => setConfirmProbe(false)}
+        anchor={moreRef}
+        placement="bottom-end"
+        title="确定发送对话探测包？"
+        message="该号目前未显示停用。此操作会由程序直接向 Google 发送一条测试消息（非官方客户端请求），频繁使用可能增加风控风险；平时点「刷新额度」即可。"
+        confirmLabel="仍要检测"
+        danger
+        onConfirm={() => checkAccountService(a, true)}
+      />
     </div>
   );
 }
@@ -909,7 +931,6 @@ function UnlockInline() {
 
 function QuotaCard({ a }: { a: Account }) {
   const refreshing = useStore(app, (s) => s.refreshingIds.includes(a.id) || (s.refreshingAll && a.has_token));
-  const checking = useStore(app, (s) => s.checkingIds.includes(a.id));
   const awaiting = useStore(app, (s) => s.awaitingAuth.includes(a.id));
   const now = useNow(30_000);
   const q = a.quota;
@@ -956,15 +977,6 @@ function QuotaCard({ a }: { a: Account }) {
               <Tooltip label={fmtTime(a.quota_at)}>
                 <span className={cx("text-xs transition-opacity", refreshing && "breathe", err ? "text-danger" : "text-ink-3")}>{timeStatus}</span>
               </Tooltip>
-            )}
-            {!a.service_disabled && (
-              <IconButton
-                icon={ShieldCheck}
-                label="发送一条最小真实对话，检测 Antigravity 是否可用（无需切号）"
-                size="xs"
-                busy={checking}
-                onClick={() => checkAccountService(a)}
-              />
             )}
             <IconButton icon={RefreshCw} label="刷新这个号的额度" kbd={modLabel("R")} size="xs" busy={refreshing} onClick={() => refreshOne(a.id)} />
           </>
@@ -1046,14 +1058,18 @@ const TIER_CHOICES: { value: string; label: string; hint?: string }[] = [
 function PerksCard({ a }: { a: Account }) {
   const now = useNow(60_000);
   const syncing = useStore(app, (s) => s.syncingPerksIds.includes(a.id) || (s.syncingAllPerks && !a.chrome_profile));
+  const topo = useStore(app, familyTopology);
   const [expanded, setExpanded] = useState(false);
   const [tierOpen, setTierOpen] = useState(false);
   const tierBtnRef = useRef<HTMLButtonElement>(null);
 
   const tier = effectiveTier(a);
   const p = a.perks;
-  const hasPerks = isPaidTier(tier) || !!p || syncing;
+  const linkedMgr = topo.managerOfId.get(a.id);
+  const linkedChildren = topo.childrenOfManagerId.get(a.id);
+  const hasPerks = isPaidTier(tier) || !!p || !!linkedMgr || Boolean(linkedChildren?.length) || syncing;
   const bill = billingAlertOf(a, now);
+  const famAlert = familyAlertOf(a, now);
   const daysLeft = calendarDaysUntil(p?.renewal_date, now);
   const curMonth = currentMonthStr(now);
   const claimedMonth = p?.api_credit_claimed_month || "";
@@ -1064,7 +1080,7 @@ function PerksCard({ a }: { a: Account }) {
       <Card className="py-2.5">
         <div className="flex items-center gap-1.5">
           <Crown size={13} strokeWidth={1.9} className="shrink-0 text-ink-3" />
-          <span className="min-w-0 flex-1 truncate text-xs font-medium text-ink-3">会员与附赠权益</span>
+          <span className="min-w-0 flex-1 truncate text-xs font-medium text-ink-3">会员与家庭组</span>
           {!a.chrome_profile && (
             <Button size="xs" variant="ghost" icon={RefreshCw} busy={syncing} onClick={() => refreshPerksOne(a)}>
               自动读取
@@ -1078,7 +1094,7 @@ function PerksCard({ a }: { a: Account }) {
             标 Pro
           </Button>
           <Button size="xs" variant="ghost" onClick={() => setExpanded(true)}>
-            展开
+            家庭组 / 展开
           </Button>
         </div>
       </Card>
@@ -1088,9 +1104,11 @@ function PerksCard({ a }: { a: Account }) {
   const prevState = p?.billing_state || "";
   const syncLabel = syncing ? "正在读取网页权益…" : a.perks_at > 0 ? `${fromNow(a.perks_at, now)}同步` : "";
   const apiAmt = p?.api_credit_total ? `$${p.api_credit_total}/月` : apiCreditAmountLabel(tier);
+  const cardTone = bill?.urgent ? bill.tone : famAlert?.tone === "danger" ? "danger" : undefined;
+  const memberFirst = Boolean((p?.family_role === "member" || linkedMgr) && !p?.billing_state && !p?.renewal_date);
 
   return (
-    <Card tone={bill?.urgent ? bill.tone : undefined}>
+    <Card tone={cardTone}>
       <CardTitle
         right={
           <>
@@ -1099,6 +1117,7 @@ function PerksCard({ a }: { a: Account }) {
                 <span className={cx("text-2xs text-ink-3", syncing && "breathe text-accent")}>{syncLabel}</span>
               </Tooltip>
             )}
+            <RegionPicker a={a} />
             <button
               ref={tierBtnRef}
               type="button"
@@ -1154,6 +1173,8 @@ function PerksCard({ a }: { a: Account }) {
           </div>
         )}
       </Collapse>
+
+      {memberFirst && <FamilySection a={a} now={now} linkedMgr={linkedMgr} linkedChildren={linkedChildren} top />}
 
       {/* 1. 账期与自动续费防反撸 */}
       <div className="rounded-[8px] bg-surface-2 p-2.5 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
@@ -1316,20 +1337,15 @@ function PerksCard({ a }: { a: Account }) {
           >
             {claimedNow ? "撤回" : "记已领"}
           </Button>
-          <IconButton icon={ExternalLink} size="xs" label="在这个号的浏览器打开开发者赠金页" onClick={() => openTarget(a, "benefits")} />
+            <IconButton icon={ExternalLink} size="xs" label="在这个号的浏览器打开开发者赠金页" onClick={() => openTarget(a, "benefits")} />
+          </div>
         </div>
 
-        <div className="flex h-8 items-center gap-1.5 rounded-[7px] px-1.5 transition-colors duration-[120ms] hover:bg-fill/45">
-          <span className="shrink-0 text-xs font-medium text-ink-2">家庭组</span>
-          <span className="flex-1" />
-          <FamilySeatMenu a={a} />
-          <IconButton icon={ExternalLink} size="xs" label="在这个号的浏览器打开 Google 家庭组" onClick={() => openTarget(a, "family")} />
-          <IconButton icon={Globe} size="xs" label="在这个号的浏览器打开 Google One 设置" onClick={() => openTarget(a, "one")} />
-        </div>
-      </div>
-    </Card>
-  );
-}
+        {/* 4. 家庭组完整实战工作台：5 席位拼车收租、车头子号双向认亲互跳、12 个月冷却与共享核查 */}
+        {!memberFirst && <FamilySection a={a} now={now} linkedMgr={linkedMgr} linkedChildren={linkedChildren} />}
+      </Card>
+    );
+  }
 
 function PerksDateInput({ value, onCommit }: { value: string; onCommit: (next: string) => void }) {
   const [editing, setEditing] = useState(false);
@@ -1470,6 +1486,997 @@ function InlineMetricEditor({
   );
 }
 
+function RegionPicker({ a }: { a: Account }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLButtonElement>(null);
+  const explicit = (a.perks?.account_region || "").toUpperCase();
+  const reg = effectiveRegion(a);
+  const inferred = !explicit && !!reg;
+
+  return (
+    <>
+      <Tooltip label={reg ? `账号付款/锁区：${regionLabel(reg)}${inferred ? "（从标签推断，点此可固定）" : "（家庭组需同国锁区）"}` : "设置账号锁区国家（防跨区拉家庭组报错）"}>
+        <button
+          ref={ref}
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className={cx(
+            "inline-flex h-5 items-center gap-0.5 rounded-full px-1.5 font-mono text-2xs font-semibold transition-colors duration-[120ms] hover:brightness-95",
+            reg ? "bg-fill text-ink-2" : "bg-fill/60 font-sans font-normal text-ink-3",
+          )}
+        >
+          <span>{reg || "锁区"}</span>
+        </button>
+      </Tooltip>
+      <Popover open={open} onClose={() => setOpen(false)} anchor={ref}>
+        <Menu
+          onClose={() => setOpen(false)}
+          items={[
+            {
+              label: "自动识别 / 不指定",
+              checked: !explicit,
+              onSelect: () => patchPerks(a, { account_region: "" }, { okMsg: "已恢复锁区自动识别", undoPatch: { account_region: explicit } }),
+            },
+            "sep",
+            ...REGION_CHOICES.map((r) => ({
+              label: `${r.code} · ${r.name}`,
+              checked: explicit === r.code,
+              onSelect: () =>
+                patchPerks(a, { account_region: r.code }, { okMsg: `锁区已记为 ${r.code} ${r.name}`, undoPatch: { account_region: explicit } }),
+            })),
+          ]}
+        />
+      </Popover>
+    </>
+  );
+}
+
+function addMonthsYmd(months: number, baseYmd?: string): string {
+  const base = baseYmd && /^\d{4}-\d{2}-\d{2}$/.test(baseYmd) ? new Date(`${baseYmd}T00:00:00`) : new Date();
+  const now = new Date();
+  const start = base.getTime() > now.getTime() ? base : now;
+  const d = new Date(start.getFullYear(), start.getMonth() + months, start.getDate());
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function FamilySection({
+  a,
+  now,
+  linkedMgr,
+  linkedChildren,
+  top,
+}: {
+  a: Account;
+  now: number;
+  linkedMgr?: LinkedManager;
+  linkedChildren?: LinkedChild[];
+  top?: boolean;
+}) {
+  const p = a.perks;
+  const tier = effectiveTier(a);
+  const paid = isPaidTier(tier);
+  const role = p?.family_role || (linkedMgr ? "member" : linkedChildren?.length ? "manager" : "");
+  const hasSeatsData = Boolean(p?.family_seats?.length || linkedChildren?.length);
+  const famAlert = familyAlertOf(a, now);
+  const [seatsOpen, setSeatsOpen] = useState(() => hasSeatsData || Boolean(famAlert));
+  const [editingSlot, setEditingSlot] = useState<number | null>(null);
+  const [bindingMgr, setBindingMgr] = useState(false);
+
+  useEffect(() => {
+    if (hasSeatsData || famAlert) setSeatsOpen(true);
+  }, [a.id, hasSeatsData, famAlert]);
+
+  const cooldown = familyCooldownOf(p?.family_left_date, now);
+  const myRegion = effectiveRegion(a);
+  const openSeats = openFamilySeatsOf(a);
+
+  const seatsBySlot = new Map<number, FamilySeat>();
+  for (const s of p?.family_seats || []) {
+    if (s.slot >= 1 && s.slot <= 5) seatsBySlot.set(s.slot, s);
+  }
+  // 把反向认亲（队员填了车头但车头还没存进 family_seats）的子号也投影到空槽展示
+  if (linkedChildren?.length) {
+    for (const lc of linkedChildren) {
+      if (!lc.account) continue;
+      const already = [...seatsBySlot.values()].some((s) => sameGoogleEmail(s.email, lc.account!.email));
+      if (!already) {
+        for (let sl = 1; sl <= 5; sl++) {
+          if (!seatsBySlot.has(sl)) {
+            seatsBySlot.set(sl, { slot: sl, email: lc.account.email, status: "joined" });
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const updateSeats = (nextList: FamilySeat[], okMsg: string) => {
+    const prevSeats = p?.family_seats || [];
+    const prevRole = p?.family_role || "";
+    const prevMem = p?.family_members || 0;
+    const prevPend = p?.family_pending || 0;
+    patchPerks(
+      a,
+      { family_role: "manager", family_seats: nextList },
+      {
+        okMsg,
+        undoPatch: { family_role: prevRole, family_seats: prevSeats, family_members: prevMem, family_pending: prevPend },
+        flash: true,
+      },
+    );
+  };
+
+  return (
+    <div className={cx(top ? "mb-1.5" : "mt-1.5", "rounded-[8px] bg-surface-2 p-2.5 shadow-[inset_0_0_0_0.5px_var(--line-strong)]")}>
+      {/* 顶栏：角色切换 + 席位展开 + 官方直达 */}
+      <div className="flex items-center gap-1">
+        <Users size={13} strokeWidth={2} className="shrink-0 text-ink-3" />
+        <span className="shrink-0 text-xs font-medium text-ink-2">家庭组</span>
+        <FamilySeatMenu a={a} />
+        <span className="flex-1" />
+        {role === "manager" && (
+          <button
+            type="button"
+            onClick={() => setSeatsOpen((v) => !v)}
+            className="inline-flex h-6 items-center gap-0.5 rounded-[6px] px-1.5 text-xs font-medium text-accent transition-colors duration-[120ms] hover:bg-accent-soft"
+          >
+            <span>{seatsOpen ? "收起席位" : `5 席台账${openSeats < 5 ? ` (${5 - openSeats}/5)` : ""}`}</span>
+          </button>
+        )}
+        <IconButton icon={ExternalLink} size="xs" label="在浏览器打开 Google 家庭组管理" onClick={() => openTarget(a, "family")} />
+        <IconButton icon={Globe} size="xs" label="在浏览器打开 Google One" onClick={() => openTarget(a, "one")} />
+      </div>
+
+      {/* 1. Google One 家庭共享开关漏开检测与核对 */}
+      {role === "manager" && paid && p?.family_one_shared === false && (
+        <div className="mt-2 flex items-start gap-2 rounded-[7px] bg-warn-soft px-2.5 py-2 text-xs text-warn">
+          <AlertTriangle size={13} strokeWidth={2.2} className="mt-0.5 shrink-0" />
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">未开启「与家庭成员共享 Google One」</p>
+            <p className="mt-0.5 text-2xs opacity-90">组员已进组但拿不到 Pro / Ultra 与 2TB 空间，需去设置打开共享开关。</p>
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              <Button size="xs" variant="warn" icon={ExternalLink} onClick={() => openTarget(a, "one_settings")}>
+                去打开开关
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                icon={Check}
+                onClick={() =>
+                  patchPerks(a, { family_one_shared: true }, { okMsg: "已标为已开启家庭共享", undoPatch: { family_one_shared: false }, flash: true })
+                }
+              >
+                我已开启
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+      {role === "manager" && paid && p?.family_one_shared !== false && (
+        <div className="mt-1.5 flex items-center justify-between gap-2 rounded-[6px] bg-surface px-2 py-1 text-2xs">
+          {p?.family_one_shared === true ? (
+            <>
+              <span className="inline-flex items-center gap-1 font-medium text-ok">
+                <Check size={11} strokeWidth={2.6} /> 已开启 Google One 家庭权益共享
+              </span>
+              <button
+                type="button"
+                onClick={() => patchPerks(a, { family_one_shared: false }, { okMsg: "已改为未开启共享", undoPatch: { family_one_shared: true } })}
+                className="text-ink-3 hover:text-ink-2"
+              >
+                标未开
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="text-ink-3">家庭共享开关未核实（同步权益可自动查）</span>
+              <span className="inline-flex items-center gap-1.5">
+                <button type="button" onClick={() => openTarget(a, "one_settings")} className="font-medium text-accent hover:underline">
+                  核对设置
+                </button>
+                <button
+                  type="button"
+                  onClick={() => patchPerks(a, { family_one_shared: true }, { okMsg: "已记为已开启共享", undoPatch: { clear_family_one_shared: true } })}
+                  className="text-ink-2 hover:text-ink"
+                >
+                  记已开
+                </button>
+              </span>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 2. 12 个月换组冷却期追踪预警 */}
+      {p?.family_left_date && cooldown ? (
+        <div
+          className={cx(
+            "mt-1.5 flex items-center gap-1.5 rounded-[6px] px-2 py-1 text-2xs",
+            cooldown.active ? "bg-warn-soft text-warn" : "bg-surface text-ink-3",
+          )}
+        >
+          <Clock size={11} strokeWidth={2.2} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate">
+            {cooldown.active
+              ? `换组冷却中 · 剩 ${cooldown.daysLeft} 天（${cooldown.untilDate} 解禁）`
+              : `退组已满 12 个月（${p.family_left_date}），可进新组`}
+          </span>
+          <PerksDateInput
+            value={p.family_left_date}
+            onCommit={(next) =>
+              patchPerks(a, { family_left_date: next }, {
+                okMsg: next ? `退组日期已更新为 ${next}` : "已清除退组冷却记录",
+                undoPatch: { family_left_date: p.family_left_date },
+              })
+            }
+          />
+        </div>
+      ) : role !== "manager" ? (
+        <div className="mt-1.5 flex items-center justify-between gap-1 px-0.5 text-2xs text-ink-3">
+          <span>Google 限制 12 个月只能换一次家庭组</span>
+          <button
+            type="button"
+            onClick={() =>
+              patchPerks(a, { family_left_date: todayStr() }, { okMsg: "已记录今天退组，开始计算 12 个月冷却期", undoPatch: { family_left_date: "" } })
+            }
+            className="shrink-0 font-medium text-ink-2 hover:text-accent hover:underline"
+          >
+            + 记退组冷却
+          </button>
+        </div>
+      ) : null}
+
+      {/* 3. 队员视角：所属车头认亲卡片 + 一键互跳 + 跨区冲突检查 */}
+      {(role === "member" || linkedMgr) && (
+        <MemberManagerCard
+          a={a}
+          now={now}
+          myRegion={myRegion}
+          linkedMgr={linkedMgr}
+          binding={bindingMgr}
+          setBinding={setBindingMgr}
+        />
+      )}
+
+      {/* 4. 车头视角：5 席位拼车收租 & 本地子号认亲工作台 */}
+      <Collapse open={role === "manager" && seatsOpen}>
+        <div className="mt-2 flex flex-col gap-1">
+          {[1, 2, 3, 4, 5].map((slot) => (
+            <SeatSlotRow
+              key={slot}
+              manager={a}
+              managerRegion={myRegion}
+              slot={slot}
+              seat={seatsBySlot.get(slot)}
+              allSeats={[...seatsBySlot.values()]}
+              now={now}
+              editing={editingSlot === slot}
+              onStartEdit={() => setEditingSlot(slot)}
+              onCloseEdit={() => setEditingSlot((cur) => (cur === slot ? null : cur))}
+              onSaveSeat={(nextSeat, msg) => {
+                const rest = [...seatsBySlot.values()].filter((s) => s.slot !== slot);
+                if (nextSeat) rest.push({ ...nextSeat, slot });
+                updateSeats(rest, msg);
+                setEditingSlot(null);
+              }}
+            />
+          ))}
+        </div>
+      </Collapse>
+    </div>
+  );
+}
+
+function MemberManagerCard({
+  a,
+  now,
+  myRegion,
+  linkedMgr,
+  binding,
+  setBinding,
+}: {
+  a: Account;
+  now: number;
+  myRegion: string;
+  linkedMgr?: LinkedManager;
+  binding: boolean;
+  setBinding: (v: boolean) => void;
+}) {
+  const allAccounts = useStore(app, visibleAccounts);
+  const [customEmail, setCustomEmail] = useState(linkedMgr?.managerEmail || "");
+  useEffect(() => setCustomEmail(linkedMgr?.managerEmail || ""), [linkedMgr?.managerEmail, a.id]);
+
+  const mgr = linkedMgr?.manager;
+  const mgrRegion = mgr ? effectiveRegion(mgr) : "";
+  const regionMismatch = Boolean(myRegion && mgrRegion && myRegion !== mgrRegion);
+  const mgrDays = mgr ? calendarDaysUntil(mgr.perks?.renewal_date, now) : null;
+
+  // 组装全组完整成员名册（1–6 人）：包含管理员、本库同组室友（自动按同组本人记录交叉认亲）以及不在本库内的外部号
+  const displayRoster: FamilyRosterMember[] = (() => {
+    const raw = a.perks?.family_roster;
+    let base: FamilyRosterMember[] = [];
+    if (raw?.length) {
+      base = raw.map((r) => ({ ...r }));
+    } else if (mgr) {
+      base.push({ role: "manager", email: mgr.email, name: a.perks?.family_manager_name });
+      for (const s of mgr.perks?.family_seats || []) {
+        base.push({
+          role: s.status === "invited" ? "invited" : "member",
+          email: s.email,
+          name: s.name,
+          is_self: sameGoogleEmail(s.email, a.email),
+        });
+      }
+      if (!base.some((r) => r.is_self || sameGoogleEmail(r.email, a.email))) {
+        base.push({ role: "member", email: a.email, is_self: true });
+      }
+    }
+    if (!base.length) return base;
+
+    // 同组本库室友交叉补全：即使 Google 对普通成员隐藏了同组他人邮箱，只要另一个号也在本库同步过同一家庭组，即可按本人姓名/席位自动配对
+    const myMgrEmail = (mgr?.email || linkedMgr?.managerEmail || "").trim();
+    const myMgrName = (a.perks?.family_manager_name || linkedMgr?.managerName || "").trim().toLowerCase();
+    if (myMgrEmail || myMgrName) {
+      const sameGroupSiblings = allAccounts.filter((x) => {
+        if (x.id === a.id || x.perks?.family_role !== "member") return false;
+        const xMgrEmail = (x.perks?.family_manager || "").trim();
+        const xMgrName = (x.perks?.family_manager_name || "").trim().toLowerCase();
+        if (myMgrEmail && xMgrEmail) return sameGoogleEmail(myMgrEmail, xMgrEmail);
+        if (!myMgrEmail && !xMgrEmail && myMgrName && xMgrName) return myMgrName === xMgrName;
+        return false;
+      });
+      const usedSiblingIds = new Set<number>();
+      for (const item of base) {
+        if (item.email) {
+          const hit = sameGroupSiblings.find((s) => sameGoogleEmail(s.email, item.email));
+          if (hit) usedSiblingIds.add(hit.id);
+        }
+      }
+      // 1) 先按同组室友自己的本人显示名精确匹配（例如 Katelin Graveline -> neyehgag@gmail.com）
+      for (const item of base) {
+        if (item.role !== "member" || item.is_self || item.email || !item.name) continue;
+        const lowName = item.name.trim().toLowerCase();
+        const sib = sameGroupSiblings.find((s) => {
+          if (usedSiblingIds.has(s.id)) return false;
+          const selfEntry = s.perks?.family_roster?.find((r) => r.is_self || sameGoogleEmail(r.email, s.email));
+          return selfEntry?.name?.trim().toLowerCase() === lowName;
+        });
+        if (sib) {
+          item.email = sib.email;
+          usedSiblingIds.add(sib.id);
+        }
+      }
+      // 2) 若剩余未匹配室友都是无昵称成员且数量刚好唯一对应，自动补齐邮箱
+      const anonItems = base.filter((r) => r.role === "member" && !r.is_self && !r.email && !r.name);
+      const remainingAnonSibs = sameGroupSiblings.filter((s) => {
+        if (usedSiblingIds.has(s.id)) return false;
+        const selfEntry = s.perks?.family_roster?.find((r) => r.is_self || sameGoogleEmail(r.email, s.email));
+        return !selfEntry?.name;
+      });
+      if (anonItems.length === 1 && remainingAnonSibs.length === 1) {
+        anonItems[0].email = remainingAnonSibs[0].email;
+      }
+    }
+    return base;
+  })();
+  const totalHeadcount = Math.max((a.perks?.family_members || 0) + (a.perks?.family_pending || 0), displayRoster.length);
+
+  // 本地可选车头：优先有空位的同锁区家长 / Pro / Ultra 会员号
+  const managerCandidates = allAccounts
+    .filter((x) => x.id !== a.id && (x.perks?.family_role === "manager" || isPaidTier(effectiveTier(x))))
+    .sort((x, y) => {
+      const rx = myRegion && effectiveRegion(x) === myRegion ? 1 : 0;
+      const ry = myRegion && effectiveRegion(y) === myRegion ? 1 : 0;
+      if (rx !== ry) return ry - rx;
+      return openFamilySeatsOf(y) - openFamilySeatsOf(x);
+    });
+
+  const bindTo = (email: string) => {
+    const clean = email.trim().toLowerCase();
+    const prevMgr = a.perks?.family_manager || "";
+    const prevRole = a.perks?.family_role || "";
+    patchPerks(
+      a,
+      { family_role: clean ? "member" : prevRole, family_manager: clean },
+      {
+        okMsg: clean ? `已绑定所属车头 ${clean}` : "已解除车头绑定",
+        undoPatch: { family_role: prevRole, family_manager: prevMgr },
+        flash: Boolean(clean),
+      },
+    );
+    setBinding(false);
+  };
+
+  return (
+    <div className="mt-2 flex flex-col gap-1.5">
+      {mgr ? (
+        <div className="rounded-[7px] bg-surface p-2 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
+          <div className="mb-1.5 flex items-center justify-between gap-1.5">
+            <span className="inline-flex items-center gap-1 rounded-full bg-ok-soft px-2 py-0.5 text-2xs font-semibold text-ok">
+              <Check size={10} strokeWidth={2.8} /> 本库家庭组 · 已自动归属
+            </span>
+            <Button size="xs" variant="ghost" onClick={() => setBinding(!binding)}>
+              换绑
+            </Button>
+          </div>
+          <div className="flex items-center gap-2">
+            <Avatar src={mgr.has_avatar ? `/api/accounts/${mgr.id}/avatar` : undefined} email={mgr.email} size={24} />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1">
+                <span className="text-2xs text-ink-3">主号</span>
+                <button
+                  type="button"
+                  onClick={() => jumpToAccount(mgr.id)}
+                  className="inline-flex min-w-0 items-center gap-0.5 truncate text-xs font-semibold text-ink hover:text-accent"
+                >
+                  <span className="truncate">{mgr.email}</span>
+                  <ArrowUpRight size={12} strokeWidth={2.2} className="shrink-0 text-accent" />
+                </button>
+              </div>
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-2xs text-ink-3">
+                <TierBadge tier={effectiveTier(mgr)} />
+                {mgrRegion && <span className="font-mono">{mgrRegion}</span>}
+                {mgrDays !== null && (
+                  <span className={cx("tnum", mgrDays <= 3 ? "font-medium text-danger" : mgrDays <= 7 ? "text-warn" : "")}>
+                    {mgrDays === 0 ? "主号今天到期" : mgrDays > 0 ? `主号剩 ${mgrDays} 天` : `主号已过 ${-mgrDays} 天`}
+                  </span>
+                )}
+                {linkedMgr?.seat?.expires_at && <span className="tnum">· 坑位至 {linkedMgr.seat.expires_at.slice(5)}</span>}
+              </div>
+            </div>
+          </div>
+          {regionMismatch && (
+            <p className="mt-1.5 rounded-[5px] bg-danger-soft px-2 py-1 text-2xs font-medium text-danger">
+              锁区不一致：主号为 {mgrRegion}，当前号为 {myRegion}（跨国无法共享家庭组）
+            </p>
+          )}
+        </div>
+      ) : (
+        <div className="rounded-[7px] bg-warn-soft/45 p-2 shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--warn)_35%,transparent)]">
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="inline-flex items-center gap-1 rounded-full bg-warn-soft px-2 py-0.5 text-2xs font-semibold text-warn">
+              外部家庭组 · 主号不在本库
+            </span>
+            <Button size="xs" variant="ghost" onClick={() => setBinding(!binding)}>
+              {linkedMgr?.managerEmail ? "修改" : "手动绑定"}
+            </Button>
+          </div>
+          {linkedMgr?.managerEmail ? (
+            <div className="mt-1.5 flex items-center gap-1.5 text-xs">
+              <span className="shrink-0 text-ink-3">主号</span>
+              <code className="selectable min-w-0 flex-1 truncate font-mono font-semibold text-ink">{linkedMgr.managerEmail}</code>
+              {linkedMgr.managerName && <span className="shrink-0 truncate text-2xs text-ink-3">({linkedMgr.managerName})</span>}
+              <CopyButton label="复制外部主号邮箱" onCopy={() => copyPlain(linkedMgr.managerEmail, "外部主号邮箱已复制")} />
+              <Tooltip label="把这个外部主号添加到软件账号列表">
+                <button
+                  type="button"
+                  onClick={() => app.set({ sheet: { kind: "add", email: linkedMgr.managerEmail, note: linkedMgr.managerName || "" } })}
+                  className="shrink-0 rounded-[5px] bg-surface px-1.5 py-0.5 text-2xs font-medium text-accent shadow-[inset_0_0_0_0.5px_var(--line-strong)] hover:bg-fill"
+                >
+                  + 入库
+                </button>
+              </Tooltip>
+            </div>
+          ) : linkedMgr?.managerName ? (
+            <div className="mt-1.5 flex items-center gap-1.5 text-xs">
+              <span className="shrink-0 text-ink-3">主号</span>
+              <span className="min-w-0 flex-1 truncate font-semibold text-ink">{linkedMgr.managerName}</span>
+              <span className="shrink-0 text-2xs text-ink-3">（Google 对普通成员隐藏了主号邮箱）</span>
+            </div>
+          ) : (
+            <p className="mt-1.5 text-xs text-ink-2">
+              已加入外部家庭组，点右上角「同步」自动读取所属主号，或点「手动绑定」指定。
+            </p>
+          )}
+          <p className="mt-1 text-2xs text-ink-3">若后续将该主号添加进本软件，会自动转为本库家庭组归属。</p>
+        </div>
+      )}
+
+      {/* 同组完整人员名册：把本库室友与不在本库内的外部管理员/成员全部清晰记录展示 */}
+      {displayRoster.length > 0 && (
+        <div className="rounded-[7px] bg-surface p-2 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
+          <div className="mb-1 flex items-center justify-between text-2xs text-ink-3">
+            <span className="font-semibold text-ink-2">同组全部成员</span>
+            <span className="tnum">
+              共 {totalHeadcount}/6 人{totalHeadcount < 6 ? ` · 空 ${6 - totalHeadcount}` : " · 已满"}
+            </span>
+          </div>
+          <div className="flex flex-col gap-1">
+            {displayRoster.map((r, idx) => {
+              const isSelf = Boolean(r.is_self || (r.email && sameGoogleEmail(r.email, a.email)));
+              const localAcc = !isSelf && r.email ? allAccounts.find((x) => sameGoogleEmail(x.email, r.email)) : undefined;
+              const roleText = r.role === "manager" ? "管理员" : r.role === "invited" ? "待接受" : "成员";
+              const primaryLabel = localAcc?.email || r.email || r.name || "未设昵称成员";
+              const subName = (localAcc?.email || r.email) && r.name ? r.name : "";
+              return (
+                <div key={`${r.role}-${r.email || r.name || idx}`} className="flex min-h-[24px] items-center gap-1.5 rounded-[5px] px-1 text-xs hover:bg-fill/60">
+                  <span
+                    className={cx(
+                      "w-10 shrink-0 text-2xs font-medium",
+                      r.role === "manager" ? "text-accent" : r.role === "invited" ? "text-warn" : "text-ink-3",
+                    )}
+                  >
+                    {roleText}
+                  </span>
+                  {localAcc ? (
+                    <button
+                      type="button"
+                      onClick={() => jumpToAccount(localAcc.id)}
+                      title={`本库账号 ${localAcc.email} · 点击跳转`}
+                      className="inline-flex min-w-0 flex-1 items-center gap-1 truncate text-left font-medium text-ink hover:text-accent"
+                    >
+                      <span className="truncate">{primaryLabel}</span>
+                      {subName && <span className="shrink-0 truncate text-2xs font-normal text-ink-3">({subName})</span>}
+                      <ArrowUpRight size={11} strokeWidth={2.2} className="shrink-0 text-accent" />
+                    </button>
+                  ) : (
+                    <span className="inline-flex min-w-0 flex-1 items-center gap-1 truncate text-ink">
+                      <span className={cx("truncate", !r.email && !r.name && "text-ink-3")}>{primaryLabel}</span>
+                      {subName && <span className="shrink-0 truncate text-2xs text-ink-3">({subName})</span>}
+                    </span>
+                  )}
+
+                  {isSelf ? (
+                    <span className="shrink-0 rounded-[4px] bg-fill px-1.5 py-0.5 text-2xs text-ink-3">本人</span>
+                  ) : localAcc ? (
+                    <button
+                      type="button"
+                      onClick={() => jumpToAccount(localAcc.id)}
+                      className="shrink-0 rounded-[4px] bg-accent-soft px-1.5 py-0.5 text-2xs font-medium text-accent hover:brightness-95"
+                    >
+                      本库
+                    </button>
+                  ) : (
+                    <span className="inline-flex shrink-0 items-center gap-1">
+                      <span className="rounded-[4px] bg-warn-soft px-1.5 py-0.5 text-2xs font-medium text-warn">外部</span>
+                      {r.email && (
+                        <>
+                          <CopyButton label="复制外部成员邮箱" onCopy={() => copyPlain(r.email!, "外部成员邮箱已复制")} />
+                          <Tooltip label="将此外部邮箱加入本库列表">
+                            <button
+                              type="button"
+                              onClick={() => app.set({ sheet: { kind: "add", email: r.email, note: r.name || "" } })}
+                              className="rounded-[4px] bg-fill px-1 py-0.5 text-2xs font-medium text-ink-2 hover:bg-fill-strong hover:text-ink"
+                            >
+                              +入库
+                            </button>
+                          </Tooltip>
+                        </>
+                      )}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <Collapse open={binding}>
+        <div className="rounded-[7px] bg-surface p-2 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              bindTo(customEmail);
+            }}
+            className="flex items-center gap-1.5"
+          >
+            <input
+              type="email"
+              value={customEmail}
+              onChange={(e) => setCustomEmail(e.target.value)}
+              placeholder="输入或点选下方本地车头邮箱"
+              className="h-7 min-w-0 flex-1 rounded-[6px] bg-fill px-2 text-xs text-ink outline-none focus:bg-surface focus:shadow-[0_0_0_1px_var(--accent)]"
+            />
+            <Button type="submit" size="xs" variant="primary">
+              保存
+            </Button>
+            {linkedMgr?.managerEmail && (
+              <Button type="button" size="xs" variant="ghost" onClick={() => bindTo("")}>
+                解绑
+              </Button>
+            )}
+          </form>
+          {managerCandidates.length > 0 && (
+            <div className="mt-1.5 flex max-h-[120px] flex-col gap-0.5 overflow-y-auto thin-scroll">
+              {managerCandidates.slice(0, 8).map((m) => {
+                const mReg = effectiveRegion(m);
+                const open = openFamilySeatsOf(m);
+                const mismatch = Boolean(myRegion && mReg && myRegion !== mReg);
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => bindTo(m.email)}
+                    className="flex h-6 items-center gap-1.5 rounded-[5px] px-1.5 text-left text-xs hover:bg-fill"
+                  >
+                    <span className="min-w-0 flex-1 truncate text-ink">{m.email}</span>
+                    <TierBadge tier={effectiveTier(m)} />
+                    {mReg && <span className={cx("font-mono text-2xs", mismatch ? "text-danger" : "text-ink-3")}>{mReg}</span>}
+                    <span className="shrink-0 text-2xs tnum text-ink-3">{open > 0 ? `空${open}` : "满"}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </Collapse>
+    </div>
+  );
+}
+
+function SeatSlotRow({
+  manager,
+  managerRegion,
+  slot,
+  seat,
+  allSeats,
+  now,
+  editing,
+  onStartEdit,
+  onCloseEdit,
+  onSaveSeat,
+}: {
+  manager: Account;
+  managerRegion: string;
+  slot: number;
+  seat?: FamilySeat;
+  allSeats: FamilySeat[];
+  now: number;
+  editing: boolean;
+  onStartEdit: () => void;
+  onCloseEdit: () => void;
+  onSaveSeat: (next: FamilySeat | null, okMsg: string) => void;
+}) {
+  const allAccounts = useStore(app, visibleAccounts);
+  const topo = useStore(app, familyTopology);
+  const [pickOpen, setPickOpen] = useState(false);
+  const pickBtnRef = useRef<HTMLButtonElement>(null);
+
+  const [email, setEmail] = useState(seat?.email || "");
+  const [note, setNote] = useState(seat?.note || "");
+  const [expiresAt, setExpiresAt] = useState(seat?.expires_at || "");
+  const [status, setStatus] = useState<"joined" | "invited">(seat?.status === "invited" ? "invited" : "joined");
+
+  useEffect(() => {
+    if (editing) {
+      setEmail(seat?.email || "");
+      setNote(seat?.note || "");
+      setExpiresAt(seat?.expires_at || "");
+      setStatus(seat?.status === "invited" ? "invited" : "joined");
+    }
+  }, [editing, seat]);
+
+  const localChild = seat?.email ? allAccounts.find((x) => x.id !== manager.id && sameGoogleEmail(x.email, seat.email)) : undefined;
+  const childRegion = localChild ? effectiveRegion(localChild) : "";
+  const regionMismatch = Boolean(managerRegion && childRegion && managerRegion !== childRegion);
+  const childCooldown = localChild ? familyCooldownOf(localChild.perks?.family_left_date, now) : null;
+  const daysLeft = calendarDaysUntil(seat?.expires_at, now);
+  const isOverdue = daysLeft !== null && daysLeft < 0;
+  const isImminent = daysLeft !== null && daysLeft >= 0 && daysLeft <= 3;
+
+  // 本地可拉上车的候选小号：自动识别冷却期、跨区锁区、已在其它车上的号并给足提示
+  const usedEmails = new Set(allSeats.map((s) => (s.email ? canonicalGmail(s.email) : "")).filter(Boolean));
+  const localCandidates = allAccounts
+    .filter((x) => x.id !== manager.id && !usedEmails.has(canonicalGmail(x.email)) && x.perks?.family_role !== "manager")
+    .map((x) => {
+      const reg = effectiveRegion(x);
+      const cd = familyCooldownOf(x.perks?.family_left_date, now);
+      const otherMgr = topo.managerOfId.get(x.id);
+      const alreadyInOther = Boolean(otherMgr && otherMgr.manager?.id !== manager.id);
+      const mismatch = Boolean(managerRegion && reg && reg !== managerRegion);
+      const blocked = Boolean(cd?.active || mismatch || alreadyInOther);
+      return { acc: x, reg, cd, alreadyInOther, mismatch, blocked };
+    })
+    .sort((x, y) => {
+      if (x.blocked !== y.blocked) return x.blocked ? 1 : -1;
+      const sx = managerRegion && x.reg === managerRegion ? 1 : 0;
+      const sy = managerRegion && y.reg === managerRegion ? 1 : 0;
+      return sy - sx || x.acc.id - y.acc.id;
+    });
+
+  if (editing) {
+    const submit = () => {
+      const cleanEmail = email.trim().toLowerCase();
+      const cleanNote = note.trim();
+      const cleanExp = expiresAt.trim();
+      if (!cleanEmail && !cleanNote && !cleanExp && !seat?.name) {
+        onCloseEdit();
+        return;
+      }
+      onSaveSeat(
+        {
+          slot,
+          email: cleanEmail,
+          name: cleanEmail && cleanEmail !== seat?.email ? "" : seat?.name,
+          status,
+          note: cleanNote,
+          expires_at: cleanExp,
+        },
+        `#${slot} 号车位已保存`,
+      );
+    };
+    return (
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            onCloseEdit();
+          }
+        }}
+        className="flex flex-col gap-1.5 rounded-[7px] bg-surface p-2 shadow-[0_0_0_1px_var(--accent)]"
+      >
+        <div className="flex items-center justify-between gap-1.5 text-2xs">
+          <span className="font-semibold text-accent">编辑 #{slot} 号车位</span>
+          <div className="inline-flex rounded-[6px] bg-fill p-0.5">
+            {(["joined", "invited"] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setStatus(st)}
+                className={cx(
+                  "rounded-[4.5px] px-1.5 py-0.5 text-2xs font-medium transition-colors",
+                  status === st ? "bg-surface text-ink shadow-thumb" : "text-ink-3 hover:text-ink-2",
+                )}
+              >
+                {st === "joined" ? "已入组" : "邀请待接受"}
+              </button>
+            ))}
+          </div>
+        </div>
+        <input
+          type="email"
+          autoFocus
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          placeholder="成员邮箱（可选，填本地小号邮箱自动认亲）"
+          className="h-7 w-full rounded-[6px] bg-fill px-2 font-mono text-xs text-ink outline-none focus:bg-surface focus:shadow-[0_0_0_1px_var(--accent)]"
+        />
+        <input
+          type="text"
+          maxLength={80}
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder="车友备注（如：闲鱼老张 ¥35/月、自用小号）"
+          className="h-7 w-full rounded-[6px] bg-fill px-2 text-xs text-ink outline-none focus:bg-surface focus:shadow-[0_0_0_1px_var(--accent)]"
+        />
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="text-2xs text-ink-3">到期日</span>
+          <input
+            type="date"
+            value={expiresAt}
+            onChange={(e) => setExpiresAt(e.target.value)}
+            className="h-6 rounded-[6px] bg-fill px-1.5 font-mono text-2xs text-ink outline-none focus:bg-surface focus:shadow-[0_0_0_1px_var(--accent)]"
+          />
+          <button
+            type="button"
+            onClick={() => setExpiresAt(addMonthsYmd(1, expiresAt))}
+            className="h-6 rounded-[5px] bg-fill px-1.5 text-2xs font-medium text-ink-2 hover:bg-fill-strong hover:text-ink"
+          >
+            +1月
+          </button>
+          <button
+            type="button"
+            onClick={() => setExpiresAt(addMonthsYmd(3, expiresAt))}
+            className="h-6 rounded-[5px] bg-fill px-1.5 text-2xs font-medium text-ink-2 hover:bg-fill-strong hover:text-ink"
+          >
+            +1季
+          </button>
+          {expiresAt && (
+            <button type="button" onClick={() => setExpiresAt("")} className="text-2xs text-ink-3 hover:text-ink">
+              清除
+            </button>
+          )}
+        </div>
+        <div className="flex justify-end gap-1.5 pt-0.5">
+          <Button type="button" size="xs" variant="ghost" onClick={onCloseEdit}>
+            取消
+          </Button>
+          <Button type="submit" size="xs" variant="primary" icon={Check}>
+            保存
+          </Button>
+        </div>
+      </form>
+    );
+  }
+
+  if (!seat) {
+    return (
+      <div className="flex h-7 items-center gap-1.5 rounded-[7px] border border-dashed border-[var(--line-strong)] px-2 text-xs">
+        <span className="w-4 shrink-0 font-mono text-2xs text-ink-3">#{slot}</span>
+        <span className="flex-1 truncate text-ink-3">空车位</span>
+        {localCandidates.length > 0 && (
+          <>
+            <button
+              ref={pickBtnRef}
+              type="button"
+              onClick={() => setPickOpen((v) => !v)}
+              className="inline-flex h-5 items-center gap-0.5 rounded-[5px] px-1.5 text-2xs font-medium text-accent hover:bg-accent-soft"
+            >
+              <UserPlus size={11} strokeWidth={2.1} /> 选小号
+            </button>
+            <Popover open={pickOpen} onClose={() => setPickOpen(false)} anchor={pickBtnRef} className="max-h-[260px] w-[280px] overflow-y-auto p-1.5 thin-scroll">
+              <p className="px-2 py-1 text-2xs font-semibold text-ink-3">
+                挑本地账号上 #{slot} 号车位{managerRegion ? `（车头 ${managerRegion}）` : ""}
+              </p>
+              {localCandidates.map(({ acc, reg, cd, alreadyInOther, mismatch }) => {
+                const warnTag = cd?.active
+                  ? `冷却剩${cd.daysLeft}天`
+                  : mismatch
+                    ? `${reg}≠${managerRegion}`
+                    : alreadyInOther
+                      ? "已在别组"
+                      : reg
+                        ? reg
+                        : "";
+                return (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    onClick={() => {
+                      setPickOpen(false);
+                      onSaveSeat({ slot, email: acc.email, status: "joined", note: acc.note ? acc.note.slice(0, 30) : "" }, `已将 ${acc.email} 放入 #${slot} 号车位`);
+                    }}
+                    className={cx(
+                      "flex h-7 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-xs transition-colors hover:bg-fill",
+                      (cd?.active || mismatch || alreadyInOther) && "opacity-60",
+                    )}
+                  >
+                    <Avatar src={acc.has_avatar ? `/api/accounts/${acc.id}/avatar` : undefined} email={acc.email} size={18} />
+                    <span className="min-w-0 flex-1 truncate text-ink">{acc.email}</span>
+                    {warnTag && (
+                      <span
+                        className={cx(
+                          "shrink-0 rounded-[4px] px-1 text-2xs font-medium",
+                          cd?.active || mismatch ? "bg-warn-soft text-warn" : alreadyInOther ? "bg-fill text-ink-3" : "bg-ok-soft text-ok",
+                        )}
+                      >
+                        {warnTag}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </Popover>
+          </>
+        )}
+        <button
+          type="button"
+          onClick={onStartEdit}
+          className="inline-flex h-5 items-center gap-0.5 rounded-[5px] px-1.5 text-2xs font-medium text-ink-2 hover:bg-fill hover:text-ink"
+        >
+          <Plus size={11} strokeWidth={2.2} /> 记车友
+        </button>
+      </div>
+    );
+  }
+
+  const invited = seat.status === "invited";
+  const displayTitle = localChild?.email || seat.email || seat.name || "已占坑位";
+
+  return (
+    <div
+      className={cx(
+        "group/seat flex flex-col gap-0.5 rounded-[7px] bg-surface px-2 py-1.5 shadow-[inset_0_0_0_0.5px_var(--line-strong)]",
+        isOverdue && "bg-danger-soft/55 shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--danger)_35%,transparent)]",
+        !isOverdue && isImminent && "bg-warn-soft/55 shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--warn)_35%,transparent)]",
+      )}
+    >
+      <div className="flex items-center gap-1.5">
+        <span className="w-4 shrink-0 font-mono text-2xs text-ink-3">#{slot}</span>
+        <Tooltip label={invited ? "邀请待接受（点一下可改为已入组）" : "已入组（点一下可改为邀请待接受）"}>
+          <button
+            type="button"
+            onClick={() =>
+              onSaveSeat(
+                { ...seat, status: invited ? "joined" : "invited" },
+                invited ? `#${slot} 已标为已入组` : `#${slot} 已标为邀请待接受`,
+              )
+            }
+            className="inline-flex items-center gap-1 rounded-full px-1 py-0.5 hover:bg-fill"
+          >
+            <span className={cx("size-1.5 rounded-full", invited ? "breathe bg-warn-dot" : "bg-ok-dot")} />
+            {invited && <span className="text-2xs font-medium text-warn">待接受</span>}
+          </button>
+        </Tooltip>
+
+        {localChild ? (
+          <button
+            type="button"
+            onClick={() => jumpToAccount(localChild.id)}
+            title="本库子号 · 点击跳转到该账号详情"
+            className="inline-flex min-w-0 flex-1 items-center gap-1 truncate text-left text-xs font-medium text-ink hover:text-accent"
+          >
+            <span className="truncate">{displayTitle}</span>
+            {seat.name && localChild.email && <span className="shrink-0 truncate text-2xs font-normal text-ink-3">({seat.name})</span>}
+            <ArrowUpRight size={11} strokeWidth={2.2} className="shrink-0 text-accent" />
+          </button>
+        ) : (
+          <span className="inline-flex min-w-0 flex-1 items-center gap-1 truncate text-xs font-medium text-ink">
+            <span className="truncate">{displayTitle}</span>
+            {seat.email && seat.name && <span className="shrink-0 truncate text-2xs font-normal text-ink-3">({seat.name})</span>}
+          </span>
+        )}
+
+        {localChild ? (
+          <span className="shrink-0 rounded-[4px] bg-accent-soft px-1.5 py-0.5 text-2xs font-medium text-accent">本库</span>
+        ) : (
+          <span className="shrink-0 rounded-[4px] bg-warn-soft px-1.5 py-0.5 text-2xs font-medium text-warn">外部</span>
+        )}
+
+        {regionMismatch && (
+          <Tooltip label={`跨区警告：该子号为 ${childRegion}，与车头 ${managerRegion} 锁区不同`}>
+            <span className="shrink-0 rounded-[4px] bg-danger-soft px-1 font-mono text-2xs font-semibold text-danger">
+              {childRegion}≠{managerRegion}
+            </span>
+          </Tooltip>
+        )}
+        {invited && childCooldown?.active && (
+          <Tooltip label={`该子号处于 12 个月换组冷却期，还剩 ${childCooldown.daysLeft} 天`}>
+            <span className="shrink-0 rounded-[4px] bg-warn-soft px-1 text-2xs font-medium text-warn">冷却中</span>
+          </Tooltip>
+        )}
+
+        {seat.email && !localChild && (
+          <>
+            <CopyButton label="复制成员邮箱" onCopy={() => copyPlain(seat.email!, "成员邮箱已复制")} className="opacity-0 group-hover/seat:opacity-100" />
+            <Tooltip label="将此外部成员邮箱加入本库列表">
+              <button
+                type="button"
+                onClick={() => app.set({ sheet: { kind: "add", email: seat.email, note: seat.name || seat.note || "" } })}
+                className="hidden rounded-[4px] bg-fill px-1 py-0.5 text-2xs font-medium text-ink-2 hover:bg-fill-strong hover:text-ink group-hover/seat:inline-flex"
+              >
+                +入库
+              </button>
+            </Tooltip>
+          </>
+        )}
+        <IconButton icon={Pencil} size="xs" label="编辑车位备注与到期日" onClick={onStartEdit} className="-mr-0.5" />
+        <IconButton
+          icon={X}
+          size="xs"
+          tone="danger"
+          label="清空此车位记录"
+          onClick={() => onSaveSeat(null, `已清空 #${slot} 号车位`)}
+          className="-mr-1"
+        />
+      </div>
+
+      <div className="flex items-center gap-1.5 pl-[22px] text-2xs">
+        <button
+          type="button"
+          onClick={onStartEdit}
+          className={cx("min-w-0 flex-1 truncate text-left hover:underline", seat.note ? "text-ink-2" : "text-ink-3/75")}
+        >
+          {seat.note || "+ 备注车友 / 价格"}
+        </button>
+        {seat.expires_at ? (
+          <button
+            type="button"
+            onClick={onStartEdit}
+            className={cx(
+              "shrink-0 font-mono tnum hover:underline",
+              isOverdue ? "font-semibold text-danger" : isImminent ? "font-medium text-warn" : "text-ink-3",
+            )}
+          >
+            {seat.expires_at.slice(5)}{" "}
+            {daysLeft === 0 ? "今到期" : daysLeft !== null && daysLeft < 0 ? `超${-daysLeft}天` : daysLeft !== null && daysLeft <= 7 ? `剩${daysLeft}天` : "到期"}
+          </button>
+        ) : (
+          <button type="button" onClick={onStartEdit} className="shrink-0 text-ink-3/75 hover:text-ink-2">
+            + 到期日
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function FamilySeatMenu({ a }: { a: Account }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLButtonElement>(null);
@@ -1482,10 +2489,12 @@ function FamilySeatMenu({ a }: { a: Account }) {
     role === "manager"
       ? `家长 · 空 ${freeSeats}/5`
       : role === "member"
-        ? "家庭成员"
+        ? used > 0
+          ? `家庭组成员 · ${used}/6 人`
+          : "家庭组成员"
         : role === "none"
           ? "未建组"
-          : "未记席位";
+          : "设角色";
 
   const choices: { label: string; hint?: string; role: "none" | "manager" | "member" | ""; members: number }[] = [
     { label: "未建家庭组", hint: "可拉 5 人", role: "none", members: 0 },
@@ -1495,7 +2504,7 @@ function FamilySeatMenu({ a }: { a: Account }) {
     { label: "家长 · 空 2/5", hint: "已占 4 人", role: "manager", members: 4 },
     { label: "家长 · 空 1/5", hint: "已占 5 人", role: "manager", members: 5 },
     { label: "家长 · 已满 (0/5)", hint: "满员 6 人", role: "manager", members: 6 },
-    { label: "家庭组成员", hint: "共享主号权益", role: "member", members: 0 },
+    { label: "家庭组成员", hint: "挂靠车头主号", role: "member", members: 0 },
   ];
 
   return (
@@ -1516,7 +2525,27 @@ function FamilySeatMenu({ a }: { a: Account }) {
             label: c.label,
             hint: c.hint,
             checked: role === c.role && (c.role !== "manager" || (p?.family_members || 1) === c.members),
-            onSelect: () => patchPerks(a, { family_role: c.role, family_members: c.members, family_pending: 0 }),
+            onSelect: () => {
+              const prevRole = p?.family_role || "";
+              const prevMem = p?.family_members || 0;
+              const prevPend = p?.family_pending || 0;
+              const leavingGroup = (prevRole === "member" || prevRole === "manager") && c.role === "none";
+              patchPerks(
+                a,
+                {
+                  family_role: c.role,
+                  family_members: c.members,
+                  family_pending: c.role === "manager" ? p?.family_pending || 0 : 0,
+                  ...(leavingGroup && !p?.family_left_date ? { family_left_date: todayStr() } : {}),
+                },
+                leavingGroup && !p?.family_left_date
+                  ? {
+                      okMsg: "已改为未建组，并自动记录今天退组（计算 12 个月换组冷却）",
+                      undoPatch: { family_role: prevRole, family_members: prevMem, family_pending: prevPend, family_left_date: "" },
+                    }
+                  : undefined,
+              );
+            },
           }))}
         />
       </Popover>

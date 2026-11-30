@@ -1,9 +1,12 @@
 import { AnimatePresence, motion } from "motion/react";
-import { AlertTriangle, ArrowDownUp, Check, Search, SlidersHorizontal, Sparkles, Tag, X } from "lucide-react";
+import { AlertTriangle, ArrowDownUp, Check, GitBranch, Search, SlidersHorizontal, Sparkles, Tag, Users, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { app, resetListViewAuto, select, setListView, toggleListCol, visibleAccounts } from "../lib/app";
+import { app, familyTopology, resetListViewAuto, select, setListView, toggleFamilyTree, toggleListCol, visibleAccounts } from "../lib/app";
 import { countColumnData, desiredColumns, LIST_COLUMNS } from "../lib/columns";
-import { accountNeedsAuth, accountNeedsPassword, hasUrgentBilling, healthOf, tierGroupOf, type Filter, type Scope, type Sort, type TierGroup } from "../lib/health";
+import {
+  accountNeedsAuth, accountNeedsPassword, hasFamilyAttention, hasUrgentBilling, healthOf, isExternalFamilyMember, openFamilySeatsOf, tierGroupOf,
+  type Filter, type Scope, type Sort, type TierGroup,
+} from "../lib/health";
 import { useStore, shallowEqual } from "../lib/store";
 import { fade, spring } from "../lib/motion";
 import { IconButton, Kbd, cx } from "../ui/button";
@@ -15,7 +18,12 @@ export function Toolbar() {
   const counts = useStore(
     app,
     (s) => {
-      const c = { all: 0, disabled: 0, password: 0, auth: 0, risk: 0, changed: 0, billing: 0, ultra: 0, pro: 0, free: 0 };
+      const c = {
+        all: 0, disabled: 0, password: 0, auth: 0, risk: 0, changed: 0, billing: 0,
+        familyOpen: 0, familySeats: 0, familyDue: 0, familyExternal: 0, hasFamilyAny: 0,
+        ultra: 0, pro: 0, free: 0,
+      };
+      const topo = familyTopology(s);
       for (const a of visibleAccounts(s)) {
         const h = healthOf(a);
         c.all++;
@@ -25,6 +33,14 @@ export function Toolbar() {
         if (h === "risk") c.risk++;
         if (h === "changed") c.changed++;
         if (hasUrgentBilling(a)) c.billing++;
+        const openSeats = openFamilySeatsOf(a);
+        if (openSeats > 0) {
+          c.familyOpen++;
+          c.familySeats += openSeats;
+        }
+        if (hasFamilyAttention(a)) c.familyDue++;
+        if (isExternalFamilyMember(a, topo)) c.familyExternal++;
+        if (a.perks?.family_role || a.perks?.family_seats?.length || a.perks?.family_manager || a.perks?.family_manager_name) c.hasFamilyAny++;
         const g = tierGroupOf(a);
         if (g) c[g]++;
       }
@@ -97,10 +113,35 @@ export function Toolbar() {
               <span className="tnum">{counts.billing} 待退订</span>
             </motion.button>
           )}
+          {(counts.familyDue > 0 || scope === "family_due") && (
+            <motion.button
+              key="family-due-scope"
+              type="button"
+              initial={{ opacity: 0, scale: 0.9 }}
+              animate={{ opacity: 1, scale: 1, transition: spring.snap }}
+              exit={{ opacity: 0, scale: 0.9, transition: fade.out }}
+              title="家庭组有拼车席位 3 天内到期/已超期，或漏开 Google One 家庭共享"
+              onClick={() => app.set({ scope: scope === "family_due" ? "all" : "family_due" })}
+              className={cx(
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors duration-[120ms]",
+                scope === "family_due" ? "bg-warn-dot text-white shadow-thumb" : "bg-warn-soft text-warn hover:brightness-95",
+              )}
+            >
+              <Users size={12} strokeWidth={2.2} />
+              <span className="tnum">{counts.familyDue} 车位待办</span>
+            </motion.button>
+          )}
         </AnimatePresence>
         {tierItems.length > 1 && (
-          <Segmented id="tier" size="sm" items={tierItems} value={scope === "billing" ? "all" : scope} onChange={(v) => app.set({ scope: v })} />
+          <Segmented
+            id="tier"
+            size="sm"
+            items={tierItems}
+            value={scope === "billing" || scope === "family_open" || scope === "family_due" || scope === "family_external" ? "all" : scope}
+            onChange={(v) => app.set({ scope: v })}
+          />
         )}
+        <FamilyMenu counts={counts} />
         <TagFilter />
         <ColumnsMenu />
         <SortMenu />
@@ -322,8 +363,159 @@ function ColumnsMenu() {
   );
 }
 
+function FamilyMenu({
+  counts,
+}: {
+  counts: { familyOpen: number; familySeats: number; familyDue: number; familyExternal: number; hasFamilyAny: number; ultra: number; pro: number };
+}) {
+  const scope = useStore(app, (s) => s.scope);
+  const familyTree = useStore(app, (s) => s.familyTree);
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLButtonElement>(null);
+
+  const hasRelevant =
+    counts.hasFamilyAny > 0 ||
+    counts.familyOpen > 0 ||
+    counts.familyExternal > 0 ||
+    counts.ultra > 0 ||
+    counts.pro > 0 ||
+    familyTree ||
+    scope === "family_open" ||
+    scope === "family_due" ||
+    scope === "family_external";
+  if (!hasRelevant) return null;
+
+  const isActive = familyTree || scope === "family_open" || scope === "family_due" || scope === "family_external";
+
+  return (
+    <>
+      {scope === "family_open" && (
+        <span className="inline-flex shrink-0 items-center">
+          <button
+            type="button"
+            onClick={() => app.set({ scope: "all" })}
+            className="inline-flex h-7 items-center gap-1 rounded-full bg-accent-soft pl-2.5 pr-1.5 text-xs font-medium text-accent transition-colors duration-[120ms] hover:brightness-95"
+          >
+            <span className="tnum">空车位 ({counts.familySeats})</span>
+            <X size={11} strokeWidth={2.4} />
+          </button>
+        </span>
+      )}
+      {scope === "family_external" && (
+        <span className="inline-flex shrink-0 items-center">
+          <button
+            type="button"
+            onClick={() => app.set({ scope: "all" })}
+            className="inline-flex h-7 items-center gap-1 rounded-full bg-warn-soft pl-2.5 pr-1.5 text-xs font-medium text-warn transition-colors duration-[120ms] hover:brightness-95"
+          >
+            <span className="tnum">外部家庭组 ({counts.familyExternal})</span>
+            <X size={11} strokeWidth={2.4} />
+          </button>
+        </span>
+      )}
+      <span className="relative inline-flex">
+        <IconButton
+          ref={ref}
+          icon={Users}
+          label={familyTree ? "家庭组筛选与一拖五树状视图（已开启）" : "家庭组空车位筛选与一拖五视图"}
+          active={open || isActive}
+          onClick={() => setOpen((v) => !v)}
+          className={cx(isActive && "text-accent")}
+        />
+        {familyTree && <span className="pointer-events-none absolute right-1 top-1 size-1.5 rounded-full bg-accent" />}
+      </span>
+      <Popover open={open} onClose={() => setOpen(false)} anchor={ref} className="w-[258px] p-2">
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center justify-between gap-2 rounded-[8px] bg-surface-2 px-2.5 py-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1 text-xs font-semibold text-ink">
+                <GitBranch size={12} strokeWidth={2.1} className="text-accent" />
+                <span>一拖五树状折叠视图</span>
+              </div>
+              <p className="mt-0.5 whitespace-nowrap text-2xs text-ink-3">车头下方自动缩进聚合本地子号</p>
+            </div>
+            <Switch checked={familyTree} label="一拖五树状折叠视图" onChange={toggleFamilyTree} />
+          </div>
+
+          <p className="px-2 pt-1.5 text-2xs font-semibold tracking-[0.03em] text-ink-3">拼车与车位快速筛选</p>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={scope === "family_open"}
+            onClick={() => {
+              app.set({ scope: scope === "family_open" ? "all" : "family_open" });
+              setOpen(false);
+            }}
+            className="flex h-7 items-center gap-2 rounded-[7px] px-2 text-left text-sm text-ink transition-colors duration-[80ms] hover:bg-fill"
+          >
+            <span
+              className={cx(
+                "grid size-4 shrink-0 place-items-center rounded-[4.5px] transition-colors duration-[120ms]",
+                scope === "family_open" ? "bg-accent text-accent-fg" : "bg-fill shadow-[inset_0_0_0_1px_var(--line-strong)]",
+              )}
+            >
+              {scope === "family_open" && <Check size={11} strokeWidth={2.8} />}
+            </span>
+            <span className="flex-1 truncate">有空车位的车头号</span>
+            <span className="text-2xs tnum text-ink-3">
+              {counts.familyOpen > 0 ? `${counts.familyOpen} 车 · 空 ${counts.familySeats}` : "暂无"}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={scope === "family_due"}
+            onClick={() => {
+              app.set({ scope: scope === "family_due" ? "all" : "family_due" });
+              setOpen(false);
+            }}
+            className="flex h-7 items-center gap-2 rounded-[7px] px-2 text-left text-sm text-ink transition-colors duration-[80ms] hover:bg-fill"
+          >
+            <span
+              className={cx(
+                "grid size-4 shrink-0 place-items-center rounded-[4.5px] transition-colors duration-[120ms]",
+                scope === "family_due" ? "bg-accent text-accent-fg" : "bg-fill shadow-[inset_0_0_0_1px_var(--line-strong)]",
+              )}
+            >
+              {scope === "family_due" && <Check size={11} strokeWidth={2.8} />}
+            </span>
+            <span className="flex-1 truncate">车位临期 / 未开共享</span>
+            <span className={cx("text-2xs tnum", counts.familyDue > 0 ? "font-medium text-warn" : "text-ink-3")}>
+              {counts.familyDue > 0 ? `${counts.familyDue} 号` : "正常"}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={scope === "family_external"}
+            onClick={() => {
+              app.set({ scope: scope === "family_external" ? "all" : "family_external" });
+              setOpen(false);
+            }}
+            className="flex h-7 items-center gap-2 rounded-[7px] px-2 text-left text-sm text-ink transition-colors duration-[80ms] hover:bg-fill"
+          >
+            <span
+              className={cx(
+                "grid size-4 shrink-0 place-items-center rounded-[4.5px] transition-colors duration-[120ms]",
+                scope === "family_external" ? "bg-accent text-accent-fg" : "bg-fill shadow-[inset_0_0_0_1px_var(--line-strong)]",
+              )}
+            >
+              {scope === "family_external" && <Check size={11} strokeWidth={2.8} />}
+            </span>
+            <span className="flex-1 truncate">外部家庭组（主号非本库）</span>
+            <span className={cx("text-2xs tnum", counts.familyExternal > 0 ? "font-medium text-warn" : "text-ink-3")}>
+              {counts.familyExternal > 0 ? `${counts.familyExternal} 号` : "暂无"}
+            </span>
+          </button>
+        </div>
+      </Popover>
+    </>
+  );
+}
+
 const sorts: { value: Sort; label: string }[] = [
   { value: "smart", label: "在用、能用的在前" },
+  { value: "family", label: "按家庭空车位数" },
   { value: "renewal", label: "按扣费/到期日" },
   { value: "flow", label: "按剩余 Flow 积分" },
   { value: "colab", label: "按剩余 Colab CU" },

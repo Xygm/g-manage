@@ -630,3 +630,5 @@ func uiApplyPrefs() {
 func showError(msg string) {
 	call(pMessageBoxW, 0, uintptr(unsafe.Pointer(utf16(msg))), uintptr(unsafe.Pointer(utf16("谷歌账号管理"))), 0x10) // MB_ICONERROR
 }
+
+func processHasVisibleWindow(pid int) bool { return pid > 0 }

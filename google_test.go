@@ -212,3 +212,25 @@ func TestSummarizeGoogleError_ValidationLink(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestBuildUserAgentsAndAutoRefreshCandidates(t *testing.T) {
+	uaMac := buildUpstreamUA("darwin", "arm64", "", "")
+	if !strings.Contains(uaMac, "antigravity/hub/2.33.0") || !strings.Contains(uaMac, "os_type=darwin; arch=arm64;") {
+		t.Fatalf("unexpected macOS UA: %s", uaMac)
+	}
+	// 低版本（例如误拿到 VS Code 的 1.99.0）绝不降级覆盖兜底版本。
+	uaNoDowngrade := buildUpstreamUA("windows", "amd64", "1.99.0", "")
+	if !strings.Contains(uaNoDowngrade, "antigravity/hub/2.33.0") {
+		t.Fatalf("hub version must not downgrade below baseline: %s", uaNoDowngrade)
+	}
+	uaUpgraded := buildUpstreamUA("windows", "amd64", "2.41.2", "1098765432")
+	if uaUpgraded != "antigravity/hub/2.41.2 (aidev_client; os_type=windows; arch=amd64; cl=1098765432)" {
+		t.Fatalf("unexpected upgraded UA: %s", uaUpgraded)
+	}
+	if got := buildOAuthUA("1.98.2", "4.5.1"); got != "vscode/1.98.2 (Antigravity/4.5.1)" {
+		t.Fatalf("unexpected upgraded OAuth UA: %s", got)
+	}
+	if got := buildOAuthUA("bad", "4.1.0"); got != "vscode/1.X.X (Antigravity/4.3.0)" {
+		t.Fatalf("unexpected fallback OAuth UA: %s", got)
+	}
+}

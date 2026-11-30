@@ -21,6 +21,7 @@ var openTargets = map[string]string{
 	"colab":         "https://colab.research.google.com/",
 	"benefits":      "https://me.developers.google.com/benefits",
 	"family":        "https://myaccount.google.com/family/details",
+	"one_settings":  "https://one.google.com/settings",
 }
 
 // allowGoogleURL 校验要在账号独立浏览器里打开的 Google 官方链接（如账号安全验证页）。

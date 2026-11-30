@@ -256,7 +256,7 @@ func (g *googleClient) probeChat(ctx context.Context, accessToken, project strin
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "text/event-stream")
-		req.Header.Set("User-Agent", upstreamUserAgent)
+		req.Header.Set("User-Agent", upstreamUserAgent())
 
 		resp, err := g.http.Do(req)
 		if err != nil {
@@ -309,6 +309,10 @@ func (a *App) checkAccountService(w http.ResponseWriter, r *http.Request) {
 	}
 	if acc.RefreshToken == "" {
 		writeErr(w, errors.New("这个账号还没授权，请先点右侧「授权」"))
+		return
+	}
+	if !acc.ServiceDisabled && r.URL.Query().Get("force") != "1" {
+		writeErr(w, errors.New("该账号当前未显示停用；对话探针会发送非官方测试消息，平时刷新额度即可，确需检测请确认风险后继续"))
 		return
 	}
 	st, err := a.store.GetSettings()

@@ -63,6 +63,7 @@ func main() {
 	}
 
 	app := &App{store: store, dataDir: dir, addr: *listenAddr, pending: map[string]pendingAuth{}}
+	app.healStaleFamilyLinks()
 	srv := &http.Server{Handler: app.routes(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {

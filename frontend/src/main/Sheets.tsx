@@ -58,14 +58,16 @@ export function AccountSheet() {
       setInitialJson(JSON.stringify({ ...init, riskStr: String(editing.risk_days) }));
       setMore(!!(editing.proxy || editing.profile_dir || editing.chrome_profile));
     } else {
-      const init = blank(defaultRisk);
+      const prefillEmail = sheet?.kind === "add" && sheet.email ? sheet.email : "";
+      const prefillNote = sheet?.kind === "add" && sheet.note ? sheet.note : "";
+      const init = { ...blank(defaultRisk), email: prefillEmail, note: prefillNote };
       setF(init);
       setRiskStr(String(defaultRisk));
       setInitialJson(JSON.stringify({ ...init, riskStr: String(defaultRisk) }));
       setMore(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, editId]);
+  }, [open, editId, sheet?.kind === "add" ? sheet.email : ""]);
 
   const dirty = open && initialJson !== "" && JSON.stringify({ ...f, riskStr }) !== initialJson;
 
@@ -458,7 +460,7 @@ export function SettingsSheet() {
           </Field>
         </Section>
         <Section title="额度">
-          <Field label="后台自动刷新" error={e("auto_refresh_minutes")} hint="程序开着时按这个间隔刷新所有已授权号的额度；填 0 = 不自动刷新">
+          <Field label="后台自动刷新" error={e("auto_refresh_minutes")} hint="仅刷新客户端正在用的号与已到重置时间的号（附带随机时间抖动防风控），闲置号按需查；填 0 = 不自动刷新">
             {(id) => (
               <label className="flex items-center gap-1.5 whitespace-nowrap text-sm text-ink-2">
                 <span>每</span>

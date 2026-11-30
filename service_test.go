@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestServiceDisabledEvidence(t *testing.T) {
@@ -192,5 +193,73 @@ func TestServiceStatusStoreFlow(t *testing.T) {
 	}
 	if got.ServiceDisabled || got.ServiceErrorID != "" || got.AppealAt != 0 {
 		t.Fatalf("service state was not cleared: %+v", got)
+	}
+}
+
+func TestCheckAccountServiceGuardAndAutoRefreshFilter(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "gam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.db.Close()
+
+	acc := Account{Email: "healthy@gmail.com", LoginDate: today(), RiskDays: 7, RefreshToken: "1//healthy-token"}
+	if err := acc.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateAccount(&acc); err != nil {
+		t.Fatal(err)
+	}
+
+	app := &App{store: store, addr: "127.0.0.1:17800", pending: map[string]pendingAuth{}}
+	handler := app.routes()
+
+	// 正常未停用账号：未带 force=1 时直接拦截，不发任何探测包。
+	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:17800/api/accounts/%d/service-check", acc.ID), nil)
+	req.Header.Set("X-Requested-With", "gam")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "未显示停用") {
+		t.Fatalf("expected healthy account probe without force=1 to be blocked, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 验证后台自动刷新筛选逻辑：只挑在用号、新授权未查号、已过 reset_time 待回血号。
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	mkQuota := func(rem float64, reset string) string {
+		b, _ := json.Marshal(QuotaInfo{
+			Tier: "PRO",
+			Groups: []QuotaGroup{{
+				DisplayName: "Gemini Models",
+				Buckets:     []QuotaBucket{{Window: "5h", RemainingFraction: rem, ResetTime: reset}},
+			}},
+		})
+		return string(b)
+	}
+
+	accs := []Account{
+		{ID: 1, RefreshToken: "rt", QuotaJSON: mkQuota(1.0, "2026-11-29T16:00:00Z"), QuotaAt: now.Add(-time.Hour).Unix()},         // 在用满额号 → 刷
+		{ID: 2, RefreshToken: "rt", QuotaJSON: mkQuota(1.0, "2026-11-29T16:00:00Z"), QuotaAt: now.Add(-time.Hour).Unix()},         // 闲置满额号 → 跳过
+		{ID: 3, RefreshToken: "rt", QuotaJSON: mkQuota(0.2, "2026-11-29T14:00:00Z"), QuotaAt: now.Add(-time.Hour).Unix()},         // 闲置未到重置点 → 跳过
+		{ID: 4, RefreshToken: "rt", QuotaJSON: mkQuota(0.0, "2026-11-29T11:30:00Z"), QuotaAt: now.Add(-2 * time.Hour).Unix()},     // 闲置已过重置点且未刷过 → 刷
+		{ID: 5, RefreshToken: "rt", QuotaJSON: mkQuota(0.0, "2026-11-29T11:30:00Z"), QuotaAt: now.Add(-10 * time.Minute).Unix()},  // 重置点后已刷过 → 跳过防死循环
+		{ID: 6, RefreshToken: "rt"},                                                                                               // 新授权未建档 → 刷一次
+		{ID: 7, RefreshToken: "rt", QuotaError: "登录凭证已失效（401）"},                                                            // 闲置报错号 → 跳过
+		{ID: 8, RefreshToken: "rt", ServiceDisabled: true},                                                                        // 已停用号 → 跳过（即使在用也不轮询）
+	}
+	got := autoRefreshCandidates(accs, map[int64]bool{1: true, 8: true}, now)
+	var ids []int64
+	for _, c := range got {
+		ids = append(ids, c.ID)
+	}
+	if fmt.Sprint(ids) != "[1 4 6]" {
+		t.Fatalf("autoRefreshCandidates = %v, want [1 4 6]", ids)
+	}
+
+	base := 30 * time.Minute
+	for range 50 {
+		d := jitterDuration(base, autoRefreshJitterRatio)
+		if d < 24*time.Minute || d > 36*time.Minute {
+			t.Fatalf("jitterDuration(%v) = %v, out of ±20%% bounds", base, d)
+		}
 	}
 }

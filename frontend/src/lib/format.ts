@@ -176,12 +176,124 @@ export function humanQuotaError(raw: string): { text: string; verifyUrl: string;
   return { text: s.length > 140 ? `${s.slice(0, 140)}…` : s, verifyUrl: "", revoked: false };
 }
 
+/* ───────── 邮箱规范化、锁区与家庭组冷却 ───────── */
+
+export function canonicalGmail(email: string): string {
+  const s = (email || "").trim().toLowerCase();
+  const at = s.indexOf("@");
+  if (at <= 0) return s;
+  let local = s.slice(0, at);
+  const domain = s.slice(at + 1);
+  if (domain !== "gmail.com" && domain !== "googlemail.com") return s;
+  const plus = local.indexOf("+");
+  if (plus >= 0) local = local.slice(0, plus);
+  return `${local.replace(/\./g, "")}@gmail.com`;
+}
+
+export function sameGoogleEmail(a?: string, b?: string): boolean {
+  if (!a || !b) return false;
+  return canonicalGmail(a) === canonicalGmail(b);
+}
+
+/** 提取邮箱短前缀用于行内紧凑徽标（如 bossman@gmail.com -> bossman，超长截断）。 */
+export function shortEmailPrefix(emailOrName?: string, maxLen = 11): string {
+  const s = (emailOrName || "").trim();
+  if (!s) return "";
+  const at = s.indexOf("@");
+  const head = at > 0 ? s.slice(0, at) : s;
+  return head.length > maxLen ? `${head.slice(0, maxLen - 1)}…` : head;
+}
+
+export const REGION_CHOICES: { code: string; name: string }[] = [
+  { code: "US", name: "美区" },
+  { code: "IN", name: "印区" },
+  { code: "JP", name: "日区" },
+  { code: "TR", name: "土区" },
+  { code: "SG", name: "新区" },
+  { code: "HK", name: "港区" },
+  { code: "TW", name: "台区" },
+  { code: "GB", name: "英区" },
+  { code: "KR", name: "韩区" },
+  { code: "EU", name: "欧区" },
+];
+
+const regionNames: Record<string, string> = Object.fromEntries(REGION_CHOICES.map((r) => [r.code, r.name]));
+
+export function regionLabel(code?: string): string {
+  const c = (code || "").trim().toUpperCase();
+  if (!c) return "";
+  return regionNames[c] ? `${c} ${regionNames[c]}` : c;
+}
+
+/** 优先读显式保存/同步到的锁区；未设时尝试从常见国家标签（如 Jio、印度Pro、美区）智能推断。 */
+export function effectiveRegion(a: Account): string {
+  const explicit = (a.perks?.account_region || "").trim().toUpperCase();
+  if (explicit) return explicit;
+  for (const raw of a.tags || []) {
+    const t = raw.trim().toLowerCase();
+    if (/(?:^|\b)us(?:\b|$)|美区|美国/.test(t)) return "US";
+    if (/(?:^|\b)in(?:\b|$)|jio|印区|印度/.test(t)) return "IN";
+    if (/(?:^|\b)jp(?:\b|$)|日区|日本/.test(t)) return "JP";
+    if (/(?:^|\b)tr(?:\b|$)|土区|土耳其/.test(t)) return "TR";
+    if (/(?:^|\b)sg(?:\b|$)|新区|新加坡/.test(t)) return "SG";
+    if (/(?:^|\b)hk(?:\b|$)|港区|香港/.test(t)) return "HK";
+    if (/(?:^|\b)tw(?:\b|$)|台区|台湾/.test(t)) return "TW";
+    if (/(?:^|\b)(?:gb|uk)(?:\b|$)|英区|英国/.test(t)) return "GB";
+    if (/(?:^|\b)kr(?:\b|$)|韩区|韩国/.test(t)) return "KR";
+  }
+  return "";
+}
+
+/** Google 规则：退出家庭组后满 12 个月才能加入新家庭组。 */
+export function familyCooldownOf(leftYmd: string | undefined, now = Date.now()): { active: boolean; daysLeft: number; untilDate: string } | null {
+  if (!leftYmd) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(leftYmd.trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]) - 1;
+  const d = Number(m[3]);
+  const src = new Date(y, mo, d);
+  if (src.getFullYear() !== y || src.getMonth() !== mo || src.getDate() !== d) return null;
+  const until = new Date(y + 1, mo, d);
+  const p = (n: number) => String(n).padStart(2, "0");
+  const untilDate = `${until.getFullYear()}-${p(until.getMonth() + 1)}-${p(until.getDate())}`;
+  const daysLeft = calendarDaysUntil(untilDate, now);
+  if (daysLeft === null) return null;
+  return { active: daysLeft > 0, daysLeft, untilDate };
+}
+
 /* ───────── 搜索 ───────── */
 
 export function matchesQuery(a: Account, q: string): boolean {
   if (!q) return true;
   const s = q.toLowerCase();
-  return a.email.includes(s) || a.note.toLowerCase().includes(s) || a.tags.some((t) => t.toLowerCase().includes(s));
+  if (a.email.includes(s) || a.note.toLowerCase().includes(s) || a.tags.some((t) => t.toLowerCase().includes(s))) {
+    return true;
+  }
+  const p = a.perks;
+  if (!p) return false;
+  if (
+    p.account_region?.toLowerCase().includes(s) ||
+    p.family_manager?.toLowerCase().includes(s) ||
+    p.family_manager_name?.toLowerCase().includes(s)
+  ) {
+    return true;
+  }
+  if (
+    p.family_seats?.some(
+      (seat) =>
+        seat.email?.toLowerCase().includes(s) ||
+        seat.name?.toLowerCase().includes(s) ||
+        seat.note?.toLowerCase().includes(s),
+    )
+  ) {
+    return true;
+  }
+  return Boolean(
+    p.family_roster?.some(
+      (r) => r.email?.toLowerCase().includes(s) || r.name?.toLowerCase().includes(s),
+    ),
+  );
 }
 
 /** 简单模糊打分：前缀 > 包含 > 子序列。 */
