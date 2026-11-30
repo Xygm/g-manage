@@ -189,6 +189,55 @@ export interface RestoreResult {
   failed: string[] | null;
 }
 
+export type ShareConflictMode = "fill" | "overwrite";
+
+export interface ShareExportRequest {
+  ids: number[];
+  include_credentials: boolean;
+  include_auth: boolean;
+  include_perks: boolean;
+  include_proxy: boolean;
+  passphrase?: string;
+}
+
+export interface ShareExportResponse {
+  path: string;
+  filename: string;
+  count: number;
+  encrypted: boolean;
+}
+
+export interface SharePreviewItem {
+  email: string;
+  note?: string;
+  tags?: string[];
+  tier?: string;
+  family_role?: string;
+  exists: boolean;
+  has_password: boolean;
+  has_totp: boolean;
+  has_token: boolean;
+  has_perks: boolean;
+  has_proxy: boolean;
+  has_avatar: boolean;
+}
+
+export interface SharePreviewResponse {
+  needs_passphrase: boolean;
+  exported_at: string;
+  encrypted?: boolean;
+  from_legacy?: boolean;
+  count?: number;
+  new_count?: number;
+  existing_count?: number;
+  has_passwords?: boolean;
+  has_totp?: boolean;
+  has_tokens?: boolean;
+  has_perks?: boolean;
+  has_proxies?: boolean;
+  accounts?: SharePreviewItem[];
+}
+
 export interface SettingsResponse {
   settings: Settings;
   data_dir: string;

@@ -1,6 +1,7 @@
 import type {
   Account, AccountInput, AppInfo, ChromeProfile, ClientStatus, ClientTarget, ImportItem, ImportResult, OpenTarget, PerksPatch,
-  RestoreResult, ServiceCheckResponse, Settings, SettingsResponse, SwitchResult, TotpResponse, UIPrefs,
+  RestoreResult, ServiceCheckResponse, Settings, SettingsResponse, ShareConflictMode, ShareExportRequest, ShareExportResponse,
+  SharePreviewResponse, SwitchResult, TotpResponse, UIPrefs,
 } from "./types";
 
 export class ApiError extends Error {
@@ -63,6 +64,10 @@ export const api = {
   importAccounts: (items: ImportItem[]) => request<{ results: ImportResult[] }>("POST", "/api/accounts/import", { items }),
   exportBackup: () => request<{ path: string; count: number }>("POST", "/api/backup/export"),
   restoreBackup: (backup: unknown) => request<RestoreResult>("POST", "/api/backup/restore", backup),
+  exportShare: (req: ShareExportRequest) => request<ShareExportResponse>("POST", "/api/share/export", req),
+  previewShare: (raw: string, passphrase = "") => request<SharePreviewResponse>("POST", "/api/share/preview", { raw, passphrase }),
+  importShare: (raw: string, opts: { passphrase?: string; emails?: string[]; mode: ShareConflictMode }) =>
+    request<RestoreResult>("POST", "/api/share/import", { raw, ...opts }),
   deleteAccount: (id: number, keepalive = false) => request<void>("DELETE", `/api/accounts/${id}`, undefined, keepalive),
   setTags: (id: number, tags: string[]) => request<Account>("PUT", `/api/accounts/${id}/tags`, { tags }),
   patchPerks: (id: number, patch: PerksPatch) => request<Account>("PATCH", `/api/accounts/${id}/perks`, patch),

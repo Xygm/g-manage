@@ -354,17 +354,17 @@ func isUniqueErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
 }
 
-// CreateAccount 新建账号。导入 / 恢复时会带上改密流程、设备指纹、会员权益、停用状态等字段，平时这些都是零值；
+// CreateAccount 新建账号。导入 / 恢复时会带上改密流程、设备指纹、额度快照、会员权益、停用状态等字段，平时这些都是零值；
 // CreatedAt 为 0 时取当前时间（恢复备份时保留原值）。
 func (s *Store) CreateAccount(a *Account) error {
 	if a.CreatedAt == 0 {
 		a.CreatedAt = time.Now().Unix()
 	}
 	res, err := s.db.Exec(`INSERT INTO accounts (email, note, tags, login_date, risk_days, pwd_changed_date, proxy, profile_dir, chrome_profile, created_at, refresh_token,
-		password, totp_secret, pending_password, previous_password, device_profile, perks_json, service_disabled, service_error_id, appeal_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		quota_json, quota_at, password, totp_secret, pending_password, previous_password, device_profile, perks_json, perks_at, service_disabled, service_error_id, appeal_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.Email, a.Note, encodeTags(a.Tags), a.LoginDate, a.RiskDays, a.PwdChangedDate, a.Proxy, a.ProfileDir, a.ChromeProfile, a.CreatedAt, a.RefreshToken,
-		a.Password, a.TotpSecret, a.PendingPassword, a.PreviousPassword, a.DeviceProfile, a.PerksJSON, a.ServiceDisabled, a.ServiceErrorID, a.AppealAt)
+		a.QuotaJSON, a.QuotaAt, a.Password, a.TotpSecret, a.PendingPassword, a.PreviousPassword, a.DeviceProfile, a.PerksJSON, a.PerksAt, a.ServiceDisabled, a.ServiceErrorID, a.AppealAt)
 	if isUniqueErr(err) {
 		return ErrDuplicate
 	}
@@ -379,10 +379,87 @@ func (s *Store) CreateAccount(a *Account) error {
 func (s *Store) UpdateImported(a Account) error {
 	s.perksMu.Lock() // perks_json 也在这里写，和权益同步的「读出 → 合并 → 写回」互斥
 	defer s.perksMu.Unlock()
-	return affectedOne(s.db.Exec(`UPDATE accounts SET note = ?, tags = ?, pwd_changed_date = ?, proxy = ?, refresh_token = ?, password = ?, totp_secret = ?,
-		pending_password = ?, previous_password = ?, device_profile = ?, perks_json = ? WHERE id = ?`,
-		a.Note, encodeTags(a.Tags), a.PwdChangedDate, a.Proxy, a.RefreshToken, a.Password, a.TotpSecret,
-		a.PendingPassword, a.PreviousPassword, a.DeviceProfile, a.PerksJSON, a.ID))
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := affectedOne(tx.Exec(`UPDATE accounts SET note = ?, tags = ?, login_date = ?, risk_days = ?, pwd_changed_date = ?, proxy = ?,
+		refresh_token = ?, quota_json = ?, quota_error = ?, quota_at = ?, password = ?, totp_secret = ?,
+		pending_password = ?, previous_password = ?, device_profile = ?, perks_json = ?, perks_at = ?,
+		service_disabled = ?, service_error_id = ?, appeal_at = ? WHERE id = ?`,
+		a.Note, encodeTags(a.Tags), a.LoginDate, a.RiskDays, a.PwdChangedDate, a.Proxy,
+		a.RefreshToken, a.QuotaJSON, a.QuotaError, a.QuotaAt, a.Password, a.TotpSecret,
+		a.PendingPassword, a.PreviousPassword, a.DeviceProfile, a.PerksJSON, a.PerksAt,
+		a.ServiceDisabled, a.ServiceErrorID, a.AppealAt, a.ID)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpsertShareAccount 在 perksMu 与数据库事务内原子完成分享包导入的「按邮箱/Gmail 归一查找 → 新建或合并 → 写回」。
+func (s *Store) UpsertShareAccount(incoming Account, matchID int64, merge func(cur *Account) bool) (status string, saved Account, err error) {
+	s.perksMu.Lock()
+	defer s.perksMu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", Account{}, err
+	}
+	defer tx.Rollback()
+
+	var cur Account
+	var qErr error
+	if matchID > 0 {
+		cur, qErr = scanAccount(tx.QueryRow(`SELECT `+accountCols+` FROM accounts WHERE id = ?`, matchID))
+	} else {
+		cur, qErr = scanAccount(tx.QueryRow(`SELECT `+accountCols+` FROM accounts WHERE email = ?`, incoming.Email))
+	}
+	if errors.Is(qErr, sql.ErrNoRows) {
+		if incoming.CreatedAt == 0 {
+			incoming.CreatedAt = time.Now().Unix()
+		}
+		res, err := tx.Exec(`INSERT INTO accounts (email, note, tags, login_date, risk_days, pwd_changed_date, proxy, profile_dir, chrome_profile, created_at, refresh_token,
+			quota_json, quota_at, password, totp_secret, pending_password, previous_password, device_profile, perks_json, perks_at, service_disabled, service_error_id, appeal_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			incoming.Email, incoming.Note, encodeTags(incoming.Tags), incoming.LoginDate, incoming.RiskDays, incoming.PwdChangedDate, incoming.Proxy, incoming.ProfileDir, incoming.ChromeProfile, incoming.CreatedAt, incoming.RefreshToken,
+			incoming.QuotaJSON, incoming.QuotaAt, incoming.Password, incoming.TotpSecret, incoming.PendingPassword, incoming.PreviousPassword, incoming.DeviceProfile, incoming.PerksJSON, incoming.PerksAt, incoming.ServiceDisabled, incoming.ServiceErrorID, incoming.AppealAt)
+		if isUniqueErr(err) {
+			return "", Account{}, ErrDuplicate
+		}
+		if err != nil {
+			return "", Account{}, err
+		}
+		incoming.ID, err = res.LastInsertId()
+		if err != nil {
+			return "", Account{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", Account{}, err
+		}
+		return importCreated, incoming, nil
+	}
+	if qErr != nil {
+		return "", Account{}, qErr
+	}
+
+	if !merge(&cur) {
+		return importUnchanged, cur, nil
+	}
+	if err := affectedOne(tx.Exec(`UPDATE accounts SET note = ?, tags = ?, login_date = ?, risk_days = ?, pwd_changed_date = ?, proxy = ?,
+		refresh_token = ?, quota_json = ?, quota_error = ?, quota_at = ?, password = ?, totp_secret = ?,
+		pending_password = ?, previous_password = ?, device_profile = ?, perks_json = ?, perks_at = ?,
+		service_disabled = ?, service_error_id = ?, appeal_at = ? WHERE id = ?`,
+		cur.Note, encodeTags(cur.Tags), cur.LoginDate, cur.RiskDays, cur.PwdChangedDate, cur.Proxy,
+		cur.RefreshToken, cur.QuotaJSON, cur.QuotaError, cur.QuotaAt, cur.Password, cur.TotpSecret,
+		cur.PendingPassword, cur.PreviousPassword, cur.DeviceProfile, cur.PerksJSON, cur.PerksAt,
+		cur.ServiceDisabled, cur.ServiceErrorID, cur.AppealAt, cur.ID)); err != nil {
+		return "", Account{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", Account{}, err
+	}
+	return importUpdated, cur, nil
 }
 
 // UpdateAccount 更新编辑弹窗里的字段（不动标签，标签由列表行内 SetTags 独立保存）。

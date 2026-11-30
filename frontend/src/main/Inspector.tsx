@@ -1,14 +1,14 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import {
   AlertTriangle, ArrowUpRight, Check, ChevronDown, Clock, Copy, Crown, ExternalLink, Eye, EyeOff, Globe, KeyRound, Lock, Mail,
-  MoreHorizontal, Pencil, Plus, RefreshCw, Shield, ShieldCheck, Shuffle, Trash2, UserPlus, Users, X,
+  MoreHorizontal, Pencil, Plus, RefreshCw, Share2, Shield, ShieldCheck, Shuffle, Trash2, UserPlus, Users, X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   appealAccount, app, authorize, cancelAwaitAuth, cancelPasswordChange, canSwitch, checkAccountService, CLIENTS, clientsOf, confirmPasswordChange,
-  copyPassword, copyPlain, copyTotp, deleteWithUndo, detachOneChrome, familyTopology, inputOf, jumpToAccount, markChanged, openTarget, openUrl,
-  patchPerks, refreshOne, refreshPerksOne, regeneratePassword, reveal, saveAccount, setTagColor, setTags, startPasswordChange, switchClient,
-  unlock, visibleAccounts,
+  copyPassword, copyPlain, copyTotp, deleteWithUndo, detachOneChrome, familyGroupIdsOf, familyTopology, inputOf, jumpToAccount, markChanged,
+  openTarget, openUrl, patchPerks, refreshOne, refreshPerksOne, regeneratePassword, reveal, saveAccount, setTagColor, setTags,
+  startPasswordChange, switchClient, unlock, visibleAccounts,
 } from "../lib/app";
 import {
   apiCreditAmountLabel, calendarDaysUntil, canonicalGmail, currentMonthStr, effectiveRegion, effectiveTier, familyCooldownOf,
@@ -283,6 +283,7 @@ function ActionsRow({ a }: { a: Account }) {
   const needAuth = accountNeedsAuth(a);
   const awaiting = useStore(app, (s) => s.awaitingAuth.includes(a.id));
   const switchable = useStore(app, () => canSwitch());
+  const familyIds = useStore(app, (s) => familyGroupIdsOf(s, a.id), shallowEqual);
   const [more, setMore] = useState(false);
   const [confirmProbe, setConfirmProbe] = useState(false);
   const moreRef = useRef<HTMLButtonElement>(null);
@@ -307,6 +308,16 @@ function ActionsRow({ a }: { a: Account }) {
           onClose={() => setMore(false)}
           items={[
             { icon: Pencil, label: "编辑资料", kbd: modLabel("E"), onSelect: () => app.set({ sheet: { kind: "edit", id: a.id } }) },
+            { icon: Share2, label: "导出这个号的分享包…", onSelect: () => app.set({ sheet: { kind: "share_export", initialIds: [a.id] } }) },
+            ...(familyIds.length >= 2
+              ? [
+                  {
+                    icon: Users,
+                    label: `导出所在家庭组整车（${familyIds.length} 个号）…`,
+                    onSelect: () => app.set({ sheet: { kind: "share_export", initialIds: familyIds } }),
+                  },
+                ]
+              : []),
             ...(a.has_token ? [{ icon: RefreshCw, label: "刷新额度", kbd: modLabel("R"), onSelect: () => refreshOne(a.id) }] : []),
             ...(!a.chrome_profile ? [{ icon: Crown, label: "同步会员权益", onSelect: () => refreshPerksOne(a) }] : []),
             ...(a.has_token && !needAuth

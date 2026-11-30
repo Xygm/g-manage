@@ -8,7 +8,10 @@ import {
 import { matchesQuery } from "./format";
 import { createStore } from "./store";
 import { errText, toast } from "./toast";
-import type { Account, AccountInput, AppInfo, ClientStatus, ClientTarget, ImportItem, ListColId, OpenTarget, PerksPatch, Settings } from "./types";
+import type {
+  Account, AccountInput, AppInfo, ClientStatus, ClientTarget, ImportItem, ListColId, OpenTarget, PerksPatch, Settings,
+  ShareConflictMode, ShareExportRequest,
+} from "./types";
 
 export type UnlockThen = "reveal" | "copy" | "pwchange" | "pwresume";
 
@@ -46,7 +49,15 @@ export interface AppState {
   flash: { id: number; at: number } | null; // 刚完成一件事的账号：浅绿闪一下
   unlockFor: { id: number; then: UnlockThen } | null;
   pwchange: { id: number; current: string; next: string } | null;
-  sheet: null | { kind: "add"; email?: string; note?: string } | { kind: "edit"; id: number } | { kind: "settings" } | { kind: "import" } | { kind: "bulk" };
+  sheet:
+    | null
+    | { kind: "add"; email?: string; note?: string }
+    | { kind: "edit"; id: number }
+    | { kind: "settings" }
+    | { kind: "import" }
+    | { kind: "bulk" }
+    | { kind: "share_export"; initialIds?: number[] }
+    | { kind: "share_import"; initialFile?: File };
   palette: boolean;
   bannerDismissed: boolean;
 }
@@ -962,6 +973,42 @@ export async function restoreBackup(backup: unknown) {
   const [st] = await Promise.all([api.settings(), reloadAccounts()]);
   app.set({ settings: st.settings });
   return r;
+}
+
+/** 导出跨机分享包（勾选包含密码且所选号存有密码时需已验证电脑密码）。 */
+export async function exportSharePackage(req: ShareExportRequest) {
+  try {
+    return await api.exportShare(req);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) setVault(0);
+    throw e;
+  }
+}
+
+/** 导入跨机分享包：刷新本机账号、2FA 与标签配色。 */
+export async function importSharePackage(raw: string, opts: { passphrase?: string; emails?: string[]; mode: ShareConflictMode }) {
+  const r = await api.importShare(raw, opts);
+  const [st] = await Promise.all([api.settings(), reloadAccounts()]);
+  app.set({ settings: st.settings });
+  return r;
+}
+
+/** 给定任意车头或本地子号 ID，返回该家庭组在本库内的完整整车账号 ID 列表（车头 + 所有在库子号）。 */
+export function familyGroupIdsOf(s: AppState, accountId: number): number[] {
+  const topo = familyTopology(s);
+  let mgrId = accountId;
+  const linkedMgr = topo.managerOfId.get(accountId);
+  if (linkedMgr?.manager) {
+    mgrId = linkedMgr.manager.id;
+  }
+  const children = topo.childrenOfManagerId.get(mgrId) ?? [];
+  const ids = [mgrId];
+  for (const item of children) {
+    if (item.account && !ids.includes(item.account.id)) {
+      ids.push(item.account.id);
+    }
+  }
+  return ids;
 }
 
 export async function switchClient(a: Account, target: ClientTarget) {

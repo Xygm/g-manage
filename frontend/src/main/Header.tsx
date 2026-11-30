@@ -1,18 +1,22 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Command, Crown, Download, LockOpen, Plus, RefreshCw, Settings2 } from "lucide-react";
-import { forwardRef } from "react";
-import { app, lockVault, refreshAll, refreshPerksAll } from "../lib/app";
+import { ChevronDown, Command, Crown, Download, FileUp, ListPlus, LockOpen, Plus, RefreshCw, Settings2, Share2 } from "lucide-react";
+import { forwardRef, useRef, useState } from "react";
+import { app, lockVault, refreshAll, refreshPerksAll, visibleAccounts } from "../lib/app";
 import { isNativeMac, modLabel } from "../lib/bridge";
 import { useNow } from "../lib/hooks";
 import { useStore } from "../lib/store";
 import { fade, spring } from "../lib/motion";
 import { Button, IconButton, Tooltip, cx } from "../ui/button";
+import { Menu, Popover } from "../ui/overlay";
 
 export const Header = forwardRef<HTMLElement>(function Header(_, ref) {
   const refreshing = useStore(app, (s) => s.refreshingAll);
   const syncingPerks = useStore(app, (s) => s.syncingAllPerks);
+  const hasAccounts = useStore(app, (s) => visibleAccounts(s).length > 0);
   const hasAuthed = useStore(app, (s) => s.accounts.some((a) => a.has_token));
   const hasSyncable = useStore(app, (s) => s.accounts.some((a) => !a.chrome_profile));
+  const [transferOpen, setTransferOpen] = useState(false);
+  const transferRef = useRef<HTMLButtonElement>(null);
   return (
     <header ref={ref} className={cx("flex h-[52px] shrink-0 items-center gap-2 pr-3", isNativeMac ? "pl-[84px]" : "pl-4")}>
       <VaultPill />
@@ -42,12 +46,50 @@ export const Header = forwardRef<HTMLElement>(function Header(_, ref) {
           </Button>
         </Tooltip>
       )}
-      <Tooltip label="从日常 Chrome 导入已登录的资料">
-        <Button icon={Download} onClick={() => app.set({ sheet: { kind: "import" } })} className="hidden rounded-[8px] sm:inline-flex">
-          <span className="hidden lg:inline">从 Chrome 导入</span>
-          <span className="lg:hidden">导入</span>
-        </Button>
-      </Tooltip>
+      <Button
+        ref={transferRef}
+        icon={Share2}
+        aria-haspopup="menu"
+        aria-expanded={transferOpen}
+        onClick={() => setTransferOpen((v) => !v)}
+        className="hidden rounded-[8px] sm:inline-flex"
+      >
+        <span className="hidden lg:inline">导入 / 分享</span>
+        <span className="lg:hidden">分享</span>
+        <motion.span animate={{ rotate: transferOpen ? 180 : 0 }} transition={spring.snap} className="-mr-0.5 inline-grid text-ink-3">
+          <ChevronDown size={13} strokeWidth={2} />
+        </motion.span>
+      </Button>
+      <Popover open={transferOpen} onClose={() => setTransferOpen(false)} anchor={transferRef} placement="bottom-end">
+        <Menu
+          onClose={() => setTransferOpen(false)}
+          items={[
+            {
+              icon: Share2,
+              label: "导出跨机分享包…",
+              disabled: !hasAccounts,
+              onSelect: () => app.set({ sheet: { kind: "share_export" } }),
+            },
+            {
+              icon: FileUp,
+              label: "导入跨机分享包…",
+              hint: ".gam / .json",
+              onSelect: () => app.set({ sheet: { kind: "share_import" } }),
+            },
+            "sep",
+            {
+              icon: Download,
+              label: "从日常 Chrome 导入…",
+              onSelect: () => app.set({ sheet: { kind: "import" } }),
+            },
+            {
+              icon: ListPlus,
+              label: "批量粘贴文本导入…",
+              onSelect: () => app.set({ sheet: { kind: "bulk" } }),
+            },
+          ]}
+        />
+      </Popover>
       <IconButton icon={Settings2} label="设置" kbd={modLabel(",")} onClick={() => app.set({ sheet: { kind: "settings" } })} />
       <Tooltip label="添加账号" kbd={modLabel("N")}>
         <Button variant="primary" icon={Plus} onClick={() => app.set({ sheet: { kind: "add" } })}>

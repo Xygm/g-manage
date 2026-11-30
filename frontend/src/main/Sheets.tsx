@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Check, ChevronDown, Copy, Download, Fingerprint, Upload } from "lucide-react";
+import { Check, ChevronDown, Copy, Download, FileUp, Fingerprint, Share2, Upload } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type Dispatch, type DragEvent, type SetStateAction } from "react";
 import { ApiError, api } from "../lib/api";
 import {
@@ -959,11 +959,17 @@ function BackupControls() {
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
-        <Button size="sm" variant="secondary" icon={Download} busy={busy === "export"} disabled={!canUnlock} onClick={() => (unlocked ? doExport() : setAsking(true))}>
-          导出备份
+        <Button size="sm" variant="secondary" icon={Share2} onClick={() => app.set({ sheet: { kind: "share_export" } })}>
+          导出跨机分享包…
+        </Button>
+        <Button size="sm" variant="secondary" icon={FileUp} onClick={() => app.set({ sheet: { kind: "share_import" } })}>
+          导入分享包…
+        </Button>
+        <Button size="sm" variant="ghost" icon={Download} busy={busy === "export"} disabled={!canUnlock} onClick={() => (unlocked ? doExport() : setAsking(true))}>
+          全量备份本机
         </Button>
         <Button size="sm" variant="ghost" icon={Upload} busy={busy === "restore"} onClick={() => fileRef.current?.click()}>
-          从备份恢复
+          从本机备份恢复
         </Button>
         <input
           ref={fileRef}

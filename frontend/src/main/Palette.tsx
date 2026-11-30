@@ -1,5 +1,5 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
-import { AlertTriangle, Crown, Download, ExternalLink, GitBranch, KeyRound, ListPlus, Lock, Monitor, Moon, Plus, RefreshCw, Search, Settings2, SkipForward, Sparkles, Sun, Users, type LucideIcon } from "lucide-react";
+import { AlertTriangle, Crown, Download, ExternalLink, FileUp, GitBranch, KeyRound, ListPlus, Lock, Monitor, Moon, Plus, RefreshCw, Search, Settings2, Share2, SkipForward, Sparkles, Sun, Users, type LucideIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { accountById, app, canSwitch, CLIENTS, copyPassword, copyTotp, familyTopology, isUnlocked, lockVault, openTarget, refreshAll, refreshPerksAll, refreshPerksOne, resetListViewAuto, select, switchNext, toggleFamilyTree, visibleAccounts } from "../lib/app";
@@ -53,9 +53,11 @@ export function Palette() {
     const sel = selectedId ? accountById(selectedId) : undefined;
     const cmds: Cmd[] = [
       { id: "add", icon: Plus, label: "添加账号", keywords: "新建 add", kbd: modLabel("N"), run: () => app.set({ sheet: { kind: "add" } }) },
+      { id: "share-export", icon: Share2, label: "导出跨机分享包", keywords: "share export 分享 导出 迁移 跨机 打包 gam", run: () => app.set({ sheet: { kind: "share_export" } }) },
+      { id: "share-import", icon: FileUp, label: "导入跨机分享包", keywords: "share import 分享 导入 迁移 跨机 解密 gam json", run: () => app.set({ sheet: { kind: "share_import" } }) },
       { id: "import", icon: Download, label: "从 Chrome 导入", keywords: "import 导入", run: () => app.set({ sheet: { kind: "import" } }) },
       { id: "bulk", icon: ListPlus, label: "批量导入账号", keywords: "import bulk 批量 导入 粘贴 refresh token", run: () => app.set({ sheet: { kind: "bulk" } }) },
-      { id: "backup", icon: Settings2, label: "备份与恢复", keywords: "backup restore export 备份 导出 恢复", run: () => app.set({ sheet: { kind: "settings" } }) },
+      { id: "backup", icon: Settings2, label: "本机全量备份与恢复", keywords: "backup restore export 备份 导出 恢复", run: () => app.set({ sheet: { kind: "settings" } }) },
       { id: "refresh", icon: RefreshCw, label: "刷新所有额度", keywords: "quota 额度 刷新", kbd: modLabel("⇧R"), run: refreshAll },
       { id: "settings", icon: Settings2, label: "打开设置", keywords: "settings 设置 代理", kbd: modLabel(","), run: () => app.set({ sheet: { kind: "settings" } }) },
     ];
@@ -63,6 +65,13 @@ export function Palette() {
       cmds.push({ id: "sync-perks-all", icon: Crown, label: "同步所有独立浏览器号的权益与家庭组归属", keywords: "perks flow colab family 会员 家庭组 归属 主号 积分 同步 刷新", run: refreshPerksAll });
     }
     if (sel) {
+      cmds.push({
+        id: "share-export-one",
+        icon: Share2,
+        label: `导出 ${sel.email} 的跨机分享包`,
+        keywords: "share export 分享 导出 迁移 打包",
+        run: () => app.set({ sheet: { kind: "share_export", initialIds: [sel.id] } }),
+      });
       if (!sel.chrome_profile) {
         cmds.push({ id: "sync-perks-one", icon: RefreshCw, label: `同步 ${sel.email} 的权益与家庭组归属`, keywords: "perks flow colab family 家庭组 主号 同步 刷新 积分", run: () => refreshPerksOne(sel) });
       }

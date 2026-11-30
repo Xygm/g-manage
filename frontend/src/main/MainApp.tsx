@@ -1,13 +1,16 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef } from "react";
+import { FileUp } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import {
   app, deleteWithUndo, displayRows, loadAll, moveSelection, openTarget, accountById, copyTotp,
   copyPassword, refreshAll, refreshOne, reloadAccounts, select, visibleAccounts,
 } from "../lib/app";
 import { bindTitlebar, isNativeMac } from "../lib/bridge";
 import { hasTextSelection, typing, useMedia } from "../lib/hooks";
+import { transferHasFiles } from "../lib/qr";
 import { useStore } from "../lib/store";
 import { fade, spring } from "../lib/motion";
+import { toast } from "../lib/toast";
 import { Drawer } from "../ui/overlay";
 import { Toaster } from "../ui/toaster";
 import { cx } from "../ui/button";
@@ -17,7 +20,13 @@ import { AccountList } from "./AccountList";
 import { Inspector } from "./Inspector";
 import { Palette } from "./Palette";
 import { AccountSheet, BulkImportSheet, ImportSheet, SettingsSheet } from "./Sheets";
+import { ShareExportSheet, ShareImportSheet } from "./ShareSheets";
 import { ChromeBanner } from "./ChromeBanner";
+
+function isShareFile(f: File): boolean {
+  const n = f.name.toLowerCase();
+  return n.endsWith(".gam") || n.endsWith(".json") || f.type === "application/json";
+}
 
 export function MainApp() {
   const wide = useMedia("(min-width: 1040px)");
@@ -25,11 +34,63 @@ export function MainApp() {
   const selectedId = useStore(app, (s) => s.selectedId);
   const rows = useStore(app, displayRows);
   const hasDrawerSelection = useStore(app, (s) => !!s.selectedId && visibleAccounts(s).some((a) => a.id === s.selectedId));
+  const [droppingShare, setDroppingShare] = useState(false);
   const headerRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     loadAll();
     bindTitlebar(headerRef.current);
+  }, []);
+
+  // 主窗口任意位置拖入 .gam / .json 分享包一键呼出导入预览（添加/编辑账号弹窗打开时让位给 2FA 二维码识别）。
+  useEffect(() => {
+    let depth = 0;
+    const shouldYield = () => {
+      const k = app.get().sheet?.kind;
+      return k === "add" || k === "edit" || k === "share_import";
+    };
+    const onEnter = (e: DragEvent) => {
+      if (shouldYield() || !transferHasFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      depth++;
+      setDroppingShare(true);
+    };
+    const onOver = (e: DragEvent) => {
+      if (shouldYield() || !transferHasFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    };
+    const onLeave = (e: DragEvent) => {
+      if (shouldYield()) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0 || e.relatedTarget === null) {
+        depth = 0;
+        setDroppingShare(false);
+      }
+    };
+    const onDrop = (e: DragEvent) => {
+      if (shouldYield() || !transferHasFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      depth = 0;
+      setDroppingShare(false);
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      if (!isShareFile(file)) {
+        toast.err("请拖入 .gam 分享包或 .json 备份文件");
+        return;
+      }
+      app.set({ palette: false, sheet: { kind: "share_import", initialFile: file } });
+    };
+    window.addEventListener("dragenter", onEnter);
+    window.addEventListener("dragover", onOver);
+    window.addEventListener("dragleave", onLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragenter", onEnter);
+      window.removeEventListener("dragover", onOver);
+      window.removeEventListener("dragleave", onLeave);
+      window.removeEventListener("drop", onDrop);
+    };
   }, []);
 
   // 宽屏下若未选中或当前选中项不在当前筛选结果里，自动选中当前列表首条，避免左右两侧错位。
@@ -158,6 +219,26 @@ export function MainApp() {
       <SettingsSheet />
       <ImportSheet />
       <BulkImportSheet />
+      <ShareExportSheet />
+      <ShareImportSheet />
+      <AnimatePresence>
+        {droppingShare && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1, transition: fade.in }}
+            exit={{ opacity: 0, transition: fade.out }}
+            className="pointer-events-none fixed inset-3 z-50 grid place-items-center rounded-[20px] bg-[color-mix(in_srgb,var(--surface)_88%,transparent)] backdrop-blur-xs shadow-[inset_0_0_0_2px_var(--accent)]"
+          >
+            <div className="flex flex-col items-center gap-2 text-center">
+              <span className="grid size-12 place-items-center rounded-full bg-accent-soft text-accent">
+                <FileUp size={24} strokeWidth={2} />
+              </span>
+              <p className="text-lg font-semibold text-ink">松开即可预览并导入分享包</p>
+              <p className="text-sm text-ink-3">支持 .gam 加密/普通分享包与 .json 备份文件</p>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
       <Toaster />
     </>
   );

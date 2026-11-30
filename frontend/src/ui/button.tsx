@@ -104,7 +104,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
           </AnimatePresence>
         </span>
       )}
-      {children != null && <span>{children}</span>}
+      {children != null && <span className="inline-flex items-center gap-1">{children}</span>}
       {kbd && <Kbd className={cx("ml-0.5", variant === "primary" ? "!bg-white/22 !text-white" : "opacity-75")}>{kbd}</Kbd>}
     </motion.button>
   );

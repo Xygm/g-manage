@@ -32,7 +32,18 @@ func fillBlanks(cur *Account, b Account) bool {
 	fill(&cur.PendingPassword, b.PendingPassword)
 	fill(&cur.PreviousPassword, b.PreviousPassword)
 	fill(&cur.DeviceProfile, b.DeviceProfile)
-	fill(&cur.PerksJSON, b.PerksJSON)
+	if cur.QuotaJSON == "" && b.QuotaJSON != "" {
+		cur.QuotaJSON = b.QuotaJSON
+		cur.QuotaAt = b.QuotaAt
+		changed = true
+	}
+	if cur.PerksJSON == "" && b.PerksJSON != "" {
+		cur.PerksJSON = b.PerksJSON
+		if cur.PerksAt == 0 && b.PerksAt > 0 {
+			cur.PerksAt = b.PerksAt
+		}
+		changed = true
+	}
 	if len(cur.Tags) == 0 && len(b.Tags) > 0 {
 		cur.Tags = b.Tags
 		changed = true
