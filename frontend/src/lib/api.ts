@@ -1,7 +1,7 @@
 import type {
-  Account, AccountInput, AppInfo, ChromeProfile, ClientStatus, ClientTarget, ImportItem, ImportResult, OpenTarget, PerksPatch,
-  RestoreResult, ServiceCheckResponse, Settings, SettingsResponse, ShareConflictMode, ShareExportRequest, ShareExportResponse,
-  SharePreviewResponse, SwitchResult, TotpResponse, UIPrefs,
+  Account, AccountInput, AppInfo, BatchRequest, BatchResponse, ChromeProfile, ClientStatus, ClientTarget, ImportItem, ImportResult,
+  OpenTarget, PerksPatch, RestoreResult, SandboxCacheCleanResult, SandboxLaunchResult, ServiceCheckResponse, Settings, SettingsResponse,
+  ShareConflictMode, ShareExportRequest, ShareExportResponse, SharePreviewResponse, SwitchResult, TotpResponse, UIPrefs,
 } from "./types";
 
 export class ApiError extends Error {
@@ -44,6 +44,7 @@ const enc = encodeURIComponent;
 const DEMO = import.meta.env.DEV && new URLSearchParams(location.search).has("demo");
 const demoClients: ClientStatus[] = [
   { target: "agy", label: "CLI", installed: true, running: true, account_id: 1, email: "", has_backup: false },
+  { target: "wsl", label: "WSL", installed: true, running: false, account_id: 0, email: "", has_backup: false },
   { target: "ide", label: "IDE", installed: true, running: true, account_id: 2, email: "", has_backup: true },
   { target: "classic", label: "经典款", installed: false, running: false, account_id: 0, email: "", has_backup: false },
 ];
@@ -52,14 +53,19 @@ export const api = {
   app: async (): Promise<AppInfo> => {
     try {
       const info = await request<AppInfo>("GET", "/api/app");
-      return DEMO ? { ...info, capabilities: { ...info.capabilities, switch_clients: true } } : info;
+      return DEMO ? { ...info, capabilities: { ...info.capabilities, switch_clients: true, ide_sandbox: true, wsl_sandbox: true } } : info;
     } catch {
       // 旧内核没有这个接口：按 Windows 能力兜底。
-      return { platform: "windows", os_user: "", capabilities: { switch_clients: true, chrome_password_sync: true, os_unlock: true, tray: true } };
+      return {
+        platform: "windows",
+        os_user: "",
+        capabilities: { switch_clients: true, ide_sandbox: true, wsl_sandbox: false, chrome_password_sync: true, os_unlock: true, tray: true },
+      };
     }
   },
   accounts: () => request<Account[]>("GET", "/api/accounts"),
   createAccount: (b: AccountInput) => request<Account>("POST", "/api/accounts", b),
+  batchAccounts: (b: BatchRequest) => request<BatchResponse>("POST", "/api/accounts/batch", b),
   updateAccount: (id: number, b: AccountInput) => request<Account>("PUT", `/api/accounts/${id}`, b),
   importAccounts: (items: ImportItem[]) => request<{ results: ImportResult[] }>("POST", "/api/accounts/import", { items }),
   exportBackup: () => request<{ path: string; count: number }>("POST", "/api/backup/export"),
@@ -97,6 +103,9 @@ export const api = {
   tagColor: (tag: string, color: string) => request<{ tag_colors: Record<string, string> }>("PUT", "/api/tag-colors", { tag, color }),
   clients: () => (DEMO ? Promise.resolve(demoClients) : request<ClientStatus[]>("GET", "/api/clients")),
   switchTo: (id: number, target: ClientTarget) => request<SwitchResult>("POST", `/api/accounts/${id}/switch?target=${target}`),
+  openIdeSandbox: (id: number) => request<SandboxLaunchResult>("POST", `/api/accounts/${id}/sandbox/ide`),
+  openWslSandbox: (id: number) => request<SandboxLaunchResult>("POST", `/api/accounts/${id}/sandbox/wsl`),
+  cleanSandboxCache: () => request<SandboxCacheCleanResult>("POST", "/api/sandboxes/clean-cache"),
   switchNext: (target: ClientTarget) => request<SwitchResult>("POST", `/api/clients/${target}/next`),
   restoreFingerprint: (target: ClientTarget) => request<{ warning: string }>("POST", `/api/clients/${target}/restore-fingerprint`),
   uiPrefs: () => request<UIPrefs>("GET", "/api/ui-prefs"),

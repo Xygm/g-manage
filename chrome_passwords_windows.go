@@ -103,24 +103,50 @@ func syncChromePassword(chrome, userDataDir, proxy, email, password string) erro
 	return nil
 }
 
-// chromeRunning：运行中的 Chrome 独占 user-data-dir\lockfile，删不掉就说明在运行（残留的锁文件删掉无害）。
+// chromeRunning：使用只读独占句柄试探 user-data-dir\lockfile，不再依赖 os.Remove 副作用。
 func chromeRunning(userDataDir string) bool {
-	err := os.Remove(filepath.Join(userDataDir, "lockfile"))
-	return err != nil && !errors.Is(err, os.ErrNotExist)
+	return windowsLockfileHeld(filepath.Join(userDataDir, "lockfile"))
 }
 
-// ensureChromeProfile：资料还没被 Chrome 初始化过（没有密钥和密码库）时，用无界面模式启动一次让它生成。
-// 带上账号的代理，避免初始化时 Chrome 的后台请求从本机 IP 发出。
+// loginDataHasTable 确认 Login Data 不仅文件存在，且 Chrome 已完成 logins 表初始化建表事务。
+func loginDataHasTable(loginDataPath string) bool {
+	fi, err := os.Stat(loginDataPath)
+	if err != nil || fi.IsDir() || fi.Size() == 0 {
+		return false
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(loginDataPath)+"?mode=ro&_pragma=busy_timeout(200)")
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	var ok int
+	if err := db.QueryRow(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'logins' LIMIT 1`).Scan(&ok); err != nil {
+		return false
+	}
+	return ok == 1
+}
+
+// ensureChromeProfile：资料还没被 Chrome 完整初始化（缺少密钥或 logins 表尚未建好）时，用无界面模式启动一次让它生成。
+// 若历史异常留下了无 logins 表的半成品空库，自动清理后重建自愈。
 func ensureChromeProfile(chrome, userDataDir, proxy string) error {
+	loginDataPath := filepath.Join(userDataDir, "Default", "Login Data")
 	ready := func() bool {
-		if _, err := os.Stat(filepath.Join(userDataDir, "Default", "Login Data")); err != nil {
+		if _, err := chromeOSCryptKey(userDataDir); err != nil {
 			return false
 		}
-		_, err := chromeOSCryptKey(userDataDir)
-		return err == nil
+		return loginDataHasTable(loginDataPath)
 	}
 	if ready() {
 		return nil
+	}
+	if chromeRunning(userDataDir) {
+		return errChromeRunning
+	}
+	// 自愈历史残留的 0 字节或缺表半成品 Login Data
+	if fileExists(loginDataPath) && !loginDataHasTable(loginDataPath) {
+		for _, suffix := range []string{"", "-journal", "-wal", "-shm"} {
+			_ = os.Remove(loginDataPath + suffix)
+		}
 	}
 	if err := os.MkdirAll(userDataDir, 0o755); err != nil {
 		return err
@@ -134,16 +160,26 @@ func ensureChromeProfile(chrome, userDataDir, proxy string) error {
 		return fmt.Errorf("初始化浏览器资料失败：%w", err)
 	}
 	defer func() {
-		cmd.Process.Kill()
-		cmd.Wait()
-		// 等子进程随主进程退出、释放锁文件，避免紧接着的正常启动连到这个无界面实例。
+		if cmd.Process != nil {
+			// 先发温和关闭请求让 Chrome 正常刷盘提交 SQLite，超时再兜底结束该临时无头进程树
+			closeProcessTrees([]uint32{uint32(cmd.Process.Pid)}, 3*time.Second)
+		}
+		_ = cmd.Wait()
 		for deadline := time.Now().Add(5 * time.Second); chromeRunning(userDataDir) && time.Now().Before(deadline); {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}()
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(300 * time.Millisecond) {
-		if ready() {
-			return nil
+		if !chromeRunning(userDataDir) {
+			if ready() {
+				return nil
+			}
+		} else if loginDataHasTable(loginDataPath) {
+			if _, err := chromeOSCryptKey(userDataDir); err == nil {
+				// 额外留 250ms 让 WAL 落盘后再进入 defer 优雅退出
+				time.Sleep(250 * time.Millisecond)
+				return nil
+			}
 		}
 	}
 	return errors.New("初始化浏览器资料超时")

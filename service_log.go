@@ -116,9 +116,48 @@ func (a *App) markServiceLogDisabled(target clientTarget, modified time.Time) {
 	}
 }
 
+func (a *App) markSandboxServiceLogDisabled(slug, errorID string, _ time.Time) {
+	accs, err := a.store.ListAccounts()
+	if err != nil {
+		return
+	}
+	for _, acc := range accs {
+		if profileDirName(acc.Email) != slug {
+			continue
+		}
+		if acc.ServiceDisabled && (errorID == "" || acc.ServiceErrorID == errorID) {
+			return
+		}
+		if err := a.store.SetServiceDisabled(acc.ID, errorID); err != nil {
+			log.Printf("保存 %s 的沙盒日志停用状态失败：%v", acc.Email, err)
+			return
+		}
+		log.Printf("从沙盒 IDE 日志确认 %s 的 Antigravity 服务已停用", acc.Email)
+		return
+	}
+}
+
+func (a *App) initSandboxLogCursors(cursors map[string]*serviceLogCursor) {
+	ideRoot := filepath.Join(a.dataDir, "sandboxes", "ide")
+	entries, err := os.ReadDir(ideRoot)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		logPath := filepath.Join(ideRoot, e.Name(), "logs", "language_server.log")
+		cursors[logPath] = newServiceLogCursor(logPath)
+	}
+}
+
 func (a *App) scanServiceLogs(paths map[clientTarget][]string, cursors map[string]*serviceLogCursor) {
 	for target, candidates := range paths {
 		for _, path := range candidates {
+			if cursors[path] == nil {
+				cursors[path] = newServiceLogCursor(path)
+			}
 			lines, modified, err := readServiceLogDelta(path, cursors[path])
 			if err != nil {
 				continue
@@ -135,6 +174,34 @@ func (a *App) scanServiceLogs(paths map[clientTarget][]string, cursors map[strin
 			}
 		}
 	}
+
+	// 动态扫描所有独立 IDE 沙盒下的 language_server.log（每个沙盒目录一对一绑定账号，不会误伤其它账号）。
+	// 运行期新创建的沙盒日志从 offset=0 开始读，防止沙盒刚启动前 2 秒内输出的停用报错被漏掉。
+	ideRoot := filepath.Join(a.dataDir, "sandboxes", "ide")
+	entries, err := os.ReadDir(ideRoot)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		slug := e.Name()
+		logPath := filepath.Join(ideRoot, slug, "logs", "language_server.log")
+		if cursors[logPath] == nil {
+			cursors[logPath] = &serviceLogCursor{}
+		}
+		lines, modified, err := readServiceLogDelta(logPath, cursors[logPath])
+		if err != nil {
+			continue
+		}
+		for _, line := range lines {
+			if errorID, hit := serviceDisabledText(line); hit {
+				a.markSandboxServiceLogDisabled(slug, errorID, modified)
+				break
+			}
+		}
+	}
 }
 
 // monitorServiceLogs 被动监听真实客户端错误，不发送测试消息，也不消耗账号额度。
@@ -146,6 +213,7 @@ func (a *App) monitorServiceLogs() {
 			cursors[path] = newServiceLogCursor(path)
 		}
 	}
+	a.initSandboxLogCursors(cursors)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {

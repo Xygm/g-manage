@@ -90,12 +90,19 @@ func (a *App) clientStatuses() ([]clientStatus, error) {
 	}
 	keyRT, keyEmail := readKeyring()
 	gdir, _ := geminiDir()
+	wsl := a.probeWSL()
 
-	out := make([]clientStatus, 0, len(clientTargets))
-	for _, t := range clientTargets {
+	targets := clientTargets
+	if wsl.installed {
+		targets = []clientTarget{targetCLI, targetWSL, targetIDE, targetClassic}
+	}
+
+	out := make([]clientStatus, 0, len(targets))
+	for _, t := range targets {
 		s := clientStatus{Target: t, Label: t.label()}
 		var rt, email string
-		if t == targetCLI {
+		switch t {
+		case targetCLI:
 			s.Installed, s.Running = cliInstalled(), cliRunning(procs)
 			if s.Installed {
 				rt, email = keyRT, keyEmail
@@ -103,7 +110,13 @@ func (a *App) clientStatuses() ([]clientStatus, error) {
 					rt, email, _ = readCLIFileCredential(gdir)
 				}
 			}
-		} else {
+		case targetWSL:
+			s.Installed = wsl.installed
+			if s.Installed {
+				s.Running = wslCLIRunning(wsl)
+				rt, email, _ = readWSLCLICredential(wsl)
+			}
+		default:
 			d := locateDesktop(t, configuredExe(t, st), procs)
 			s.Installed, s.Running = d.installed(), len(d.pids) > 0
 			s.HasBackup = fileExists(a.fingerprintBackupPath(t))
@@ -222,14 +235,27 @@ func (a *App) switchTo(ctx context.Context, acc Account, t clientTarget) (switch
 	}
 	res := switchResult{Target: t, Email: acc.Email}
 	var warnings []string
-	if t == targetCLI {
+	switch t {
+	case targetCLI:
 		if err := writeKeyringVerified(creds); err != nil {
 			return switchResult{}, err
 		}
 		if err := writeFileCredentials(gdir, creds, true); err != nil {
 			warnings = append(warnings, "凭据文件没写全："+err.Error())
 		}
-	} else {
+	case targetWSL:
+		wsl := a.probeWSL()
+		if !wsl.installed {
+			return switchResult{}, errors.New("未检测到可用的 WSL agy 环境")
+		}
+		profile, perr := a.deviceProfileFor(acc)
+		if perr != nil {
+			warnings = append(warnings, "生成设备标识失败："+perr.Error())
+		}
+		if err := writeWSLCLICredentials(wsl, creds, profile.DevDeviceID); err != nil {
+			return switchResult{}, err
+		}
+	default:
 		if warnings, err = a.switchDesktop(acc, t, st, creds, gdir); err != nil {
 			return switchResult{}, err
 		}
@@ -504,7 +530,7 @@ func (a *App) switchNextAccount(w http.ResponseWriter, r *http.Request) {
 // restoreFingerprint 把客户端的设备指纹恢复成第一次切号前的本机原始值（登录的账号不变），并重启客户端。
 func (a *App) restoreFingerprint(w http.ResponseWriter, r *http.Request) {
 	t, err := parseTarget(r.PathValue("target"))
-	if err != nil || t == targetCLI {
+	if err != nil || t == targetCLI || t == targetWSL {
 		writeErr(w, errors.New("只有 IDE 和经典款有设备指纹"))
 		return
 	}

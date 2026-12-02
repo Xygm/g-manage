@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -177,11 +178,57 @@ func closeProcessTrees(pids []uint32, graceful time.Duration) error {
 }
 
 func startProgram(exe string) error {
-	cmd := exec.Command(exe)
+	return startProcessDetached(exe, nil, nil)
+}
+
+func startProcessDetached(exe string, args []string, env []string) error {
+	cmd := exec.Command(exe, args...)
 	cmd.Dir = filepath.Dir(exe)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: detachedProcess | windows.CREATE_NEW_PROCESS_GROUP}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	return cmd.Process.Release()
+}
+
+// windowsLockfileHeld 通过尝试独占打开 Chromium/Electron 的 lockfile 判断该资料目录是否正在被进程占用（零副作用，不误删锁文件）。
+func windowsLockfileHeld(lockPath string) bool {
+	p, err := windows.UTF16PtrFromString(lockPath)
+	if err != nil {
+		return false
+	}
+	h, err := windows.CreateFile(
+		p,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		0, // 不允许共享：若进程正在持有该 lockfile，会立即返回 ERROR_SHARING_VIOLATION
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err == nil {
+		windows.CloseHandle(h)
+		return false
+	}
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION)
+}
+
+// electronSandboxRunning 判断指定 --user-data-dir 的 Electron / IDE 实例是否正在运行。
+func electronSandboxRunning(userDataDir string) bool {
+	return windowsLockfileHeld(filepath.Join(userDataDir, "lockfile"))
+}
+
+// linkDirIfMissing 在沙盒目录内为 .ssh 等目录建立免管理员权限的 Windows 目录联接（Junction）。
+func linkDirIfMissing(src, dst string) {
+	fi, err := os.Stat(src)
+	if err != nil || !fi.IsDir() || fileExists(dst) {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+	cmd := exec.Command("cmd.exe", "/c", "mklink", "/J", dst, src)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	_ = cmd.Run()
 }

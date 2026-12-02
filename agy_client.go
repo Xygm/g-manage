@@ -22,17 +22,23 @@ import (
 type clientTarget string
 
 const (
-	targetCLI     clientTarget = "agy"     // Antigravity CLI（agy 命令行）
+	targetCLI     clientTarget = "agy"     // Antigravity CLI（Windows 原生 agy 命令行）
+	targetWSL     clientTarget = "wsl"     // WSL Antigravity CLI（WSL Linux 子系统内的 agy）
 	targetIDE     clientTarget = "ide"     // Antigravity IDE（VS Code 架构的编辑器）
 	targetClassic clientTarget = "classic" // Antigravity 经典款（原生桌面端）
 )
 
-var clientTargets = []clientTarget{targetCLI, targetIDE, targetClassic}
+var (
+	clientTargets    = []clientTarget{targetCLI, targetIDE, targetClassic}
+	allClientTargets = []clientTarget{targetCLI, targetWSL, targetIDE, targetClassic}
+)
 
 func (t clientTarget) label() string {
 	switch t {
 	case targetCLI:
 		return "CLI"
+	case targetWSL:
+		return "WSL"
 	case targetIDE:
 		return "IDE"
 	}
@@ -43,6 +49,8 @@ func (t clientTarget) longName() string {
 	switch t {
 	case targetCLI:
 		return "Antigravity CLI"
+	case targetWSL:
+		return "WSL CLI"
 	case targetIDE:
 		return "Antigravity IDE"
 	}
@@ -50,12 +58,12 @@ func (t clientTarget) longName() string {
 }
 
 func parseTarget(s string) (clientTarget, error) {
-	for _, t := range clientTargets {
+	for _, t := range allClientTargets {
 		if string(t) == s {
 			return t, nil
 		}
 	}
-	return "", errors.New("target 只能是 agy / ide / classic")
+	return "", errors.New("target 只能是 agy / wsl / ide / classic")
 }
 
 // 凭据管理器里三个客户端共用的那条凭据（普通凭据，目标名 gemini:antigravity，用户名 antigravity）。
@@ -297,8 +305,11 @@ func putItem(ex sqlExecer, key, value string) error {
 	return err
 }
 
-// injectStateDB 把账号写进桌面客户端的 state.vscdb（客户端需已关闭）。
+// injectStateDB 把账号写进桌面客户端的 state.vscdb（客户端需已关闭；新沙盒库不存在时自动建表）。
 func injectStateDB(path string, c agyCreds) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	db, err := openStateDB(path)
 	if err != nil {
 		return err
@@ -309,6 +320,10 @@ func injectStateDB(path string, c agyCreds) error {
 		return err
 	}
 	defer tx.Rollback()
+
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)`); err != nil {
+		return fmt.Errorf("初始化登录状态表失败：%w", err)
+	}
 
 	var current sql.NullString
 	err = tx.QueryRow(`SELECT value FROM ItemTable WHERE key = ?`, topicOAuthToken).Scan(&current)

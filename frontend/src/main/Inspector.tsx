@@ -1,14 +1,15 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import {
-  AlertTriangle, ArrowUpRight, Check, ChevronDown, Clock, Copy, Crown, ExternalLink, Eye, EyeOff, Globe, KeyRound, Lock, Mail,
-  MoreHorizontal, Pencil, Plus, RefreshCw, Share2, Shield, ShieldCheck, Shuffle, Trash2, UserPlus, Users, X,
+  AlertTriangle, AppWindow, ArrowUpRight, Check, ChevronDown, Clock, Copy, Crown, ExternalLink, Eye, EyeOff, Globe, KeyRound, Lock, Mail,
+  MoreHorizontal, Pencil, Plus, RefreshCw, Share2, Shield, ShieldCheck, Shuffle, Terminal, Trash2, UserPlus, Users, X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
-  appealAccount, app, authorize, cancelAwaitAuth, cancelPasswordChange, canSwitch, checkAccountService, CLIENTS, clientsOf, confirmPasswordChange,
-  copyPassword, copyPlain, copyTotp, deleteWithUndo, detachOneChrome, familyGroupIdsOf, familyTopology, inputOf, jumpToAccount, markChanged,
-  openTarget, openUrl, patchPerks, refreshOne, refreshPerksOne, regeneratePassword, reveal, saveAccount, setTagColor, setTags,
-  startPasswordChange, switchClient, unlock, visibleAccounts,
+  appealAccount, app, authorize, cancelAwaitAuth, cancelPasswordChange, canIdeSandbox, canSwitch, canWslSandbox, checkAccountService,
+  CLIENTS, clientRestartsOnSwitch, clientsOf, confirmPasswordChange, copyPassword, copyPlain, copyTotp, deleteWithUndo, detachOneChrome,
+  familyGroupIdsOf, familyTopology, inputOf, jumpToAccount, markChanged, openIdeSandbox, openTarget, openUrl, openWslSandbox, patchPerks,
+  refreshOne, refreshPerksOne, regeneratePassword, reveal, saveAccount, setTagColor, setTags, startPasswordChange, switchClient, unlock,
+  visibleAccounts,
 } from "../lib/app";
 import {
   apiCreditAmountLabel, calendarDaysUntil, canonicalGmail, currentMonthStr, effectiveRegion, effectiveTier, familyCooldownOf,
@@ -77,7 +78,7 @@ function InspectorHeader({ a, inDrawer }: { a: Account; inDrawer?: boolean }) {
         </div>
         {inDrawer && <IconButton icon={X} label="关闭" kbd="Esc" onClick={() => app.set({ selectedId: 0, unlockFor: null })} className="-mr-1 -mt-1" />}
       </div>
-      {clients.length > 0 && (
+      {(clients.length > 0 || a.sandbox_ide || a.sandbox_wsl) && (
         <div className="relative mt-2 flex flex-wrap gap-1">
           {clients.map((c) => (
             <span key={c.target} className="inline-flex h-5 items-center gap-1 rounded-full bg-accent-soft px-2 text-xs font-medium text-accent">
@@ -85,6 +86,18 @@ function InspectorHeader({ a, inDrawer }: { a: Account; inDrawer?: boolean }) {
               {CLIENTS[c.target].name} 正在用
             </span>
           ))}
+          {a.sandbox_ide && (
+            <span className="inline-flex h-5 items-center gap-1 rounded-full bg-ok-soft px-2 text-xs font-medium text-ok">
+              <span className="size-1.5 rounded-full bg-ok-dot" />
+              独立沙盒 IDE 运行中
+            </span>
+          )}
+          {a.sandbox_wsl && (
+            <span className="inline-flex h-5 items-center gap-1 rounded-full bg-ok-soft px-2 text-xs font-medium text-ok">
+              <span className="size-1.5 rounded-full bg-ok-dot" />
+              独立沙盒 WSL 运行中
+            </span>
+          )}
         </div>
       )}
       <TagEditor a={a} />
@@ -283,6 +296,9 @@ function ActionsRow({ a }: { a: Account }) {
   const needAuth = accountNeedsAuth(a);
   const awaiting = useStore(app, (s) => s.awaitingAuth.includes(a.id));
   const switchable = useStore(app, () => canSwitch());
+  const ideSandbox = useStore(app, () => canIdeSandbox());
+  const wslSandbox = useStore(app, () => canWslSandbox());
+  const openingIde = useStore(app, (s) => s.openingSandbox?.id === a.id && s.openingSandbox.kind === "ide");
   const familyIds = useStore(app, (s) => familyGroupIdsOf(s, a.id), shallowEqual);
   const [more, setMore] = useState(false);
   const [confirmProbe, setConfirmProbe] = useState(false);
@@ -301,6 +317,13 @@ function ActionsRow({ a }: { a: Account }) {
         Gmail
       </Button>
       {switchable && a.has_token && !needAuth && <SwitchButton a={a} />}
+      {!switchable && ideSandbox && a.has_token && !needAuth && (
+        <Tooltip label="不关闭现有窗口，用这个号的独立沙盒与独立指纹打开新 IDE 窗口">
+          <Button icon={AppWindow} busy={openingIde} onClick={() => openIdeSandbox(a)}>
+            {openingIde ? "正在启动…" : "沙盒开 IDE"}
+          </Button>
+        </Tooltip>
+      )}
       <div className="flex-1" />
       <IconButton ref={moreRef} icon={MoreHorizontal} label="更多操作" active={more} onClick={() => setMore((v) => !v)} />
       <Popover open={more} onClose={() => setMore(false)} anchor={moreRef}>
@@ -308,6 +331,12 @@ function ActionsRow({ a }: { a: Account }) {
           onClose={() => setMore(false)}
           items={[
             { icon: Pencil, label: "编辑资料", kbd: modLabel("E"), onSelect: () => app.set({ sheet: { kind: "edit", id: a.id } }) },
+            ...(a.has_token && !needAuth && ideSandbox
+              ? [{ icon: AppWindow, label: "沙盒多开 IDE 窗口", hint: "免关窗", onSelect: () => openIdeSandbox(a) }]
+              : []),
+            ...(a.has_token && !needAuth && wslSandbox
+              ? [{ icon: Terminal, label: "沙盒多开 WSL CLI 终端", hint: "独立终端", onSelect: () => openWslSandbox(a) }]
+              : []),
             { icon: Share2, label: "导出这个号的分享包…", onSelect: () => app.set({ sheet: { kind: "share_export", initialIds: [a.id] } }) },
             ...(familyIds.length >= 2
               ? [
@@ -355,25 +384,36 @@ function ActionsRow({ a }: { a: Account }) {
 function SwitchButton({ a }: { a: Account }) {
   const clients = useStore(app, (s) => s.clients.filter((c) => c.installed), (x, y) => JSON.stringify(x) === JSON.stringify(y));
   const switching = useStore(app, (s) => s.switching);
+  const ideSandbox = useStore(app, () => canIdeSandbox());
+  const wslSandbox = useStore(app, () => canWslSandbox());
+  const openingSb = useStore(app, (s) => (s.openingSandbox?.id === a.id ? s.openingSandbox.kind : null));
   const [open, setOpen] = useState(false);
   const [confirm, setConfirm] = useState<ClientStatus | null>(null);
   const ref = useRef<HTMLButtonElement>(null);
-  if (!clients.length) return null;
+  const hasSandboxItems = ideSandbox || wslSandbox;
+  if (!clients.length && !hasSandboxItems) return null;
 
   const go = (c: ClientStatus) => {
     if (c.account_id === a.id) return;
-    if (c.target !== "agy" && c.running) setConfirm(c);
+    if (clientRestartsOnSwitch(c.target) && c.running) setConfirm(c);
     else switchClient(a, c.target);
   };
-  const busyLabel = switching ? `正在切换 ${CLIENTS[switching].short}…` : null;
+  const isBusy = !!switching || !!openingSb;
+  const busyLabel = switching
+    ? `正在切换 ${CLIENTS[switching].short}…`
+    : openingSb === "ide"
+      ? "正在启动沙盒 IDE…"
+      : openingSb === "wsl"
+        ? "正在启动沙盒终端…"
+        : null;
 
-  if (clients.length === 1) {
+  if (clients.length === 1 && !hasSandboxItems) {
     const c = clients[0];
     const current = c.account_id === a.id;
     return (
       <>
         <Tooltip label={current ? `${CLIENTS[c.target].name} 当前正在用这个号` : `把 ${CLIENTS[c.target].name} 切到这个号`}>
-          <Button ref={ref} icon={current ? Check : Shuffle} busy={!!switching} disabled={current} onClick={() => go(c)}>
+          <Button ref={ref} icon={current ? Check : Shuffle} busy={isBusy} disabled={current} onClick={() => go(c)}>
             {busyLabel ?? (current ? `${CLIENTS[c.target].short} 正在用` : `切到 ${CLIENTS[c.target].short}`)}
           </Button>
         </Tooltip>
@@ -383,9 +423,9 @@ function SwitchButton({ a }: { a: Account }) {
   }
   return (
     <>
-      <Button ref={ref} icon={Shuffle} busy={!!switching} onClick={() => setOpen((v) => !v)} aria-haspopup="menu" aria-expanded={open}>
+      <Button ref={ref} icon={Shuffle} busy={isBusy} onClick={() => setOpen((v) => !v)} aria-haspopup="menu" aria-expanded={open}>
         {busyLabel ?? "切号"}
-        {!switching && (
+        {!isBusy && (
           <motion.span animate={{ rotate: open ? 180 : 0 }} transition={spring.snap} className="-mr-0.5 inline-grid">
             <ChevronDown size={13} strokeWidth={2} />
           </motion.span>
@@ -394,12 +434,21 @@ function SwitchButton({ a }: { a: Account }) {
       <Popover open={open} onClose={() => setOpen(false)} anchor={ref} placement="bottom-start">
         <Menu
           onClose={() => setOpen(false)}
-          items={clients.map((c) => ({
-            label: `切到 ${CLIENTS[c.target].name}`,
-            hint: c.account_id === a.id ? "正在用" : c.target !== "agy" && c.running ? "会重启" : undefined,
-            disabled: c.account_id === a.id,
-            onSelect: () => go(c),
-          }))}
+          items={[
+            ...clients.map((c) => ({
+              label: `切到 ${CLIENTS[c.target].name}`,
+              hint: c.account_id === a.id ? "正在用" : clientRestartsOnSwitch(c.target) && c.running ? "会重启" : undefined,
+              disabled: c.account_id === a.id,
+              onSelect: () => go(c),
+            })),
+            ...(clients.length > 0 && hasSandboxItems ? ["sep" as const] : []),
+            ...(ideSandbox
+              ? [{ icon: AppWindow, label: "沙盒多开 IDE 窗口", hint: "免关窗", onSelect: () => openIdeSandbox(a) }]
+              : []),
+            ...(wslSandbox
+              ? [{ icon: Terminal, label: "沙盒多开 WSL CLI 终端", hint: "独立终端", onSelect: () => openWslSandbox(a) }]
+              : []),
+          ]}
         />
       </Popover>
       <SwitchConfirm c={confirm} a={a} anchor={ref} onClose={() => setConfirm(null)} />

@@ -242,36 +242,48 @@ type agyToken struct {
 	TokenType    string `json:"token_type"`
 	RefreshToken string `json:"refresh_token"`
 	Expiry       string `json:"expiry"`
+	ExpiresIn    int64  `json:"expires_in,omitempty"`
 }
 
 // agyCredential 是凭据管理器 gemini:antigravity 与 ~/.gemini/*oauth-token 文件的内容。
 type agyCredential struct {
-	Token      agyToken `json:"token"`
-	AuthMethod string   `json:"auth_method"`
-	IDToken    string   `json:"id_token,omitempty"`
+	Token        agyToken `json:"token"`
+	AuthMethod   string   `json:"auth_method"`
+	IDToken      string   `json:"id_token,omitempty"`
+	IDTokenEmail string   `json:"id_token_email,omitempty"`
 }
 
 func credentialJSON(c agyCreds) []byte {
+	expSec := int64(time.Until(c.Expiry).Seconds())
+	if expSec <= 0 {
+		expSec = 3599
+	}
 	b, _ := json.Marshal(agyCredential{
 		Token: agyToken{
 			AccessToken:  c.AccessToken,
 			TokenType:    "Bearer",
 			RefreshToken: c.RefreshToken,
 			Expiry:       c.Expiry.Format(time.RFC3339Nano),
+			ExpiresIn:    expSec,
 		},
-		AuthMethod: "consumer",
-		IDToken:    c.IDToken,
+		AuthMethod:   "consumer",
+		IDToken:      c.IDToken,
+		IDTokenEmail: strings.ToLower(strings.TrimSpace(c.Email)),
 	})
 	return b
 }
 
-// parseCredential 从凭据 JSON 里取 refresh token 和邮箱（邮箱来自 id_token）。
+// parseCredential 从凭据 JSON 里取 refresh token 和邮箱（优先读 id_token，缺失时读 id_token_email）。
 func parseCredential(raw []byte) (refreshToken, email string, err error) {
 	var c agyCredential
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return "", "", err
 	}
-	return c.Token.RefreshToken, jwtEmail(c.IDToken), nil
+	email = jwtEmail(c.IDToken)
+	if email == "" {
+		email = strings.ToLower(strings.TrimSpace(c.IDTokenEmail))
+	}
+	return c.Token.RefreshToken, email, nil
 }
 
 // jwtEmail 读出 id_token 里的邮箱（只用于显示和匹配账号，不校验签名）。

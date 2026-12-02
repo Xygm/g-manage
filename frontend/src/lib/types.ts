@@ -135,11 +135,13 @@ export interface Account {
   has_password: boolean;
   has_totp: boolean;
   has_pending_password: boolean;
+  sandbox_ide?: boolean;
+  sandbox_wsl?: boolean;
   quota: QuotaInfo | null;
   perks: AccountPerks | null;
 }
 
-export type ClientTarget = "agy" | "ide" | "classic";
+export type ClientTarget = "agy" | "wsl" | "ide" | "classic";
 
 export interface ClientStatus {
   target: ClientTarget;
@@ -249,10 +251,37 @@ export interface AppInfo {
   os_user: string;
   capabilities: {
     switch_clients: boolean;
+    ide_sandbox?: boolean;
+    wsl_sandbox?: boolean;
     chrome_password_sync: boolean;
     os_unlock: boolean;
     tray: boolean;
   };
+}
+
+export interface SandboxLaunchResult {
+  email: string;
+  already_running?: boolean;
+  warning?: string;
+}
+
+export interface SandboxCacheCleanResult {
+  cleaned_boxes: number;
+  skipped_running: number;
+  freed_bytes: number;
+}
+
+export interface BatchRequest {
+  ids: number[];
+  action: "tags" | "proxy" | "delete";
+  add_tags?: string[];
+  remove_tags?: string[];
+  proxy?: string;
+}
+
+export interface BatchResponse {
+  affected: number;
+  accounts: Account[];
 }
 
 export interface TotpResponse {

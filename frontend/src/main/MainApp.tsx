@@ -2,8 +2,8 @@ import { AnimatePresence, motion } from "motion/react";
 import { FileUp } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
-  app, deleteWithUndo, displayRows, loadAll, moveSelection, openTarget, accountById, copyTotp,
-  copyPassword, refreshAll, refreshOne, reloadAccounts, select, visibleAccounts,
+  app, clearMultiSelection, deleteWithUndo, displayRows, loadAll, moveSelection, openTarget, accountById, copyTotp,
+  copyPassword, refreshAll, refreshOne, reloadAccounts, select, selectAllDisplayed, visibleAccounts,
 } from "../lib/app";
 import { bindTitlebar, isNativeMac } from "../lib/bridge";
 import { hasTextSelection, typing, useMedia } from "../lib/hooks";
@@ -17,6 +17,7 @@ import { cx } from "../ui/button";
 import { Header } from "./Header";
 import { Toolbar } from "./Toolbar";
 import { AccountList } from "./AccountList";
+import { BatchBar } from "./BatchBar";
 import { Inspector } from "./Inspector";
 import { Palette } from "./Palette";
 import { AccountSheet, BulkImportSheet, ImportSheet, SettingsSheet } from "./Sheets";
@@ -147,6 +148,16 @@ export function MainApp() {
         return;
       }
       if (typing()) return;
+      if (e.key === "Escape" && (s.multiMode || s.checkedIds.length > 0)) {
+        e.preventDefault();
+        clearMultiSelection();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "a" && (s.multiMode || s.checkedIds.length > 0)) {
+        e.preventDefault();
+        selectAllDisplayed();
+        return;
+      }
       const a = s.selectedId ? accountById(s.selectedId) : undefined;
       if (e.key === "/" && !mod) {
         e.preventDefault();
@@ -190,6 +201,7 @@ export function MainApp() {
             <ChromeBanner />
             <div className="relative min-h-0 flex-1 overflow-hidden rounded-[14px] bg-surface shadow-raised">
               <AccountList />
+              <BatchBar />
             </div>
           </section>
           <AnimatePresence initial={false}>

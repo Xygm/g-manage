@@ -568,6 +568,122 @@ func (s *Store) DeleteAccount(id int64) error {
 	return affectedOne(s.db.Exec(`DELETE FROM accounts WHERE id = ?`, id))
 }
 
+// BatchUpdateTags 在单事务内为一批账号批量追加和/或移除标签。
+func (s *Store) BatchUpdateTags(ids []int64, addTags, removeTags []string) (int, error) {
+	normAdd, err := normalizeTags(addTags)
+	if err != nil {
+		return 0, err
+	}
+	remSet := map[string]bool{}
+	for _, t := range removeTags {
+		if k := strings.ToLower(strings.TrimSpace(t)); k != "" {
+			remSet[k] = true
+		}
+	}
+	if len(normAdd) == 0 && len(remSet) == 0 {
+		return 0, errors.New("请指定要添加或移除的标签")
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	updated := 0
+	for _, id := range ids {
+		var raw string
+		if err := tx.QueryRow(`SELECT tags FROM accounts WHERE id = ?`, id).Scan(&raw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return 0, err
+		}
+		cur := decodeTags(raw)
+		next := make([]string, 0, len(cur)+len(normAdd))
+		seen := map[string]bool{}
+		for _, t := range cur {
+			k := strings.ToLower(strings.TrimSpace(t))
+			if k == "" || remSet[k] || seen[k] {
+				continue
+			}
+			seen[k] = true
+			next = append(next, t)
+		}
+		for _, t := range normAdd {
+			k := strings.ToLower(t)
+			if remSet[k] || seen[k] {
+				continue
+			}
+			if len(next) >= 20 {
+				break
+			}
+			seen[k] = true
+			next = append(next, t)
+		}
+		enc := encodeTags(next)
+		if enc == encodeTags(cur) {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE accounts SET tags = ? WHERE id = ?`, enc, id); err != nil {
+			return 0, err
+		}
+		updated++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return updated, nil
+}
+
+// BatchSetProxy 在单事务内为一批账号统一设置单号代理（proxy 已规范化，空串代表清空改走默认代理）。
+func (s *Store) BatchSetProxy(ids []int64, proxy string) (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	updated := 0
+	for _, id := range ids {
+		res, err := tx.Exec(`UPDATE accounts SET proxy = ? WHERE id = ?`, proxy, id)
+		if err != nil {
+			return 0, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			updated++
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return updated, nil
+}
+
+// BatchDeleteAccounts 在单事务内批量删除指定账号。
+func (s *Store) BatchDeleteAccounts(ids []int64) (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	deleted := 0
+	for _, id := range ids {
+		res, err := tx.Exec(`DELETE FROM accounts WHERE id = ?`, id)
+		if err != nil {
+			return 0, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			deleted++
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return deleted, nil
+}
+
 func affectedOne(res sql.Result, err error) error {
 	if err != nil {
 		return err

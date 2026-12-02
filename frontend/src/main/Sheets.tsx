@@ -1,9 +1,9 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Check, ChevronDown, Copy, Download, FileUp, Fingerprint, Share2, Upload } from "lucide-react";
+import { Check, ChevronDown, Copy, Download, FileUp, Fingerprint, Share2, Sparkles, Upload } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type Dispatch, type DragEvent, type SetStateAction } from "react";
 import { ApiError, api } from "../lib/api";
 import {
-  app, canSwitch, CLIENTS, copyPlain, exportBackup, importAccounts, reloadAccounts, restoreBackup, saveAccount, saveSettings, unlock,
+  app, canIdeSandbox, canSwitch, cleanIdleSandboxCache, CLIENTS, copyPlain, exportBackup, importAccounts, reloadAccounts, restoreBackup, saveAccount, saveSettings, unlock,
 } from "../lib/app";
 import { parseImportText, parseSmartLine } from "../lib/lineparse";
 import { decodeQrImage, imageFileFromTransfer, secretFromQrText, transferHasFiles } from "../lib/qr";
@@ -426,6 +426,7 @@ export function SettingsSheet() {
   const defaultUserData = useStore(app, (s) => s.defaultUserData);
   const platform = useStore(app, (s) => s.app?.platform);
   const switchable = useStore(app, () => canSwitch());
+  const ideSandbox = useStore(app, () => canIdeSandbox());
   const clients = useStore(app, (s) => s.clients, (a, b) => JSON.stringify(a) === JSON.stringify(b));
   const theme = useThemePref();
   const [f, setF] = useState<Settings | null>(null);
@@ -660,6 +661,15 @@ export function SettingsSheet() {
               )}
             </Field>
             {backed.length > 0 && <FingerprintRestore clients={backed} />}
+            <SandboxCacheCleanRow />
+          </Section>
+        )}
+        {!switchable && ideSandbox && (
+          <Section title="Antigravity 沙盒多开">
+            <Field label="IDE 程序路径" hint="空着会自动在 /Applications 里查找 Antigravity IDE.app 或 Antigravity.app">
+              {(id) => <TextInput id={id} mono value={f.ide_path} onChange={(x) => set("ide_path", x.target.value)} placeholder="/Applications/Antigravity IDE.app" />}
+            </Field>
+            <SandboxCacheCleanRow />
           </Section>
         )}
         <Section title="数据">
@@ -683,6 +693,31 @@ function Section({ title, children }: { title: string; children: React.ReactNode
       <h3 className="text-xs font-semibold tracking-[0.02em] text-ink-3">{title}</h3>
       {children}
     </section>
+  );
+}
+
+function SandboxCacheCleanRow() {
+  const [cleaning, setCleaning] = useState(false);
+  const run = async () => {
+    setCleaning(true);
+    try {
+      await cleanIdleSandboxCache();
+    } catch (e) {
+      toast.err(errText(e));
+    } finally {
+      setCleaning(false);
+    }
+  };
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-[8px] bg-fill px-3 py-2">
+      <div className="min-w-0">
+        <p className="text-xs font-medium text-ink-2">清理闲置 IDE 沙盒缓存</p>
+        <p className="text-2xs text-ink-3">释放已关闭沙盒的浏览器与 GPU 缓存，完整保留登录态、机器指纹与历史对话</p>
+      </div>
+      <Button size="xs" variant="secondary" icon={Sparkles} busy={cleaning} onClick={run}>
+        清理缓存
+      </Button>
+    </div>
   );
 }
 

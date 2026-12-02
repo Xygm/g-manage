@@ -138,15 +138,22 @@ func (a *App) refreshQuotasWithPacing(ctx context.Context, accs []Account, st Se
 	wg.Wait()
 }
 
-func (a *App) activeClientAccountSet() map[int64]bool {
+func (a *App) activeClientAccountSet(accs []Account) map[int64]bool {
 	inUse := map[int64]bool{}
-	statuses, err := a.clientStatuses()
-	if err != nil {
-		return inUse
+	if statuses, err := a.clientStatuses(); err == nil {
+		for _, c := range statuses {
+			if c.AccountID != 0 {
+				inUse[c.AccountID] = true
+			}
+		}
 	}
-	for _, c := range statuses {
-		if c.AccountID != 0 {
-			inUse[c.AccountID] = true
+	ideSlugs, wslSlugs := a.activeSandboxSlugs()
+	if len(ideSlugs) > 0 || len(wslSlugs) > 0 {
+		for _, acc := range accs {
+			slug := profileDirName(acc.Email)
+			if ideSlugs[slug] || wslSlugs[slug] {
+				inUse[acc.ID] = true
+			}
 		}
 	}
 	return inUse
@@ -187,7 +194,7 @@ func (a *App) autoRefreshLoop() {
 			log.Printf("定时刷新额度：读取账号失败：%v", err)
 			continue
 		}
-		inUse := a.activeClientAccountSet()
+		inUse := a.activeClientAccountSet(accs)
 		cands := autoRefreshCandidates(accs, inUse, now)
 		if isStartupDue {
 			startupChecked = true
@@ -224,23 +231,30 @@ func (a *App) alertLowQuota(st Settings, alerted map[string]bool) map[string]boo
 	if st.LowQuotaAlert <= 0 {
 		return next
 	}
-	statuses, err := a.clientStatuses()
+	accs, err := a.store.ListAccounts()
 	if err != nil {
-		log.Printf("低额度提醒：读取客户端状态失败：%v", err)
 		return alerted
 	}
 	inUse := map[int64][]string{}
-	for _, c := range statuses {
-		if c.AccountID != 0 {
-			inUse[c.AccountID] = append(inUse[c.AccountID], c.Label)
+	if statuses, err := a.clientStatuses(); err == nil {
+		for _, c := range statuses {
+			if c.AccountID != 0 {
+				inUse[c.AccountID] = append(inUse[c.AccountID], c.Label)
+			}
+		}
+	}
+	ideSlugs, wslSlugs := a.activeSandboxSlugs()
+	for _, acc := range accs {
+		slug := profileDirName(acc.Email)
+		if ideSlugs[slug] {
+			inUse[acc.ID] = append(inUse[acc.ID], "沙盒 IDE")
+		}
+		if wslSlugs[slug] {
+			inUse[acc.ID] = append(inUse[acc.ID], "沙盒 WSL")
 		}
 	}
 	if len(inUse) == 0 {
 		return next
-	}
-	accs, err := a.store.ListAccounts()
-	if err != nil {
-		return alerted
 	}
 	limit := float64(st.LowQuotaAlert) / 100
 	for _, acc := range accs {

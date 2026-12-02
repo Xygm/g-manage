@@ -1,9 +1,9 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
-import { AlertTriangle, ArrowDown, ArrowUp, ChevronDown, ChevronRight, Download, Globe, Plus, SearchX, Sparkles } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Download, Globe, Plus, SearchX, Sparkles } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  app, clientsOf, CLIENTS, copyTotp, displayRows, familyTopology, jumpToAccount, openTarget, select, toggleCollapseFamily,
-  toggleSortBy, visibleAccounts, type DisplayRow,
+  app, clientsOf, CLIENTS, copyTotp, displayRows, familyTopology, handleListRowClick, jumpToAccount, openTarget, select,
+  toggleCheckedId, toggleCollapseFamily, toggleSortBy, visibleAccounts, type DisplayRow,
 } from "../lib/app";
 import { resolveColumns, type ColSpec, type ResolvedLayout } from "../lib/columns";
 import { billingAlertOf, familyAlertOf, healthLabel, healthOf, openFamilySeatsOf, type Health, type LinkedManager, type Sort } from "../lib/health";
@@ -34,6 +34,7 @@ export function AccountList() {
   const sort = useStore(app, (s) => s.sort);
   const sortDesc = useStore(app, (s) => s.sortDesc);
   const listView = useStore(app, (s) => s.listView);
+  const batchOpen = useStore(app, (s) => s.multiMode || s.checkedIds.length > 0);
   const scroller = useRef<HTMLDivElement>(null);
   const [range, setRange] = useState({ top: 0, height: 900, width: 860 });
 
@@ -101,14 +102,17 @@ export function AccountList() {
   const end = virtual ? Math.min(rows.length, Math.ceil((contentTop + range.height) / ROW_H) + OVERSCAN) : rows.length;
   const slice = virtual ? rows.slice(start, end) : rows;
   const padTop = start * ROW_H;
-  const padBottom = (rows.length - end) * ROW_H;
+  const padBottom = (rows.length - end) * ROW_H + (batchOpen ? 58 : 0);
   const curMonth = currentMonthStr();
 
   return (
     <div ref={scroller} role="listbox" aria-label="账号" className="thin-scroll relative h-full overflow-y-auto overscroll-contain">
       <ListHeader cols={layout.cols} count={rows.length} sort={sort} sortDesc={sortDesc} />
       <LayoutGroup id={`list-${viewKey}`}>
-        <div className="relative px-1 pb-1" style={virtual ? { paddingTop: padTop + 2, paddingBottom: padBottom + 4 } : { paddingTop: 2 }}>
+        <div
+          className="relative px-1 pb-1"
+          style={virtual ? { paddingTop: padTop + 2, paddingBottom: padBottom + 4 } : { paddingTop: 2, paddingBottom: batchOpen ? 60 : 4 }}
+        >
           {virtual ? (
             slice.map((r, idx) => (
               <Row
@@ -260,6 +264,8 @@ const Row = memo(function Row({
   const a = row.a;
   const selected = useStore(app, (s) => s.selectedId === a.id);
   const beforeSelected = useStore(app, (s) => nextId !== undefined && s.selectedId === nextId);
+  const multiActive = useStore(app, (s) => s.multiMode || s.checkedIds.length > 0);
+  const checked = useStore(app, (s) => s.checkedIds.includes(a.id));
   const clients = useStore(app, (s) => clientsOf(s, a.id), (x, y) => x.length === y.length && x.every((c, i) => c.target === y[i].target));
   const awaiting = useStore(app, (s) => s.awaitingAuth.includes(a.id));
   const syncingPerks = useStore(app, (s) => s.syncingPerksIds.includes(a.id) || (s.syncingAllPerks && !a.chrome_profile));
@@ -285,18 +291,26 @@ const Row = memo(function Row({
     <div
       data-row={a.id}
       role="option"
-      aria-selected={selected}
+      aria-selected={selected || checked}
       tabIndex={selected ? 0 : -1}
-      onMouseDown={() => select(a.id)}
-      onFocus={() => select(a.id)}
-      onDoubleClick={() => openTarget(a, "browser")}
+      onMouseDown={(e) => {
+        if (e.button !== 0) return;
+        if (e.shiftKey) e.preventDefault(); // 防止 Shift 连选触发浏览器长段文字反白
+        handleListRowClick(a.id, e.metaKey || e.ctrlKey, e.shiftKey);
+      }}
+      onFocus={() => {
+        if (!multiActive) select(a.id);
+      }}
+      onDoubleClick={() => {
+        if (!multiActive) openTarget(a, "browser");
+      }}
       className={cx(
         "group relative flex h-[54px] items-center gap-2 rounded-[10px] px-2.5 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent",
-        !selected && !beforeSelected && !isLast && "after:pointer-events-none after:absolute after:bottom-0 after:left-[48px] after:right-2.5 after:h-[0.5px] after:bg-line hover:after:opacity-0",
+        !selected && !checked && !beforeSelected && !isLast && "after:pointer-events-none after:absolute after:bottom-0 after:left-[48px] after:right-2.5 after:h-[0.5px] after:bg-line hover:after:opacity-0",
       )}
     >
       {/* 选中高亮：立体浮雕微内框 + 左侧 2.5px 指示锚条 */}
-      {selected && (
+      {selected && !multiActive && (
         <motion.span
           layoutId={`row-selection-${viewKey}`}
           transition={spring.snap}
@@ -305,7 +319,10 @@ const Row = memo(function Row({
           <span className="absolute left-1 top-1/2 h-[20px] w-[2.5px] -translate-y-1/2 rounded-full bg-accent" />
         </motion.span>
       )}
-      {!selected && <span className="pointer-events-none absolute inset-0 rounded-[10px] transition-colors duration-[100ms] group-hover:bg-fill/55" />}
+      {checked && (
+        <span className="pointer-events-none absolute inset-0 rounded-[10px] bg-[color-mix(in_srgb,var(--accent)_9%,transparent)] shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--accent)_28%,transparent)]" />
+      )}
+      {!selected && !checked && <span className="pointer-events-none absolute inset-0 rounded-[10px] transition-colors duration-[100ms] group-hover:bg-fill/55" />}
       {flashAt > 0 && (
         <motion.span
           key={flashAt}
@@ -325,6 +342,25 @@ const Row = memo(function Row({
           />
           <span className="absolute left-1 top-1/2 h-px w-2.5 bg-line-strong" />
         </span>
+      )}
+
+      {multiActive && (
+        <button
+          type="button"
+          aria-label={checked ? `取消勾选 ${a.email}` : `勾选 ${a.email}`}
+          aria-pressed={checked}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleCheckedId(a.id);
+          }}
+          className={cx(
+            "relative grid size-[17px] shrink-0 place-items-center rounded-[5px] transition-colors duration-[120ms]",
+            checked ? "bg-accent text-white" : "bg-surface shadow-[inset_0_0_0_1px_var(--line-strong)] hover:bg-fill",
+          )}
+        >
+          {checked && <Check size={11} strokeWidth={3} />}
+        </button>
       )}
 
       <Avatar src={a.has_avatar ? `/api/accounts/${a.id}/avatar` : undefined} email={a.email} size={isChild ? 24 : 28} className="relative ml-0.5" />
@@ -386,6 +422,20 @@ const Row = memo(function Row({
               </span>
             </Tooltip>
           ))}
+          {a.sandbox_ide && (
+            <Tooltip label="独立沙盒 IDE 窗口正在运行这个号">
+              <span className="shrink-0 rounded-[5px] bg-ok-soft px-1 text-2xs font-semibold leading-4 text-ok shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--ok)_28%,transparent)]">
+                沙盒IDE
+              </span>
+            </Tooltip>
+          )}
+          {a.sandbox_wsl && (
+            <Tooltip label="独立沙盒 WSL CLI 终端正在使用这个号">
+              <span className="shrink-0 rounded-[5px] bg-ok-soft px-1 text-2xs font-semibold leading-4 text-ok shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--ok)_28%,transparent)]">
+                沙盒WSL
+              </span>
+            </Tooltip>
+          )}
         </div>
         {hasSubLine && (
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-ink-3">

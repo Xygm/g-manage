@@ -1,8 +1,8 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
-import { AlertTriangle, Crown, Download, ExternalLink, FileUp, GitBranch, KeyRound, ListPlus, Lock, Monitor, Moon, Plus, RefreshCw, Search, Settings2, Share2, SkipForward, Sparkles, Sun, Users, type LucideIcon } from "lucide-react";
+import { AlertTriangle, AppWindow, Crown, Download, ExternalLink, FileUp, GitBranch, KeyRound, ListChecks, ListPlus, Lock, Monitor, Moon, Plus, RefreshCw, Search, Settings2, Share2, SkipForward, Sparkles, Sun, Terminal, Users, type LucideIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { accountById, app, canSwitch, CLIENTS, copyPassword, copyTotp, familyTopology, isUnlocked, lockVault, openTarget, refreshAll, refreshPerksAll, refreshPerksOne, resetListViewAuto, select, switchNext, toggleFamilyTree, visibleAccounts } from "../lib/app";
+import { accountById, app, canIdeSandbox, canSwitch, canWslSandbox, cleanIdleSandboxCache, CLIENTS, copyPassword, copyTotp, familyTopology, isUnlocked, lockVault, openIdeSandbox, openTarget, openWslSandbox, refreshAll, refreshPerksAll, refreshPerksOne, resetListViewAuto, select, switchNext, toggleFamilyTree, toggleMultiMode, visibleAccounts } from "../lib/app";
 import { fuzzyScore } from "../lib/format";
 import { hasFamilyAttention, hasOpenFamilySeats, hasUrgentBilling, healthLabel, healthOf, isExternalFamilyMember, tierGroupOf } from "../lib/health";
 import { modLabel } from "../lib/bridge";
@@ -59,6 +59,8 @@ export function Palette() {
       { id: "bulk", icon: ListPlus, label: "批量导入账号", keywords: "import bulk 批量 导入 粘贴 refresh token", run: () => app.set({ sheet: { kind: "bulk" } }) },
       { id: "backup", icon: Settings2, label: "本机全量备份与恢复", keywords: "backup restore export 备份 导出 恢复", run: () => app.set({ sheet: { kind: "settings" } }) },
       { id: "refresh", icon: RefreshCw, label: "刷新所有额度", keywords: "quota 额度 刷新", kbd: modLabel("⇧R"), run: refreshAll },
+      { id: "multi-select", icon: ListChecks, label: "开启 / 退出列表批量多选模式", keywords: "batch multi select 批量 多选 标签 代理 删除", run: toggleMultiMode },
+      ...(canIdeSandbox() ? [{ id: "clean-sb-cache", icon: Sparkles, label: "清理闲置 IDE 沙盒运行缓存", keywords: "sandbox cache clean 沙盒 缓存 清理 释放空间", run: () => void cleanIdleSandboxCache() }] : []),
       { id: "settings", icon: Settings2, label: "打开设置", keywords: "settings 设置 代理", kbd: modLabel(","), run: () => app.set({ sheet: { kind: "settings" } }) },
     ];
     if (accounts.some((x) => !x.chrome_profile)) {
@@ -72,6 +74,26 @@ export function Palette() {
         keywords: "share export 分享 导出 迁移 打包",
         run: () => app.set({ sheet: { kind: "share_export", initialIds: [sel.id] } }),
       });
+      if (sel.has_token) {
+        if (canIdeSandbox()) {
+          cmds.push({
+            id: "sandbox-ide-one",
+            icon: AppWindow,
+            label: `沙盒多开 ${sel.email} 的 IDE 窗口`,
+            keywords: "sandbox ide 沙盒 多开 窗口 并排",
+            run: () => openIdeSandbox(sel),
+          });
+        }
+        if (canWslSandbox()) {
+          cmds.push({
+            id: "sandbox-wsl-one",
+            icon: Terminal,
+            label: `沙盒多开 ${sel.email} 的 WSL CLI 终端`,
+            keywords: "sandbox wsl agy cli 沙盒 多开 终端",
+            run: () => openWslSandbox(sel),
+          });
+        }
+      }
       if (!sel.chrome_profile) {
         cmds.push({ id: "sync-perks-one", icon: RefreshCw, label: `同步 ${sel.email} 的权益与家庭组归属`, keywords: "perks flow colab family 家庭组 主号 同步 刷新 积分", run: () => refreshPerksOne(sel) });
       }

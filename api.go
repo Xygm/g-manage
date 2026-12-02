@@ -29,6 +29,8 @@ type App struct {
 	browserLocks   sync.Map   // 规范化资料目录路径 → *sync.Mutex：同一浏览器资料目录同时只做一件事（写密码库 / 启动）
 	patrolJobs     sync.Map   // 规范化资料目录路径 → *patrolHandle：正在后台无头刷新权益的任务（用户点打开浏览器时立即抢占让路）
 	switchMu       sync.Mutex // 同一时间只做一次切号（会关闭 / 重启客户端、改凭据管理器）
+	sandboxMu      sync.Mutex // 保护沙盒目录初始化与 WSL 环境探测缓存
+	wslProbeCache  wslCachedProbe
 	serviceCheckMu sync.Mutex // 同一时间只运行一个对话探针
 }
 
@@ -57,6 +59,8 @@ type AccountView struct {
 	HasPassword bool       `json:"has_password"`
 	HasTotp     bool          `json:"has_totp"`
 	HasPending  bool          `json:"has_pending_password"` // 有生成了但还没确认的新密码
+	SandboxIDE  bool          `json:"sandbox_ide,omitempty"`
+	SandboxWSL  bool          `json:"sandbox_wsl,omitempty"`
 	Quota       *QuotaInfo    `json:"quota"`
 	Perks       *AccountPerks `json:"perks"`
 }
@@ -139,6 +143,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /oauth/callback", a.oauthCallback)
 	mux.HandleFunc("GET /api/accounts", a.listAccounts)
 	mux.HandleFunc("POST /api/accounts", a.createAccount)
+	mux.HandleFunc("POST /api/accounts/batch", a.batchAccounts)
 	mux.HandleFunc("POST /api/accounts/import", a.importAccounts)
 	mux.HandleFunc("POST /api/backup/export", a.exportBackup)
 	mux.HandleFunc("POST /api/backup/restore", a.restoreBackup)
@@ -176,6 +181,9 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("PUT /api/tag-colors", a.putTagColor)
 	mux.HandleFunc("GET /api/clients", a.listClients)
 	mux.HandleFunc("POST /api/accounts/{id}/switch", a.switchAccount)
+	mux.HandleFunc("POST /api/accounts/{id}/sandbox/ide", a.openAccountIDESandbox)
+	mux.HandleFunc("POST /api/accounts/{id}/sandbox/wsl", a.openAccountWSLSandbox)
+	mux.HandleFunc("POST /api/sandboxes/clean-cache", a.cleanSandboxCache)
 	mux.HandleFunc("POST /api/clients/{target}/next", a.switchNextAccount)
 	mux.HandleFunc("POST /api/clients/{target}/restore-fingerprint", a.restoreFingerprint)
 	mux.HandleFunc("GET /api/ui-prefs", a.getUIPrefs)
@@ -253,10 +261,15 @@ func (a *App) accountViews() ([]AccountView, error) {
 	if err != nil {
 		return nil, err
 	}
+	ideSlugs, wslSlugs := a.activeSandboxSlugs()
 	now := today()
 	views := make([]AccountView, 0, len(accs))
 	for _, acc := range accs {
-		views = append(views, a.view(acc, now))
+		v := a.view(acc, now)
+		slug := profileDirName(acc.Email)
+		v.SandboxIDE = ideSlugs[slug]
+		v.SandboxWSL = wslSlugs[slug]
+		views = append(views, v)
 	}
 	return views, nil
 }
@@ -331,6 +344,67 @@ func (a *App) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *App) batchAccounts(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs        []int64  `json:"ids"`
+		Action     string   `json:"action"` // "tags" | "proxy" | "delete"
+		AddTags    []string `json:"add_tags"`
+		RemoveTags []string `json:"remove_tags"`
+		Proxy      string   `json:"proxy"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if len(req.IDs) == 0 {
+		writeErr(w, errors.New("请先选择至少 1 个账号"))
+		return
+	}
+	seen := make(map[int64]bool, len(req.IDs))
+	ids := make([]int64, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		writeErr(w, errors.New("请先选择至少 1 个账号"))
+		return
+	}
+
+	var affected int
+	var err error
+	switch req.Action {
+	case "tags":
+		affected, err = a.store.BatchUpdateTags(ids, req.AddTags, req.RemoveTags)
+	case "proxy":
+		var normProxy string
+		normProxy, err = normalizeProxy(req.Proxy)
+		if err == nil {
+			affected, err = a.store.BatchSetProxy(ids, normProxy)
+		}
+	case "delete":
+		affected, err = a.store.BatchDeleteAccounts(ids)
+	default:
+		writeErr(w, errors.New("不支持的批量操作类型"))
+		return
+	}
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	views, err := a.accountViews()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"affected": affected,
+		"accounts": views,
+	})
 }
 
 func (a *App) updateTags(w http.ResponseWriter, r *http.Request) {
@@ -423,7 +497,15 @@ func (a *App) launchFor(acc Account, url string) (warning string, err error) {
 		log.Printf("把 %s 的密码存进浏览器失败：%v", acc.Email, err)
 		warning = "密码没能存进浏览器：" + err.Error()
 	}
-	if err := launchChrome(chrome, a.profilePath(acc), acc.ChromeProfile, proxyFor(acc, st), url); err != nil {
+	var windowName, themeRGB string
+	if acc.ChromeProfile == "" {
+		windowName = buildBrowserWindowName(acc)
+		themeRGB = browserThemeRGBArg(acc.Email)
+		if err := stampBrowserIdentity(a.profilePath(acc), acc); err != nil {
+			log.Printf("写入 %s 的浏览器身份签失败：%v", acc.Email, err)
+		}
+	}
+	if err := launchChrome(chrome, a.profilePath(acc), acc.ChromeProfile, proxyFor(acc, st), windowName, themeRGB, url); err != nil {
 		return "", errors.New("启动 Chrome 失败：" + err.Error())
 	}
 	return warning, nil

@@ -38,6 +38,9 @@ export interface AppState {
   tag: string;
   query: string;
   selectedId: number;
+  multiMode: boolean;
+  checkedIds: number[];
+  anchorId: number;
   hidden: number[]; // 已删除、还在「可撤销」窗口里的账号
   refreshingAll: boolean;
   refreshingIds: number[];
@@ -46,6 +49,7 @@ export interface AppState {
   checkingIds: number[];
   awaitingAuth: number[];
   switching: ClientTarget | null;
+  openingSandbox: { id: number; kind: "ide" | "wsl" } | null;
   flash: { id: number; at: number } | null; // 刚完成一件事的账号：浅绿闪一下
   unlockFor: { id: number; then: UnlockThen } | null;
   pwchange: { id: number; current: string; next: string } | null;
@@ -93,6 +97,9 @@ export const app = createStore<AppState>({
   tag: "",
   query: "",
   selectedId: 0,
+  multiMode: false,
+  checkedIds: [],
+  anchorId: 0,
   hidden: [],
   refreshingAll: false,
   refreshingIds: [],
@@ -101,6 +108,7 @@ export const app = createStore<AppState>({
   checkingIds: [],
   awaitingAuth: [],
   switching: null,
+  openingSandbox: null,
   flash: null,
   unlockFor: null,
   pwchange: null,
@@ -277,6 +285,9 @@ export function accountById(id: number): Account | undefined {
 }
 
 export const canSwitch = () => !!app.get().app?.capabilities.switch_clients;
+export const canIdeSandbox = () => !!app.get().app?.capabilities.ide_sandbox;
+export const canWslSandbox = () => !!app.get().app?.capabilities.wsl_sandbox;
+export const clientRestartsOnSwitch = (t: ClientTarget) => t === "ide" || t === "classic";
 
 /* ───────── 加载 ───────── */
 
@@ -1028,6 +1039,194 @@ export async function switchClient(a: Account, target: ClientTarget) {
   }
 }
 
+export async function openIdeSandbox(a: Account) {
+  if (app.get().openingSandbox) return;
+  app.set({ openingSandbox: { id: a.id, kind: "ide" } });
+  try {
+    const r = await api.openIdeSandbox(a.id);
+    flashDone(a.id);
+    setTimeout(() => void reloadAccountsQuiet(), 900);
+    if (r.warning) {
+      toast.err(`已启动 ${r.email} 的沙盒 IDE，但${r.warning}`);
+    } else if (r.already_running) {
+      toast.ok(`${r.email} 的独立沙盒 IDE 已在运行，已唤起到前台`);
+    } else {
+      toast.ok(`已为 ${r.email} 打开独立沙盒 IDE 窗口`);
+    }
+  } catch (e) {
+    toast.err(errText(e));
+  } finally {
+    app.set({ openingSandbox: null });
+  }
+}
+
+export async function openWslSandbox(a: Account) {
+  if (app.get().openingSandbox) return;
+  app.set({ openingSandbox: { id: a.id, kind: "wsl" } });
+  try {
+    const r = await api.openWslSandbox(a.id);
+    flashDone(a.id);
+    setTimeout(() => void reloadAccountsQuiet(), 1500);
+    toast.ok(`已为 ${r.email} 打开独立沙盒 WSL agy 终端`);
+  } catch (e) {
+    toast.err(errText(e));
+  } finally {
+    app.set({ openingSandbox: null });
+  }
+}
+
+export async function cleanIdleSandboxCache() {
+  const r = await api.cleanSandboxCache();
+  const mb = (r.freed_bytes / (1024 * 1024)).toFixed(1);
+  if (r.cleaned_boxes > 0) {
+    toast.ok(`已清理 ${r.cleaned_boxes} 个闲置沙盒缓存，释放 ${mb} MB${r.skipped_running ? `（已跳过 ${r.skipped_running} 个正在运行的沙盒）` : ""}`);
+  } else if (r.skipped_running > 0) {
+    toast.info(`当前 ${r.skipped_running} 个沙盒正在运行，未清理缓存（关闭沙盒窗口后可清理）`);
+  } else {
+    toast.info("暂无需要清理的沙盒缓存");
+  }
+  return r;
+}
+
+/* ───────── 列表多选与批量操作 ───────── */
+
+export function toggleMultiMode() {
+  const s = app.get();
+  if (s.multiMode || s.checkedIds.length > 0) {
+    app.set({ multiMode: false, checkedIds: [], anchorId: 0 });
+  } else {
+    const init = s.selectedId ? [s.selectedId] : [];
+    app.set({ multiMode: true, checkedIds: init, anchorId: s.selectedId });
+  }
+}
+
+export function clearMultiSelection() {
+  app.set({ multiMode: false, checkedIds: [], anchorId: 0 });
+}
+
+export function selectAllDisplayed() {
+  const s = app.get();
+  const ids = displayRows(s).map((r) => r.a.id);
+  const allOn = ids.length > 0 && ids.every((id) => s.checkedIds.includes(id));
+  app.set({
+    multiMode: true,
+    checkedIds: allOn ? [] : ids,
+  });
+}
+
+export function toggleCheckedId(id: number) {
+  app.set((s) => {
+    const has = s.checkedIds.includes(id);
+    const next = has ? s.checkedIds.filter((x) => x !== id) : [...s.checkedIds, id];
+    return {
+      multiMode: s.multiMode || next.length > 0,
+      checkedIds: next,
+      anchorId: id,
+      selectedId: id,
+      unlockFor: null,
+    };
+  });
+}
+
+export function handleListRowClick(id: number, mod: boolean, shift: boolean) {
+  const s = app.get();
+  if (shift) {
+    const rows = displayRows(s);
+    const anchor = s.anchorId || s.selectedId || id;
+    const i1 = rows.findIndex((r) => r.a.id === anchor);
+    const i2 = rows.findIndex((r) => r.a.id === id);
+    if (i1 >= 0 && i2 >= 0) {
+      const [lo, hi] = i1 <= i2 ? [i1, i2] : [i2, i1];
+      const rangeIds = rows.slice(lo, hi + 1).map((r) => r.a.id);
+      const merged = mod ? [...new Set([...s.checkedIds, ...rangeIds])] : rangeIds;
+      app.set({ multiMode: true, checkedIds: merged, selectedId: id, unlockFor: null });
+      return;
+    }
+  }
+  if (mod) {
+    const seed = !s.multiMode && s.checkedIds.length === 0 && s.selectedId && s.selectedId !== id ? [s.selectedId] : s.checkedIds;
+    const has = seed.includes(id);
+    const next = has ? seed.filter((x) => x !== id) : [...seed, id];
+    app.set({ multiMode: next.length > 0, checkedIds: next, anchorId: id, selectedId: id, unlockFor: null });
+    return;
+  }
+  if (s.multiMode) {
+    toggleCheckedId(id);
+    return;
+  }
+  if (s.checkedIds.length > 0) {
+    app.set({ checkedIds: [], anchorId: id, selectedId: id, unlockFor: null });
+    return;
+  }
+  select(id);
+  app.set({ anchorId: id });
+}
+
+export async function batchModifyTags(ids: number[], addTags: string[], removeTags: string[]) {
+  const r = await api.batchAccounts({ ids, action: "tags", add_tags: addTags, remove_tags: removeTags });
+  app.set({ accounts: r.accounts });
+  toast.ok(r.affected > 0 ? `已更新 ${r.affected} 个账号的标签` : "所选账号标签无变化");
+}
+
+export async function batchModifyProxy(ids: number[], proxy: string) {
+  const r = await api.batchAccounts({ ids, action: "proxy", proxy });
+  app.set({ accounts: r.accounts });
+  toast.ok(proxy.trim() ? `已为 ${r.affected} 个账号设置独立代理` : `已清空 ${r.affected} 个账号的独立代理（改走默认代理）`);
+}
+
+export async function batchRemoveAccounts(ids: number[]) {
+  const r = await api.batchAccounts({ ids, action: "delete" });
+  const removed = new Set(ids);
+  app.set((s) => ({
+    accounts: r.accounts,
+    checkedIds: s.checkedIds.filter((x) => !removed.has(x)),
+    multiMode: false,
+    selectedId: removed.has(s.selectedId) ? 0 : s.selectedId,
+  }));
+  loadTotp();
+  toast.ok(`已批量移出 ${r.affected} 个账号`);
+}
+
+export async function batchRefreshSelectedQuota(ids: number[]) {
+  const s = app.get();
+  const authedIds = ids.filter((id) => s.accounts.some((a) => a.id === id && a.has_token));
+  if (!authedIds.length) {
+    toast.info("所选账号里还没有完成授权的号");
+    return;
+  }
+  app.set((prev) => ({ refreshingIds: [...new Set([...prev.refreshingIds, ...authedIds])] }));
+  try {
+    const accounts = await api.refreshQuota(authedIds);
+    app.set({ accounts });
+    toast.ok(`已刷新 ${authedIds.length} 个所选账号的额度`);
+  } catch (e) {
+    toast.err(errText(e));
+  } finally {
+    const doneSet = new Set(authedIds);
+    app.set((prev) => ({ refreshingIds: prev.refreshingIds.filter((x) => !doneSet.has(x)) }));
+  }
+}
+
+export async function batchRefreshSelectedPerks(ids: number[]) {
+  const s = app.get();
+  const syncableIds = ids.filter((id) => s.accounts.some((a) => a.id === id && !a.chrome_profile));
+  if (!syncableIds.length) {
+    toast.info("所选账号里没有使用独立浏览器的号");
+    return;
+  }
+  app.set((prev) => ({ syncingPerksIds: [...new Set([...prev.syncingPerksIds, ...syncableIds])] }));
+  try {
+    const accounts = await api.refreshAllPerks(syncableIds);
+    app.set({ accounts });
+    toast.ok(`已同步 ${syncableIds.length} 个所选账号的会员与家庭组权益`);
+  } catch (e) {
+    toast.err(errText(e));
+  } finally {
+    const doneSet = new Set(syncableIds);
+    app.set((prev) => ({ syncingPerksIds: prev.syncingPerksIds.filter((x) => !doneSet.has(x)) }));
+  }
+}
+
 export async function switchNext(target: ClientTarget) {
   if (app.get().switching) return;
   app.set({ switching: target });
@@ -1062,6 +1261,7 @@ export function clientsOf(s: AppState, id: number): ClientStatus[] {
 
 export const CLIENTS: Record<ClientTarget, { short: string; name: string }> = {
   agy: { short: "CLI", name: "Antigravity CLI" },
+  wsl: { short: "WSL", name: "WSL CLI" },
   ide: { short: "IDE", name: "Antigravity IDE" },
   classic: { short: "经典款", name: "Antigravity 经典款" },
 };

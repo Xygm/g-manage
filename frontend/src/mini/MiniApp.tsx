@@ -1,10 +1,11 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
-import { ArrowLeft, Globe, KeyRound, Lock, Maximize2, MoreHorizontal, Pin, Power, RefreshCw, Search, ShieldCheck, Shuffle, SkipForward, X } from "lucide-react";
+import { AppWindow, ArrowLeft, Globe, KeyRound, Lock, Maximize2, MoreHorizontal, Pin, Power, RefreshCw, Search, ShieldCheck, Shuffle, SkipForward, Terminal, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../lib/api";
 import {
-  appealAccount, app, canSwitch, checkAccountService, CLIENTS, copyPlain, copyTotp, isNextCandidate, isUnlocked, loadAll, loadClients,
-  openTarget, reloadAccounts, switchClient, switchNext, unlock, visibleAccounts,
+  appealAccount, app, canIdeSandbox, canSwitch, canWslSandbox, checkAccountService, CLIENTS, clientRestartsOnSwitch, copyPlain, copyTotp,
+  isNextCandidate, isUnlocked, loadAll, loadClients, openIdeSandbox, openTarget, openWslSandbox, reloadAccounts, switchClient, switchNext,
+  unlock, visibleAccounts,
 } from "../lib/app";
 import { effectiveTier, fmtCountdown, fmtTime, fromNow, fuzzyScore, humanQuotaError, isUltraTier, pct, poolRemaining, shortGroupName, tierLabel, windowLabel } from "../lib/format";
 import { accountNeedsAuth, comparer, healthLabel, healthOf } from "../lib/health";
@@ -383,12 +384,14 @@ function ClientCard({ c, onPick, onCopyPassword }: { c: ClientStatus; onPick: ()
     return (
       <div className="flex h-full flex-col items-center justify-center gap-1 p-6 text-center">
         <p className="text-sm font-medium text-ink">没检测到 {meta.name}</p>
-        <p className="text-xs text-ink-3">{c.target === "agy" ? "装好 Antigravity CLI 后再来" : "装在不常见的位置的话，去主控制台的设置里填程序路径"}</p>
+        <p className="text-xs text-ink-3">
+          {c.target === "agy" || c.target === "wsl" ? "装好 Antigravity CLI 后再来" : "装在不常见的位置的话，去主控制台的设置里填程序路径"}
+        </p>
       </div>
     );
   }
   const doNext = () => {
-    if (c.target !== "agy" && c.running) setConfirm(true);
+    if (clientRestartsOnSwitch(c.target) && c.running) setConfirm(true);
     else switchNext(c.target);
   };
   const h = a ? healthOf(a) : null;
@@ -565,7 +568,7 @@ function Results({
 
   const triggerPick = (a: Account) => {
     if (!pickingFor) return;
-    if (pickingFor !== "agy" && pickClient?.running) setConfirmAcc(a);
+    if (clientRestartsOnSwitch(pickingFor) && pickClient?.running) setConfirmAcc(a);
     else {
       onPicked();
       switchClient(a, pickingFor);
@@ -699,9 +702,9 @@ function ResultRow({
           )}
           {a.has_password && canUnlock && <IconButton icon={KeyRound} label="复制密码" size="xs" onClick={() => onCopyPassword(a)} className="relative" />}
           <IconButton icon={Globe} label="打开这个号的浏览器" size="xs" onClick={() => openTarget(a, "browser")} className="relative" />
-          {switchable && a.has_token && h !== "revoked" ? (
+          {(switchable || canIdeSandbox()) && a.has_token && h !== "revoked" ? (
             <MiniSwitch a={a} />
-          ) : switchable ? (
+          ) : switchable || canIdeSandbox() ? (
             <span className="w-6 shrink-0" aria-hidden />
           ) : null}
         </>
@@ -712,21 +715,31 @@ function ResultRow({
 
 function MiniSwitch({ a }: { a: Account }) {
   const clients = useStore(app, (s) => s.clients.filter((c) => c.installed), (x, y) => JSON.stringify(x) === JSON.stringify(y));
+  const ideSandbox = useStore(app, () => canIdeSandbox());
+  const wslSandbox = useStore(app, () => canWslSandbox());
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLButtonElement>(null);
-  if (!clients.length) return <span className="w-6 shrink-0" aria-hidden />;
+  if (!clients.length && !ideSandbox && !wslSandbox) return <span className="w-6 shrink-0" aria-hidden />;
+  if (!clients.length && ideSandbox && !wslSandbox) {
+    return <IconButton icon={AppWindow} label="沙盒多开 IDE 窗口" size="xs" onClick={() => openIdeSandbox(a)} className="relative" />;
+  }
   return (
     <>
-      <IconButton ref={ref} icon={Shuffle} label="切到这个号" size="xs" active={open} onClick={() => setOpen((v) => !v)} className="relative" />
+      <IconButton ref={ref} icon={Shuffle} label="切号或沙盒多开" size="xs" active={open} onClick={() => setOpen((v) => !v)} className="relative" />
       <Popover open={open} onClose={() => setOpen(false)} anchor={ref}>
         <Menu
           onClose={() => setOpen(false)}
-          items={clients.map((c) => ({
-            label: `切到 ${CLIENTS[c.target].name}`,
-            hint: c.account_id === a.id ? "正在用" : c.target !== "agy" && c.running ? "会重启" : undefined,
-            disabled: c.account_id === a.id,
-            onSelect: () => switchClient(a, c.target),
-          }))}
+          items={[
+            ...clients.map((c) => ({
+              label: `切到 ${CLIENTS[c.target].name}`,
+              hint: c.account_id === a.id ? "正在用" : clientRestartsOnSwitch(c.target) && c.running ? "会重启" : undefined,
+              disabled: c.account_id === a.id,
+              onSelect: () => switchClient(a, c.target),
+            })),
+            ...(clients.length > 0 && (ideSandbox || wslSandbox) ? ["sep" as const] : []),
+            ...(ideSandbox ? [{ icon: AppWindow, label: "沙盒多开 IDE 窗口", hint: "免关窗", onSelect: () => openIdeSandbox(a) }] : []),
+            ...(wslSandbox ? [{ icon: Terminal, label: "沙盒多开 WSL CLI 终端", hint: "独立终端", onSelect: () => openWslSandbox(a) }] : []),
+          ]}
         />
       </Popover>
     </>

@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
-import { AlertTriangle, ArrowDownUp, Check, GitBranch, Search, SlidersHorizontal, Sparkles, Tag, Users, X } from "lucide-react";
+import { AlertTriangle, ArrowDownUp, Check, GitBranch, ListChecks, Search, SlidersHorizontal, Sparkles, Tag, Users, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { app, familyTopology, resetListViewAuto, select, setListView, toggleFamilyTree, toggleListCol, visibleAccounts } from "../lib/app";
+import { app, familyTopology, resetListViewAuto, select, setListView, toggleFamilyTree, toggleListCol, toggleMultiMode, visibleAccounts } from "../lib/app";
 import { countColumnData, desiredColumns, LIST_COLUMNS } from "../lib/columns";
 import {
   accountNeedsAuth, accountNeedsPassword, hasFamilyAttention, hasUrgentBilling, healthOf, isExternalFamilyMember, openFamilySeatsOf, tierGroupOf,
@@ -145,9 +145,25 @@ export function Toolbar() {
         <TagFilter />
         <ColumnsMenu />
         <SortMenu />
+        <MultiSelectButton />
         <SearchBox />
       </div>
     </div>
+  );
+}
+
+function MultiSelectButton() {
+  const active = useStore(app, (s) => s.multiMode || s.checkedIds.length > 0);
+  const total = useStore(app, (s) => visibleAccounts(s).length);
+  if (total === 0) return null;
+  return (
+    <IconButton
+      icon={ListChecks}
+      label={active ? "退出批量多选（Esc）" : "批量多选账号（也可按住 Shift / Ctrl 点选列表行）"}
+      active={active}
+      onClick={toggleMultiMode}
+      className={cx(active && "text-accent")}
+    />
   );
 }
 
