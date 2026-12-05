@@ -5,13 +5,13 @@ package main
 import (
 	"embed"
 	"flag"
-	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 )
@@ -26,6 +26,13 @@ func fatal(msg string) {
 	log.Print(msg)
 	showError(msg)
 	os.Exit(1)
+}
+
+// notePanic 接住后台任务的崩溃。窗口程序没有控制台，崩溃堆栈原来写进不存在的 stderr，进程直接消失，app.log 里什么都不留。
+func notePanic(name string) {
+	if r := recover(); r != nil {
+		log.Printf("%s 崩溃，这一路已停下，程序继续运行：%v\n%s", name, r, debug.Stack())
+	}
 }
 
 func main() {
@@ -45,8 +52,8 @@ func main() {
 		fatal("创建数据目录失败：" + err.Error())
 	}
 	if f, err := os.OpenFile(filepath.Join(dir, "app.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
-		// 文件在前：Windows 窗口程序没有控制台，写 stderr 会失败，MultiWriter 遇错即停。
-		log.SetOutput(io.MultiWriter(f, os.Stderr))
+		// 绑定 Go 运行时崩溃输出，并在 Windows GUI 无控制台模式下重定向 STD_ERROR_HANDLE，确保崩溃堆栈落盘。
+		log.SetOutput(setupCrashOutput(f))
 	}
 
 	ln, err := net.Listen("tcp", *listenAddr)
@@ -66,6 +73,7 @@ func main() {
 	app.healStaleFamilyLinks()
 	srv := &http.Server{Handler: app.routes(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
+		defer notePanic("内部 HTTP 服务")
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			fatal("内部服务异常退出：" + err.Error())
 		}

@@ -1,6 +1,8 @@
 import type {
-  Account, AccountInput, AppInfo, BatchRequest, BatchResponse, ChromeProfile, ClientStatus, ClientTarget, ImportItem, ImportResult,
-  OpenTarget, PerksPatch, RestoreResult, SandboxCacheCleanResult, SandboxLaunchResult, ServiceCheckResponse, Settings, SettingsResponse,
+  Account, AccountEvent, AccountInput, AppInfo, BatchRequest, BatchResponse, ChromeProfile, ClientStatus, ClientTarget,
+  CloneSandboxResult, ImportItem, ImportResult, OpenTarget, PerksPatch, ProxyProbeResult, RestoreResult,
+  SandboxCacheCleanResult, SandboxLaunchResult, SandboxSlot, SandboxSlotCreateResult, SandboxSlotSwitchResult,
+  ServiceCheckResponse, Settings, SettingsResponse,
   ShareConflictMode, ShareExportRequest, ShareExportResponse, SharePreviewResponse, SwitchResult, TotpResponse, UIPrefs,
 } from "./types";
 
@@ -12,13 +14,27 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown, keepalive = false): Promise<T> {
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  opts?: boolean | { keepalive?: boolean; signal?: AbortSignal },
+): Promise<T> {
+  const keepalive = typeof opts === "boolean" ? opts : Boolean(opts?.keepalive);
+  const signal = typeof opts === "object" ? opts?.signal : undefined;
   const headers: Record<string, string> = { "X-Requested-With": "gam" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let res: Response;
   try {
-    res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), keepalive });
-  } catch {
+    res = await fetch(path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      keepalive,
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
     throw new ApiError("连不上程序内核，请确认程序还在运行", 0);
   }
   const text = await res.text();
@@ -104,8 +120,28 @@ export const api = {
   clients: () => (DEMO ? Promise.resolve(demoClients) : request<ClientStatus[]>("GET", "/api/clients")),
   switchTo: (id: number, target: ClientTarget) => request<SwitchResult>("POST", `/api/accounts/${id}/switch?target=${target}`),
   openIdeSandbox: (id: number) => request<SandboxLaunchResult>("POST", `/api/accounts/${id}/sandbox/ide`),
+  openIdeSandboxClone: (id: number) => request<CloneSandboxResult>("POST", `/api/accounts/${id}/sandbox/ide-clone`),
   openWslSandbox: (id: number) => request<SandboxLaunchResult>("POST", `/api/accounts/${id}/sandbox/wsl`),
+  listSandboxes: () => request<SandboxSlot[]>("GET", "/api/sandboxes"),
+  createSandbox: (req: { name?: string; account_id: number; clone_from_main: boolean; open?: boolean }) =>
+    request<SandboxSlotCreateResult>("POST", "/api/sandboxes", req),
+  renameSandbox: (id: number, name: string) => request<SandboxSlot>("PATCH", `/api/sandboxes/${id}`, { name }),
+  launchSandbox: (id: number) => request<SandboxSlot>("POST", `/api/sandboxes/${id}/launch`),
+  switchSandbox: (id: number, req: { account_id?: number; next?: boolean }) =>
+    request<SandboxSlotSwitchResult>("POST", `/api/sandboxes/${id}/switch`, req),
+  syncSandboxMain: (id: number, restart = false) =>
+    request<SandboxSlotCreateResult>("POST", `/api/sandboxes/${id}/sync-main`, { restart }),
+  deleteSandbox: (id: number) => request<{ ok: boolean }>("DELETE", `/api/sandboxes/${id}`),
   cleanSandboxCache: () => request<SandboxCacheCleanResult>("POST", "/api/sandboxes/clean-cache"),
+  probeProxy: (req: { proxy?: string; account_id?: number }) => request<ProxyProbeResult>("POST", "/api/proxy/probe", req),
+  listEvents: (accountId?: number, limit?: number, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (accountId && accountId > 0) params.set("account_id", String(accountId));
+    if (limit && limit > 0) params.set("limit", String(limit));
+    const qs = params.toString();
+    return request<AccountEvent[]>("GET", qs ? `/api/events?${qs}` : "/api/events", undefined, { signal });
+  },
+  clearEvents: () => request<{ ok: boolean }>("DELETE", "/api/events"),
   switchNext: (target: ClientTarget) => request<SwitchResult>("POST", `/api/clients/${target}/next`),
   restoreFingerprint: (target: ClientTarget) => request<{ warning: string }>("POST", `/api/clients/${target}/restore-fingerprint`),
   uiPrefs: () => request<UIPrefs>("GET", "/api/ui-prefs"),

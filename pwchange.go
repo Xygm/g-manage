@@ -6,6 +6,7 @@ package main
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"time"
@@ -98,6 +99,8 @@ func (a *App) confirmPasswordChange(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	a.logEvent(acc.ID, acc.Email, eventPassword, levelOK, "已确认更新密码",
+		fmt.Sprintf("%s 已完成改密确认（日期 %s）", acc.Email, acc.PwdChangedDate))
 	writeJSON(w, http.StatusOK, a.view(acc, today()))
 }
 

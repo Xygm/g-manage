@@ -16,8 +16,9 @@ import { errText, toast } from "../lib/toast";
 import type { AccountInput, ChromeProfile, ClientStatus, ImportResult, Settings } from "../lib/types";
 import { Button, Spinner, cx } from "../ui/button";
 import { Avatar } from "../ui/display";
-import { Collapse, Field, Segmented, TextInput } from "../ui/form";
+import { Collapse, Field, Segmented, Switch, TextInput } from "../ui/form";
 import { ConfirmPop, Sheet } from "../ui/overlay";
+import { ProxyProbeButton } from "../ui/ProxyProbeButton";
 
 /** 把后端报错对到具体的输入框上。 */
 function fieldOf(msg: string, names: string[]): string {
@@ -133,17 +134,15 @@ function useQrSecret(setF: Dispatch<SetStateAction<AccountInput>>, setErr: Dispa
 
 /* ───────── 添加 / 编辑账号 ───────── */
 
-export function AccountSheet() {
-  const sheet = useStore(app, (s) => s.sheet);
-  const open = sheet?.kind === "add" || sheet?.kind === "edit";
-  const editId = sheet?.kind === "edit" ? sheet.id : 0;
-  const editing = useStore(app, (s) => (editId ? s.accounts.find((a) => a.id === editId) : undefined));
+type FieldErr = { field: string; msg: string } | null;
+
+function useAccountForm(open: boolean, editId: number, editing: ReturnType<typeof app.get>["accounts"][number] | undefined, prefill: { email: string; note: string }) {
   const defaultRisk = useStore(app, (s) => s.settings?.default_risk_days ?? 7);
   const [f, setF] = useState<AccountInput>(blank(7));
   const [riskStr, setRiskStr] = useState("7");
   const [initialJson, setInitialJson] = useState("");
   const [more, setMore] = useState(false);
-  const [err, setErr] = useState<{ field: string; msg: string } | null>(null);
+  const [err, setErr] = useState<FieldErr>(null);
   const [busy, setBusy] = useState(false);
   const qr = useQrSecret(setF, setErr);
 
@@ -162,19 +161,16 @@ export function AccountSheet() {
       setInitialJson(JSON.stringify({ ...init, riskStr: String(editing.risk_days) }));
       setMore(!!(editing.proxy || editing.profile_dir || editing.chrome_profile));
     } else {
-      const prefillEmail = sheet?.kind === "add" && sheet.email ? sheet.email : "";
-      const prefillNote = sheet?.kind === "add" && sheet.note ? sheet.note : "";
-      const init = { ...blank(defaultRisk), email: prefillEmail, note: prefillNote };
+      const init = { ...blank(defaultRisk), email: prefill.email, note: prefill.note };
       setF(init);
       setRiskStr(String(defaultRisk));
       setInitialJson(JSON.stringify({ ...init, riskStr: String(defaultRisk) }));
       setMore(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, editId, sheet?.kind === "add" ? sheet.email : ""]);
+  }, [open, editId, prefill.email]);
 
   const dirty = open && initialJson !== "" && JSON.stringify({ ...f, riskStr }) !== initialJson;
-
   const set = <K extends keyof AccountInput>(k: K, v: AccountInput[K]) => {
     setF((x) => ({ ...x, [k]: v }));
     if (err?.field === k) setErr(null);
@@ -196,8 +192,7 @@ export function AccountSheet() {
     setBusy(true);
     setErr(null);
     try {
-      const payload: AccountInput = { ...f, risk_days: parsedRisk };
-      const saved = await saveAccount(payload, editId || undefined);
+      const saved = await saveAccount({ ...f, risk_days: parsedRisk }, editId || undefined);
       close();
       toast.ok(editId ? "已保存" : `已添加 ${saved.email}`);
     } catch (e) {
@@ -209,29 +204,196 @@ export function AccountSheet() {
       setBusy(false);
     }
   };
-  const e = (k: string) => (err && err.field === k ? err.msg : undefined);
+
+  return { f, setF, riskStr, setRiskStr, more, setMore, err, setErr, busy, qr, dirty, set, close, submit };
+}
+
+interface AccountBasicFieldsProps {
+  editId: number;
+  editing: ReturnType<typeof app.get>["accounts"][number] | undefined;
+  f: AccountInput;
+  setF: Dispatch<SetStateAction<AccountInput>>;
+  set: <K extends keyof AccountInput>(k: K, v: AccountInput[K]) => void;
+  setMore: Dispatch<SetStateAction<boolean>>;
+  setErr: Dispatch<SetStateAction<FieldErr>>;
+  errOf: (k: string) => string | undefined;
+  qr: { over: boolean; busy: boolean };
+}
+
+function AccountSecretsRow({ editing, f, setF, set, errOf, qr }: Pick<AccountBasicFieldsProps, "editing" | "f" | "setF" | "set" | "errOf" | "qr">) {
+  return (
+    <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+      <Field label="密码" hint={editing?.has_password ? (f.clear_password ? "保存后会清除已存的密码" : "已存，留空就不改") : "可选"}>
+        {(id) => (
+          <div className="relative">
+            <TextInput id={id} type="password" autoComplete="new-password" value={f.password} disabled={f.clear_password} onChange={(x) => set("password", x.target.value)} placeholder={editing?.has_password ? "••••••••" : ""} className={editing?.has_password ? "pr-16" : ""} />
+            {editing?.has_password && (
+              <ClearToggle on={!!f.clear_password} onChange={(v) => setF((prev) => ({ ...prev, clear_password: v, password: v ? "" : prev.password }))} />
+            )}
+          </div>
+        )}
+      </Field>
+      <Field label="2FA 密钥" error={errOf("totp_secret")} hint={totpHint(editing?.has_totp, f.clear_totp, qr)}>
+        {(id) => (
+          <div className={cx("relative rounded-[10px]", qr.over && "shadow-[0_0_0_1px_var(--accent),0_0_0_4px_var(--accent-soft)]")}>
+            <TextInput
+              id={id}
+              mono
+              value={f.totp_secret}
+              disabled={f.clear_totp || qr.busy}
+              onChange={(x) => {
+                const v = x.target.value;
+                set("totp_secret", v);
+                if (!f.email && v.startsWith("otpauth://")) {
+                  const p = parseSmartLine(v);
+                  if (p?.email) set("email", p.email);
+                }
+              }}
+              placeholder={qr.busy ? "正在识别…" : editing?.has_totp ? "已存" : "JBSW Y3DP EHPK 3PXP"}
+              aria-invalid={!!errOf("totp_secret")}
+              aria-busy={qr.busy}
+              className={editing?.has_totp ? "pr-16" : ""}
+            />
+            {editing?.has_totp && (
+              <ClearToggle on={!!f.clear_totp} onChange={(v) => setF((prev) => ({ ...prev, clear_totp: v, totp_secret: v ? "" : prev.totp_secret }))} />
+            )}
+          </div>
+        )}
+      </Field>
+    </div>
+  );
+}
+
+function AccountBasicFields({ editId, editing, f, setF, set, setMore, setErr, errOf, qr }: AccountBasicFieldsProps) {
+  const handleEmailPaste = (ev: ClipboardEvent<HTMLInputElement>) => {
+    if (editId) return;
+    const parsed = parseSmartLine(ev.clipboardData.getData("text"));
+    if (!parsed) return;
+    ev.preventDefault();
+    setF((prev) => ({
+      ...prev,
+      email: parsed.email ?? prev.email,
+      password: parsed.password ?? prev.password,
+      totp_secret: parsed.totp_secret ?? prev.totp_secret,
+      refresh_token: parsed.refresh_token ?? prev.refresh_token,
+      note: parsed.note ?? prev.note,
+    }));
+    if (parsed.refresh_token) setMore(true);
+    setErr(null);
+    const filled = [parsed.email && "邮箱", parsed.password && "密码", parsed.totp_secret && "2FA", parsed.refresh_token && "Refresh Token", parsed.note && "备注"].filter(Boolean);
+    if (filled.length > 1) toast.ok(`已自动填入${filled.join("、")}`);
+  };
+
+  return (
+    <>
+      <Field label="邮箱" error={errOf("email")} hint={!editId ? "支持直接粘贴「邮箱----密码----辅助邮箱----2FA----Refresh Token」整行自动分拣" : undefined}>
+        {(id) => (
+          <TextInput id={id} type="email" value={f.email} onChange={(x) => set("email", x.target.value)} onPaste={handleEmailPaste} placeholder="name@gmail.com" data-autofocus={!editId || undefined} aria-invalid={!!errOf("email")} />
+        )}
+      </Field>
+      <AccountSecretsRow editing={editing} f={f} setF={setF} set={set} errOf={errOf} qr={qr} />
+      <Field label="备注">{(id) => <TextInput id={id} value={f.note} onChange={(x) => set("note", x.target.value)} placeholder="用途、来源、状态…" />}</Field>
+    </>
+  );
+}
+
+function AccountAdvancedFields({
+  editing,
+  f,
+  riskStr,
+  setRiskStr,
+  set,
+  err,
+  setErr,
+  errOf,
+}: {
+  editing: ReturnType<typeof app.get>["accounts"][number] | undefined;
+  f: AccountInput;
+  riskStr: string;
+  setRiskStr: Dispatch<SetStateAction<string>>;
+  set: <K extends keyof AccountInput>(k: K, v: AccountInput[K]) => void;
+  err: FieldErr;
+  setErr: Dispatch<SetStateAction<FieldErr>>;
+  errOf: (k: string) => string | undefined;
+}) {
+  return (
+    <div className="flex flex-col gap-3.5 pb-1 pt-0.5">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <Field label="首次登录" error={errOf("login_date")}>
+          {(id) => <TextInput id={id} type="date" max={todayStr()} value={f.login_date} onChange={(x) => set("login_date", x.target.value)} aria-invalid={!!errOf("login_date")} />}
+        </Field>
+        <Field label="风控期（天）" error={errOf("risk_days")}>
+          {(id) => (
+            <TextInput
+              id={id}
+              inputMode="numeric"
+              value={riskStr}
+              onChange={(x) => {
+                setRiskStr(x.target.value.replace(/[^\d]/g, ""));
+                if (err?.field === "risk_days") setErr(null);
+              }}
+              aria-invalid={!!errOf("risk_days")}
+            />
+          )}
+        </Field>
+        <Field label="改密日期" error={errOf("pwd_changed_date")} hint="没改过就空着">
+          {(id) => <TextInput id={id} type="date" min={f.login_date || undefined} max={todayStr()} value={f.pwd_changed_date} onChange={(x) => set("pwd_changed_date", x.target.value)} aria-invalid={!!errOf("pwd_changed_date")} />}
+        </Field>
+      </div>
+      <Field label="代理" error={errOf("proxy")} hint="空着就用设置里的默认代理。看额度和开浏览器都走它">
+        {(id) => (
+          <div className="flex flex-wrap items-center gap-2">
+            <TextInput id={id} mono value={f.proxy} onChange={(x) => set("proxy", x.target.value)} placeholder="socks5://127.0.0.1:1080" aria-invalid={!!errOf("proxy")} className="min-w-0 flex-1" />
+            <ProxyProbeButton proxy={f.proxy} accountId={editing?.id} />
+          </div>
+        )}
+      </Field>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_140px]">
+        <Field label="Chrome 用户数据目录" error={errOf("profile_dir")} hint={editing && !f.profile_dir ? `空着 = ${editing.profile_path}` : "空着 = 程序自带的独立资料"}>
+          {(id) => <TextInput id={id} mono value={f.profile_dir} onChange={(x) => set("profile_dir", x.target.value)} aria-invalid={!!errOf("profile_dir")} />}
+        </Field>
+        <Field label="个人资料文件夹" error={errOf("chrome_profile")}>
+          {(id) => <TextInput id={id} value={f.chrome_profile} onChange={(x) => set("chrome_profile", x.target.value)} placeholder="Profile 11" aria-invalid={!!errOf("chrome_profile")} />}
+        </Field>
+      </div>
+      <Field label="Refresh Token" error={errOf("refresh_token")} hint="从别的工具迁过来时粘贴；平时用「授权」就行">
+        {(id) => <TextInput id={id} type="password" value={f.refresh_token} onChange={(x) => set("refresh_token", x.target.value)} placeholder={editing ? "留空就不改" : ""} aria-invalid={!!errOf("refresh_token")} />}
+      </Field>
+    </div>
+  );
+}
+
+export function AccountSheet() {
+  const sheet = useStore(app, (s) => s.sheet);
+  const open = sheet?.kind === "add" || sheet?.kind === "edit";
+  const editId = sheet?.kind === "edit" ? sheet.id : 0;
+  const editing = useStore(app, (s) => (editId ? s.accounts.find((a) => a.id === editId) : undefined));
+  const prefill = {
+    email: sheet?.kind === "add" && sheet.email ? sheet.email : "",
+    note: sheet?.kind === "add" && sheet.note ? sheet.note : "",
+  };
+  const form = useAccountForm(open, editId, editing, prefill);
+  const errOf = (k: string) => (form.err?.field === k ? form.err.msg : undefined);
 
   return (
     <Sheet
       open={open}
-      onClose={close}
-      dirty={dirty}
+      onClose={form.close}
+      dirty={form.dirty}
       title={editId ? "编辑账号" : "添加账号"}
       subtitle={editing?.email}
       footer={
         <>
           <AnimatePresence>
-            {err && !err.field && (
+            {form.err && !form.err.field && (
               <motion.p initial={{ opacity: 0 }} animate={{ opacity: 1, transition: fade.in }} exit={{ opacity: 0 }} role="alert" className="min-w-0 flex-1 truncate text-xs text-danger">
-                {err.msg}
+                {form.err.msg}
               </motion.p>
             )}
           </AnimatePresence>
           <div className="flex-1" />
-          <Button variant="ghost" onClick={close}>
-            取消
-          </Button>
-          <Button variant="primary" busy={busy} onClick={submit} kbd={modLabel("↵")}>
+          <Button variant="ghost" onClick={form.close}>取消</Button>
+          <Button variant="primary" busy={form.busy} onClick={form.submit} kbd={modLabel("↵")}>
             {editId ? "保存" : "添加"}
           </Button>
         </>
@@ -239,165 +401,27 @@ export function AccountSheet() {
     >
       <form
         noValidate
-        onSubmit={(ev) => {
-          ev.preventDefault();
-          submit();
-        }}
-        onKeyDown={(ev) => {
-          if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
-            ev.preventDefault();
-            submit();
-          }
-        }}
+        onSubmit={(ev) => { ev.preventDefault(); void form.submit(); }}
+        onKeyDown={(ev) => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); void form.submit(); } }}
         className="flex flex-col gap-3.5"
-        {...qr.handlers}
+        {...form.qr.handlers}
       >
         {!editId && (
           <p className="-mb-1 text-xs text-ink-3">
             一次要加很多个？
-            <button type="button" onClick={() => app.set({ sheet: { kind: "bulk" } })} className="ml-1 font-medium text-accent hover:underline">
-              批量导入 →
-            </button>
+            <button type="button" onClick={() => app.set({ sheet: { kind: "bulk" } })} className="ml-1 font-medium text-accent hover:underline">批量导入 →</button>
           </p>
         )}
-        <Field label="邮箱" error={e("email")} hint={!editId ? "支持直接粘贴「邮箱----密码----辅助邮箱----2FA----Refresh Token」整行自动分拣" : undefined}>
-          {(id) => (
-            <TextInput
-              id={id}
-              type="email"
-              value={f.email}
-              onChange={(x) => set("email", x.target.value)}
-              onPaste={(ev) => {
-                if (editId) return;
-                const text = ev.clipboardData.getData("text");
-                const parsed = parseSmartLine(text);
-                if (!parsed) return;
-                ev.preventDefault();
-                setF((prev) => ({
-                  ...prev,
-                  email: parsed.email ?? prev.email,
-                  password: parsed.password ?? prev.password,
-                  totp_secret: parsed.totp_secret ?? prev.totp_secret,
-                  refresh_token: parsed.refresh_token ?? prev.refresh_token,
-                  note: parsed.note ?? prev.note,
-                }));
-                if (parsed.refresh_token) setMore(true);
-                setErr(null);
-                const filled = [parsed.email && "邮箱", parsed.password && "密码", parsed.totp_secret && "2FA", parsed.refresh_token && "Refresh Token", parsed.note && "备注"].filter(Boolean);
-                if (filled.length > 1) toast.ok(`已自动填入${filled.join("、")}`);
-              }}
-              placeholder="name@gmail.com"
-              data-autofocus={!editId || undefined}
-              aria-invalid={!!e("email")}
-            />
-          )}
-        </Field>
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-          <Field label="密码" hint={editing?.has_password ? (f.clear_password ? "保存后会清除已存的密码" : "已存，留空就不改") : "可选"}>
-            {(id) => (
-              <div className="relative">
-                <TextInput
-                  id={id}
-                  type="password"
-                  autoComplete="new-password"
-                  value={f.password}
-                  disabled={f.clear_password}
-                  onChange={(x) => set("password", x.target.value)}
-                  placeholder={editing?.has_password ? "••••••••" : ""}
-                  className={editing?.has_password ? "pr-16" : ""}
-                />
-                {editing?.has_password && (
-                  <ClearToggle
-                    on={!!f.clear_password}
-                    onChange={(v) => {
-                      setF((prev) => ({ ...prev, clear_password: v, password: v ? "" : prev.password }));
-                    }}
-                  />
-                )}
-              </div>
-            )}
-          </Field>
-          <Field label="2FA 密钥" error={e("totp_secret")} hint={totpHint(editing?.has_totp, f.clear_totp, qr)}>
-            {(id) => (
-              <div className={cx("relative rounded-[10px]", qr.over && "shadow-[0_0_0_1px_var(--accent),0_0_0_4px_var(--accent-soft)]")}>
-                <TextInput
-                  id={id}
-                  mono
-                  value={f.totp_secret}
-                  disabled={f.clear_totp || qr.busy}
-                  onChange={(x) => {
-                    const v = x.target.value;
-                    set("totp_secret", v);
-                    if (!f.email && v.startsWith("otpauth://")) {
-                      const p = parseSmartLine(v);
-                      if (p?.email) set("email", p.email);
-                    }
-                  }}
-                  placeholder={qr.busy ? "正在识别…" : editing?.has_totp ? "已存" : "JBSW Y3DP EHPK 3PXP"}
-                  aria-invalid={!!e("totp_secret")}
-                  aria-busy={qr.busy}
-                  className={editing?.has_totp ? "pr-16" : ""}
-                />
-                {editing?.has_totp && (
-                  <ClearToggle
-                    on={!!f.clear_totp}
-                    onChange={(v) => {
-                      setF((prev) => ({ ...prev, clear_totp: v, totp_secret: v ? "" : prev.totp_secret }));
-                    }}
-                  />
-                )}
-              </div>
-            )}
-          </Field>
-        </div>
-        <Field label="备注">{(id) => <TextInput id={id} value={f.note} onChange={(x) => set("note", x.target.value)} placeholder="用途、来源、状态…" />}</Field>
-
-        <button type="button" onClick={() => setMore((v) => !v)} aria-expanded={more} className="-mx-1 flex items-center gap-1.5 self-start rounded-[6px] px-1 py-0.5 text-sm font-medium text-ink-2 hover:text-ink">
-          <motion.span animate={{ rotate: more ? 0 : -90 }} transition={spring.snap} className="inline-grid">
+        <AccountBasicFields editId={editId} editing={editing} f={form.f} setF={form.setF} set={form.set} setMore={form.setMore} setErr={form.setErr} errOf={errOf} qr={form.qr} />
+        <button type="button" onClick={() => form.setMore((v) => !v)} aria-expanded={form.more} className="-mx-1 flex items-center gap-1.5 self-start rounded-[6px] px-1 py-0.5 text-sm font-medium text-ink-2 hover:text-ink">
+          <motion.span animate={{ rotate: form.more ? 0 : -90 }} transition={spring.snap} className="inline-grid">
             <ChevronDown size={14} strokeWidth={2} />
           </motion.span>
           日期、代理和浏览器
-          {!more && <span className="font-normal text-ink-3">· 首次登录 {f.login_date}，风控期 {riskStr || 0} 天</span>}
+          {!form.more && <span className="font-normal text-ink-3">· 首次登录 {form.f.login_date}，风控期 {form.riskStr || 0} 天</span>}
         </button>
-        <Collapse open={more}>
-          <div className="flex flex-col gap-3.5 pb-1 pt-0.5">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <Field label="首次登录" error={e("login_date")}>
-                {(id) => <TextInput id={id} type="date" max={todayStr()} value={f.login_date} onChange={(x) => set("login_date", x.target.value)} aria-invalid={!!e("login_date")} />}
-              </Field>
-              <Field label="风控期（天）" error={e("risk_days")}>
-                {(id) => (
-                  <TextInput
-                    id={id}
-                    inputMode="numeric"
-                    value={riskStr}
-                    onChange={(x) => {
-                      setRiskStr(x.target.value.replace(/[^\d]/g, ""));
-                      if (err?.field === "risk_days") setErr(null);
-                    }}
-                    aria-invalid={!!e("risk_days")}
-                  />
-                )}
-              </Field>
-              <Field label="改密日期" error={e("pwd_changed_date")} hint="没改过就空着">
-                {(id) => <TextInput id={id} type="date" min={f.login_date || undefined} max={todayStr()} value={f.pwd_changed_date} onChange={(x) => set("pwd_changed_date", x.target.value)} aria-invalid={!!e("pwd_changed_date")} />}
-              </Field>
-            </div>
-            <Field label="代理" error={e("proxy")} hint="空着就用设置里的默认代理。看额度和开浏览器都走它">
-              {(id) => <TextInput id={id} mono value={f.proxy} onChange={(x) => set("proxy", x.target.value)} placeholder="socks5://127.0.0.1:1080" aria-invalid={!!e("proxy")} />}
-            </Field>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_140px]">
-              <Field label="Chrome 用户数据目录" error={e("profile_dir")} hint={editing && !f.profile_dir ? `空着 = ${editing.profile_path}` : "空着 = 程序自带的独立资料"}>
-                {(id) => <TextInput id={id} mono value={f.profile_dir} onChange={(x) => set("profile_dir", x.target.value)} aria-invalid={!!e("profile_dir")} />}
-              </Field>
-              <Field label="个人资料文件夹" error={e("chrome_profile")}>
-                {(id) => <TextInput id={id} value={f.chrome_profile} onChange={(x) => set("chrome_profile", x.target.value)} placeholder="Profile 11" aria-invalid={!!e("chrome_profile")} />}
-              </Field>
-            </div>
-            <Field label="Refresh Token" error={e("refresh_token")} hint="从别的工具迁过来时粘贴；平时用「授权」就行">
-              {(id) => <TextInput id={id} type="password" value={f.refresh_token} onChange={(x) => set("refresh_token", x.target.value)} placeholder={editing ? "留空就不改" : ""} aria-invalid={!!e("refresh_token")} />}
-            </Field>
-          </div>
+        <Collapse open={form.more}>
+          <AccountAdvancedFields editing={editing} f={form.f} riskStr={form.riskStr} setRiskStr={form.setRiskStr} set={form.set} err={form.err} setErr={form.setErr} errOf={errOf} />
         </Collapse>
         <button type="submit" hidden />
       </form>
@@ -419,74 +443,52 @@ function blank(risk: number): AccountInput {
 
 /* ───────── 设置 ───────── */
 
-export function SettingsSheet() {
-  const open = useStore(app, (s) => s.sheet?.kind === "settings");
-  const settings = useStore(app, (s) => s.settings);
-  const dataDir = useStore(app, (s) => s.dataDir);
-  const defaultUserData = useStore(app, (s) => s.defaultUserData);
-  const platform = useStore(app, (s) => s.app?.platform);
-  const switchable = useStore(app, () => canSwitch());
-  const ideSandbox = useStore(app, () => canIdeSandbox());
-  const clients = useStore(app, (s) => s.clients, (a, b) => JSON.stringify(a) === JSON.stringify(b));
-  const theme = useThemePref();
+function useSettingsForm(open: boolean, settings: Settings | null, switchable: boolean) {
   const [f, setF] = useState<Settings | null>(null);
   const [riskStr, setRiskStr] = useState("7");
   const [threshStr, setThreshStr] = useState("10");
   const [autoStr, setAutoStr] = useState("30");
   const [alertStr, setAlertStr] = useState("20");
   const [initialJson, setInitialJson] = useState("");
-  const [err, setErr] = useState<{ field: string; msg: string } | null>(null);
+  const [err, setErr] = useState<FieldErr>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (open && settings) {
-      const init = { ...settings };
-      const nums = {
-        riskStr: String(settings.default_risk_days),
-        threshStr: String(settings.next_threshold ?? 10),
-        autoStr: String(settings.auto_refresh_minutes ?? 30),
-        alertStr: String(settings.low_quota_alert ?? 20),
-      };
-      setF(init);
-      setRiskStr(nums.riskStr);
-      setThreshStr(nums.threshStr);
-      setAutoStr(nums.autoStr);
-      setAlertStr(nums.alertStr);
-      setInitialJson(JSON.stringify({ ...init, ...nums }));
-      setErr(null);
-    }
+    if (!open || !settings) return;
+    const init = { ...settings };
+    const nums = {
+      riskStr: String(settings.default_risk_days),
+      threshStr: String(settings.next_threshold ?? 10),
+      autoStr: String(settings.auto_refresh_minutes ?? 30),
+      alertStr: String(settings.low_quota_alert ?? 20),
+    };
+    setF(init);
+    setRiskStr(nums.riskStr);
+    setThreshStr(nums.threshStr);
+    setAutoStr(nums.autoStr);
+    setAlertStr(nums.alertStr);
+    setInitialJson(JSON.stringify({ ...init, ...nums }));
+    setErr(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  if (!f) return <Sheet open={false} onClose={() => {}} title="">{null}</Sheet>;
-  const dirty = open && initialJson !== "" && JSON.stringify({ ...f, riskStr, threshStr, autoStr, alertStr }) !== initialJson;
-
+  const dirty = Boolean(f && open && initialJson !== "" && JSON.stringify({ ...f, riskStr, threshStr, autoStr, alertStr }) !== initialJson);
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => {
     setF((x) => (x ? { ...x, [k]: v } : x));
     if (err?.field === k) setErr(null);
   };
   const close = () => app.set({ sheet: null });
+
   const submit = async () => {
+    if (!f) return;
     const parsedRisk = riskStr.trim() === "" ? NaN : Number(riskStr);
     const parsedThresh = threshStr.trim() === "" ? NaN : Number(threshStr);
     const parsedAuto = autoStr.trim() === "" ? NaN : Number(autoStr);
     const parsedAlert = alertStr.trim() === "" ? NaN : Number(alertStr);
-    if (!Number.isInteger(parsedRisk) || parsedRisk < 0) {
-      setErr({ field: "default_risk_days", msg: "默认风控期天数请填 0 或正整数" });
-      return;
-    }
-    if (!Number.isInteger(parsedAuto) || (parsedAuto !== 0 && (parsedAuto < 5 || parsedAuto > 1440))) {
-      setErr({ field: "auto_refresh_minutes", msg: "自动刷新间隔请填 5–1440 分钟，填 0 表示不自动刷新" });
-      return;
-    }
-    if (switchable && (!Number.isInteger(parsedThresh) || parsedThresh < 0 || parsedThresh > 99)) {
-      setErr({ field: "next_threshold", msg: "额度门槛请填 0–99 之间的整数" });
-      return;
-    }
-    if (switchable && (!Number.isInteger(parsedAlert) || parsedAlert < 0 || parsedAlert > 99)) {
-      setErr({ field: "low_quota_alert", msg: "低额度提醒请填 0–99 之间的整数，填 0 表示不提醒" });
-      return;
-    }
+    if (!Number.isInteger(parsedRisk) || parsedRisk < 0) return setErr({ field: "default_risk_days", msg: "默认风控期天数请填 0 或正整数" });
+    if (!Number.isInteger(parsedAuto) || (parsedAuto !== 0 && (parsedAuto < 5 || parsedAuto > 1440))) return setErr({ field: "auto_refresh_minutes", msg: "自动刷新间隔请填 5–1440 分钟，填 0 表示不自动刷新" });
+    if (switchable && (!Number.isInteger(parsedThresh) || parsedThresh < 0 || parsedThresh > 99)) return setErr({ field: "next_threshold", msg: "额度门槛请填 0–99 之间的整数" });
+    if (switchable && (!Number.isInteger(parsedAlert) || parsedAlert < 0 || parsedAlert > 99)) return setErr({ field: "low_quota_alert", msg: "低额度提醒请填 0–99 之间的整数，填 0 表示不提醒" });
     setBusy(true);
     try {
       await saveSettings({
@@ -505,179 +507,184 @@ export function SettingsSheet() {
       setBusy(false);
     }
   };
-  const e = (k: string) => (err?.field === k ? err.msg : undefined);
+
+  return { f, riskStr, setRiskStr, threshStr, setThreshStr, autoStr, setAutoStr, alertStr, setAlertStr, err, setErr, busy, dirty, set, close, submit };
+}
+
+interface SettingsQuotaSectionProps {
+  f: Settings;
+  switchable: boolean;
+  autoStr: string;
+  setAutoStr: Dispatch<SetStateAction<string>>;
+  alertStr: string;
+  setAlertStr: Dispatch<SetStateAction<string>>;
+  err: FieldErr;
+  setErr: Dispatch<SetStateAction<FieldErr>>;
+  errOf: (k: string) => string | undefined;
+  set: <K extends keyof Settings>(k: K, v: Settings[K]) => void;
+}
+
+function SettingsQuotaSection({ f, switchable, autoStr, setAutoStr, alertStr, setAlertStr, err, setErr, errOf, set }: SettingsQuotaSectionProps) {
+  const alertZero = alertStr.trim() === "0" || alertStr.trim() === "";
+  return (
+    <Section title="额度">
+      <Field label="后台自动刷新" error={errOf("auto_refresh_minutes")} hint="仅刷新客户端正在用的号与已到重置时间的号（附带随机时间抖动防风控），闲置号按需查；填 0 = 不自动刷新">
+        {(id) => (
+          <label className="flex items-center gap-1.5 whitespace-nowrap text-sm text-ink-2">
+            <span>每</span>
+            <TextInput id={id} wide={false} inputMode="numeric" value={autoStr} onChange={(x) => { setAutoStr(x.target.value.replace(/[^\d]/g, "").slice(0, 4)); if (err?.field === "auto_refresh_minutes") setErr(null); }} className="h-7 w-16 px-2 text-center tnum" aria-invalid={!!errOf("auto_refresh_minutes")} />
+            <span>分钟刷新一次</span>
+          </label>
+        )}
+      </Field>
+      {switchable && (
+        <>
+          <Field label="额度快用完时提醒" error={errOf("low_quota_alert")} hint="客户端正在用的号，Gemini 或 Claude 任一额度低于这个比例时弹系统通知；填 0 = 不提醒">
+            {(id) => (
+              <label className="flex items-center gap-1.5 whitespace-nowrap text-sm text-ink-2">
+                <span>低于</span>
+                <TextInput id={id} wide={false} inputMode="numeric" value={alertStr} onChange={(x) => { setAlertStr(x.target.value.replace(/[^\d]/g, "").slice(0, 2)); if (err?.field === "low_quota_alert") setErr(null); }} className="h-7 w-14 px-2 text-center tnum" aria-invalid={!!errOf("low_quota_alert")} />
+                <span>% 时提醒</span>
+              </label>
+            )}
+          </Field>
+          <div className="flex items-center justify-between gap-3 rounded-[10px] bg-surface-2 px-3 py-2.5 shadow-[inset_0_0_0_0.5px_var(--line)]">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-ink">CLI / WSL 低额度自动无感切号</p>
+              <p className="mt-0.5 text-xs text-ink-3">
+                仅在低于低额度告警阈值时自动接力 CLI / WSL，绝不打断桌面 GUI 编辑器
+                {alertZero ? "（需先设置大于 0% 的低额度提醒门槛）" : ""}
+              </p>
+            </div>
+            <Switch checked={Boolean(f.auto_switch_cli)} onChange={(v) => set("auto_switch_cli", v)} label="CLI / WSL 低额度自动无感切号" />
+          </div>
+        </>
+      )}
+    </Section>
+  );
+}
+
+interface SettingsClientSectionProps {
+  f: Settings;
+  switchable: boolean;
+  ideSandbox: boolean;
+  threshStr: string;
+  setThreshStr: Dispatch<SetStateAction<string>>;
+  backed: ClientStatus[];
+  err: FieldErr;
+  setErr: Dispatch<SetStateAction<FieldErr>>;
+  errOf: (k: string) => string | undefined;
+  set: <K extends keyof Settings>(k: K, v: Settings[K]) => void;
+}
+
+function SettingsClientSection({ f, switchable, ideSandbox, threshStr, setThreshStr, backed, err, setErr, errOf, set }: SettingsClientSectionProps) {
+  if (switchable) {
+    return (
+      <Section title="Antigravity 切号">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label="IDE 程序路径" hint="空着会自动找">
+            {(id) => <TextInput id={id} mono value={f.ide_path} onChange={(x) => set("ide_path", x.target.value)} />}
+          </Field>
+          <Field label="经典款程序路径" hint="空着会自动找">
+            {(id) => <TextInput id={id} mono value={f.classic_path} onChange={(x) => set("classic_path", x.target.value)} />}
+          </Field>
+        </div>
+        <Field label="「切下个」看哪个额度" error={errOf("next_threshold")} hint="只挑已授权、过了风控期、这一项额度（5 小时和每周）都够的号；付费等级高、剩得多、最久没用的优先">
+          {() => (
+            <div className="flex flex-wrap items-center gap-3">
+              <Segmented id="pool" size="sm" items={[{ value: "any", label: "两个都要够" }, { value: "gemini", label: "Gemini" }, { value: "claude", label: "Claude / GPT" }]} value={f.next_pool} onChange={(v) => set("next_pool", v)} />
+              <label className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm text-ink-2">
+                <span>至少剩</span>
+                <TextInput wide={false} inputMode="numeric" value={threshStr} onChange={(x) => { setThreshStr(x.target.value.replace(/[^\d]/g, "").slice(0, 2)); if (err?.field === "next_threshold") setErr(null); }} className="h-7 w-14 px-2 text-center tnum" aria-invalid={!!errOf("next_threshold")} />
+                <span>%</span>
+              </label>
+            </div>
+          )}
+        </Field>
+        {backed.length > 0 && <FingerprintRestore clients={backed} />}
+        <SandboxCacheCleanRow />
+      </Section>
+    );
+  }
+  if (!ideSandbox) return null;
+  return (
+    <Section title="Antigravity 沙盒多开">
+      <Field label="IDE 程序路径" hint="空着会自动在 /Applications 里查找 Antigravity IDE.app 或 Antigravity.app">
+        {(id) => <TextInput id={id} mono value={f.ide_path} onChange={(x) => set("ide_path", x.target.value)} placeholder="/Applications/Antigravity IDE.app" />}
+      </Field>
+      <SandboxCacheCleanRow />
+    </Section>
+  );
+}
+
+export function SettingsSheet() {
+  const open = useStore(app, (s) => s.sheet?.kind === "settings");
+  const settings = useStore(app, (s) => s.settings);
+  const dataDir = useStore(app, (s) => s.dataDir);
+  const defaultUserData = useStore(app, (s) => s.defaultUserData);
+  const platform = useStore(app, (s) => s.app?.platform);
+  const switchable = useStore(app, () => canSwitch());
+  const ideSandbox = useStore(app, () => canIdeSandbox());
+  const clients = useStore(app, (s) => s.clients, (a, b) => JSON.stringify(a) === JSON.stringify(b));
+  const theme = useThemePref();
+  const form = useSettingsForm(open, settings, switchable);
+  if (!form.f) return <Sheet open={false} onClose={() => {}} title="">{null}</Sheet>;
+  const { f } = form;
+  const errOf = (k: string) => (form.err?.field === k ? form.err.msg : undefined);
   const chromeHint = platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
   const backed = clients.filter((c) => c.has_backup);
 
   return (
     <Sheet
       open={open}
-      onClose={close}
-      dirty={dirty}
+      onClose={form.close}
+      dirty={form.dirty}
       title="设置"
       width={560}
       footer={
         <>
-          {err && !err.field && <p className="min-w-0 flex-1 truncate text-xs text-danger">{err.msg}</p>}
+          {form.err && !form.err.field && <p className="min-w-0 flex-1 truncate text-xs text-danger">{form.err.msg}</p>}
           <div className="flex-1" />
-          <Button variant="ghost" onClick={close}>
-            取消
-          </Button>
-          <Button variant="primary" busy={busy} onClick={submit}>
-            保存
-          </Button>
+          <Button variant="ghost" onClick={form.close}>取消</Button>
+          <Button variant="primary" busy={form.busy} onClick={form.submit}>保存</Button>
         </>
       }
     >
       <div className="flex flex-col gap-5">
         <Section title="外观">
-          <Segmented<ThemePref>
-            id="theme"
-            full
-            items={[
-              { value: "system", label: "跟随系统" },
-              { value: "light", label: "浅色" },
-              { value: "dark", label: "深色" },
-            ]}
-            value={theme}
-            onChange={setThemePref}
-          />
+          <Segmented<ThemePref> id="theme" full items={[{ value: "system", label: "跟随系统" }, { value: "light", label: "浅色" }, { value: "dark", label: "深色" }]} value={theme} onChange={setThemePref} />
         </Section>
         <Section title="新账号">
-          <Field label="默认风控期（天）" error={e("default_risk_days")} hint="新加的号默认按这个天数算风控期">
+          <Field label="默认风控期（天）" error={errOf("default_risk_days")} hint="新加的号默认按这个天数算风控期">
             {(id) => (
-              <TextInput
-                id={id}
-                wide={false}
-                inputMode="numeric"
-                value={riskStr}
-                onChange={(x) => {
-                  setRiskStr(x.target.value.replace(/[^\d]/g, ""));
-                  if (err?.field === "default_risk_days") setErr(null);
-                }}
-                className="w-28 tnum"
-                aria-invalid={!!e("default_risk_days")}
-              />
+              <TextInput id={id} wide={false} inputMode="numeric" value={form.riskStr} onChange={(x) => { form.setRiskStr(x.target.value.replace(/[^\d]/g, "")); if (form.err?.field === "default_risk_days") form.setErr(null); }} className="w-28 tnum" aria-invalid={!!errOf("default_risk_days")} />
             )}
           </Field>
         </Section>
         <Section title="网络">
-          <Field label="默认代理" error={e("default_proxy")} hint="号没单独设代理时用它；国内访问 Google 一般要填">
-            {(id) => <TextInput id={id} mono value={f.default_proxy} onChange={(x) => set("default_proxy", x.target.value)} placeholder="http://127.0.0.1:7890（空着 = 直连）" aria-invalid={!!e("default_proxy")} />}
-          </Field>
-        </Section>
-        <Section title="额度">
-          <Field label="后台自动刷新" error={e("auto_refresh_minutes")} hint="仅刷新客户端正在用的号与已到重置时间的号（附带随机时间抖动防风控），闲置号按需查；填 0 = 不自动刷新">
+          <Field label="默认代理" error={errOf("default_proxy")} hint="号没单独设代理时用它；国内访问 Google 一般要填">
             {(id) => (
-              <label className="flex items-center gap-1.5 whitespace-nowrap text-sm text-ink-2">
-                <span>每</span>
-                <TextInput
-                  id={id}
-                  wide={false}
-                  inputMode="numeric"
-                  value={autoStr}
-                  onChange={(x) => {
-                    setAutoStr(x.target.value.replace(/[^\d]/g, "").slice(0, 4));
-                    if (err?.field === "auto_refresh_minutes") setErr(null);
-                  }}
-                  className="h-7 w-16 px-2 text-center tnum"
-                  aria-invalid={!!e("auto_refresh_minutes")}
-                />
-                <span>分钟刷新一次</span>
-              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <TextInput id={id} mono value={f.default_proxy} onChange={(x) => form.set("default_proxy", x.target.value)} placeholder="http://127.0.0.1:7890（空着 = 直连）" aria-invalid={!!errOf("default_proxy")} className="min-w-0 flex-1" />
+                <ProxyProbeButton proxy={f.default_proxy} />
+              </div>
             )}
           </Field>
-          {switchable && (
-            <Field label="额度快用完时提醒" error={e("low_quota_alert")} hint="客户端正在用的号，Gemini 或 Claude 任一额度低于这个比例时弹系统通知；填 0 = 不提醒">
-              {(id) => (
-                <label className="flex items-center gap-1.5 whitespace-nowrap text-sm text-ink-2">
-                  <span>低于</span>
-                  <TextInput
-                    id={id}
-                    wide={false}
-                    inputMode="numeric"
-                    value={alertStr}
-                    onChange={(x) => {
-                      setAlertStr(x.target.value.replace(/[^\d]/g, "").slice(0, 2));
-                      if (err?.field === "low_quota_alert") setErr(null);
-                    }}
-                    className="h-7 w-14 px-2 text-center tnum"
-                    aria-invalid={!!e("low_quota_alert")}
-                  />
-                  <span>% 时提醒</span>
-                </label>
-              )}
-            </Field>
-          )}
         </Section>
+        <SettingsQuotaSection f={f} switchable={switchable} autoStr={form.autoStr} setAutoStr={form.setAutoStr} alertStr={form.alertStr} setAlertStr={form.setAlertStr} err={form.err} setErr={form.setErr} errOf={errOf} set={form.set} />
         <Section title="浏览器">
-          <Field label="Chrome 程序" error={e("chrome_path")} hint="空着会自动找">
-            {(id) => <TextInput id={id} mono value={f.chrome_path} onChange={(x) => set("chrome_path", x.target.value)} placeholder={chromeHint} aria-invalid={!!e("chrome_path")} />}
+          <Field label="Chrome 程序" error={errOf("chrome_path")} hint="空着会自动找">
+            {(id) => <TextInput id={id} mono value={f.chrome_path} onChange={(x) => form.set("chrome_path", x.target.value)} placeholder={chromeHint} aria-invalid={!!errOf("chrome_path")} />}
           </Field>
-          <Field label="日常 Chrome 资料目录" error={e("chrome_user_data")} hint="「从 Chrome 导入」从这里读已登录的资料">
-            {(id) => <TextInput id={id} mono value={f.chrome_user_data} onChange={(x) => set("chrome_user_data", x.target.value)} placeholder={defaultUserData} aria-invalid={!!e("chrome_user_data")} />}
+          <Field label="日常 Chrome 资料目录" error={errOf("chrome_user_data")} hint="「从 Chrome 导入」从这里读已登录的资料">
+            {(id) => <TextInput id={id} mono value={f.chrome_user_data} onChange={(x) => form.set("chrome_user_data", x.target.value)} placeholder={defaultUserData} aria-invalid={!!errOf("chrome_user_data")} />}
           </Field>
         </Section>
-        {switchable && (
-          <Section title="Antigravity 切号">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Field label="IDE 程序路径" hint="空着会自动找">
-                {(id) => <TextInput id={id} mono value={f.ide_path} onChange={(x) => set("ide_path", x.target.value)} />}
-              </Field>
-              <Field label="经典款程序路径" hint="空着会自动找">
-                {(id) => <TextInput id={id} mono value={f.classic_path} onChange={(x) => set("classic_path", x.target.value)} />}
-              </Field>
-            </div>
-            <Field label="「切下个」看哪个额度" error={e("next_threshold")} hint="只挑已授权、过了风控期、这一项额度（5 小时和每周）都够的号；付费等级高、剩得多、最久没用的优先">
-              {() => (
-                <div className="flex flex-wrap items-center gap-3">
-                  <Segmented
-                    id="pool"
-                    size="sm"
-                    items={[
-                      { value: "any", label: "两个都要够" },
-                      { value: "gemini", label: "Gemini" },
-                      { value: "claude", label: "Claude / GPT" },
-                    ]}
-                    value={f.next_pool}
-                    onChange={(v) => set("next_pool", v)}
-                  />
-                  <label className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm text-ink-2">
-                    <span>至少剩</span>
-                    <TextInput
-                      wide={false}
-                      inputMode="numeric"
-                      value={threshStr}
-                      onChange={(x) => {
-                        setThreshStr(x.target.value.replace(/[^\d]/g, "").slice(0, 2));
-                        if (err?.field === "next_threshold") setErr(null);
-                      }}
-                      className="h-7 w-14 px-2 text-center tnum"
-                      aria-invalid={!!e("next_threshold")}
-                    />
-                    <span>%</span>
-                  </label>
-                </div>
-              )}
-            </Field>
-            {backed.length > 0 && <FingerprintRestore clients={backed} />}
-            <SandboxCacheCleanRow />
-          </Section>
-        )}
-        {!switchable && ideSandbox && (
-          <Section title="Antigravity 沙盒多开">
-            <Field label="IDE 程序路径" hint="空着会自动在 /Applications 里查找 Antigravity IDE.app 或 Antigravity.app">
-              {(id) => <TextInput id={id} mono value={f.ide_path} onChange={(x) => set("ide_path", x.target.value)} placeholder="/Applications/Antigravity IDE.app" />}
-            </Field>
-            <SandboxCacheCleanRow />
-          </Section>
-        )}
+        <SettingsClientSection f={f} switchable={switchable} ideSandbox={ideSandbox} threshStr={form.threshStr} setThreshStr={form.setThreshStr} backed={backed} err={form.err} setErr={form.setErr} errOf={errOf} set={form.set} />
         <Section title="数据">
           <div className="flex items-center gap-2 rounded-[8px] bg-fill px-3 py-2">
             <code className="selectable min-w-0 flex-1 truncate font-mono text-xs text-ink-2">{dataDir}</code>
-            <Button size="xs" variant="ghost" icon={Copy} onClick={() => copyPlain(dataDir, "数据目录路径已复制")}>
-              复制路径
-            </Button>
+            <Button size="xs" variant="ghost" icon={Copy} onClick={() => copyPlain(dataDir, "数据目录路径已复制")}>复制路径</Button>
           </div>
           <p className="text-xs text-ink-3">账号、密码和 2FA 都存在这个文件夹里。换电脑时整个文件夹拷走就行。</p>
           <BackupControls />

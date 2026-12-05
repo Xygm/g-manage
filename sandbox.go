@@ -170,6 +170,27 @@ func resolveMacAppBinary(p string) string {
 	return ""
 }
 
+// locateWindowsSandboxEditor 优先通过配置路径与常见安装目录定位可执行文件，未命中时再扫描进程列表兜底。
+func locateWindowsSandboxEditor(st Settings) (sandboxEditor, bool, error) {
+	pick := func(procs []procInfo) (sandboxEditor, bool) {
+		if ideClient := locateDesktop(targetIDE, st.IDEPath, procs); ideClient.exe != "" {
+			return sandboxEditor{exe: ideClient.exe, defaultDataDir: ideClient.dataDir}, false
+		}
+		if classicClient := locateDesktop(targetClassic, st.ClassicPath, procs); classicClient.exe != "" {
+			return sandboxEditor{exe: classicClient.exe, defaultDataDir: classicClient.dataDir}, true
+		}
+		return sandboxEditor{}, false
+	}
+	if out, isClassic := pick(nil); out.exe != "" {
+		return out, isClassic, nil
+	}
+	procs, _ := listProcesses()
+	if out, isClassic := pick(procs); out.exe != "" {
+		return out, isClassic, nil
+	}
+	return sandboxEditor{}, false, errors.New("没找到 Antigravity 程序，请在「设置」里填写 IDE 程序路径")
+}
+
 // locateSandboxEditor 在 Windows 与 macOS 上自动定位可用的 Antigravity 桌面程序（兼容 Antigravity IDE 与 Antigravity 2.0）。
 func locateSandboxEditor(st Settings) (sandboxEditor, error) {
 	home, _ := os.UserHomeDir()
@@ -178,21 +199,10 @@ func locateSandboxEditor(st Settings) (sandboxEditor, error) {
 
 	switch runtime.GOOS {
 	case "windows":
-		procs, _ := listProcesses()
-		ideClient := locateDesktop(targetIDE, st.IDEPath, procs)
-		if ideClient.exe != "" {
-			out.exe = ideClient.exe
-			out.defaultDataDir = ideClient.dataDir
-		} else {
-			classicClient := locateDesktop(targetClassic, st.ClassicPath, procs)
-			if classicClient.exe != "" {
-				out.exe = classicClient.exe
-				out.defaultDataDir = classicClient.dataDir
-				isClassic = true
-			}
-		}
-		if out.exe == "" {
-			return out, errors.New("没找到 Antigravity 程序，请在「设置」里填写 IDE 程序路径")
+		var err error
+		out, isClassic, err = locateWindowsSandboxEditor(st)
+		if err != nil {
+			return out, err
 		}
 	case "darwin":
 		type macCand struct {
@@ -503,7 +513,10 @@ func (a *App) launchIDESandbox(ctx context.Context, acc Account) (alreadyRunning
 	}
 	if !running {
 		_ = a.store.SetSwitchedAt(acc.ID, time.Now().Unix())
+		a.logEvent(acc.ID, acc.Email, eventSandbox, levelInfo, "启动独立 IDE 沙盒", "已拉起隔离沙盒窗口")
 		log.Printf("已为 %s 启动独立沙盒 IDE（%s）", acc.Email, sandboxDir)
+	} else {
+		a.logEvent(acc.ID, acc.Email, eventSandbox, levelInfo, "唤醒独立 IDE 沙盒", "目标沙盒已在运行")
 	}
 	return running, warning, nil
 }
@@ -575,6 +588,7 @@ func (a *App) openAccountWSLSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = a.store.SetSwitchedAt(acc.ID, time.Now().Unix())
+	a.logEvent(acc.ID, acc.Email, eventSandbox, levelInfo, "启动独立 WSL 沙盒", "已拉起隔离 WSL agy 终端")
 	log.Printf("已为 %s 启动独立 WSL agy 沙盒终端", acc.Email)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"email": acc.Email,
@@ -629,31 +643,19 @@ var sandboxTransientDirs = []string{
 	filepath.Join("Service Worker", "ScriptCache"),
 }
 
-// cleanSandboxCache 清理所有未在运行的 IDE 沙盒中的浏览器/GPU 运行缓存，保留登录态、设备指纹与全部历史对话。
-func (a *App) cleanSandboxCache(w http.ResponseWriter, r *http.Request) {
-	ideRoot := filepath.Join(a.dataDir, "sandboxes", "ide")
-	entries, err := os.ReadDir(ideRoot)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			writeJSON(w, http.StatusOK, map[string]any{"cleaned_boxes": 0, "skipped_running": 0, "freed_bytes": int64(0)})
-			return
-		}
-		writeErr(w, err)
-		return
+func cleanSandboxCacheInRoot(root string) (cleanedBoxes, skippedRunning int, freedBytes int64, err error) {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, 0, 0, nil
 	}
-
-	cleanedBoxes := 0
-	skippedRunning := 0
-	var freedBytes int64
-
-	a.sandboxMu.Lock()
-	defer a.sandboxMu.Unlock()
-
+	if err != nil {
+		return 0, 0, 0, err
+	}
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
-		sbDir := filepath.Join(ideRoot, e.Name())
+		sbDir := filepath.Join(root, e.Name())
 		if electronSandboxRunning(sbDir) {
 			skippedRunning++
 			continue
@@ -661,7 +663,7 @@ func (a *App) cleanSandboxCache(w http.ResponseWriter, r *http.Request) {
 		var boxFreed int64
 		for _, rel := range sandboxTransientDirs {
 			target := filepath.Join(sbDir, rel)
-			if fi, err := os.Stat(target); err == nil && fi.IsDir() {
+			if fi, statErr := os.Stat(target); statErr == nil && fi.IsDir() {
 				sz := dirSizeBytes(target)
 				if os.RemoveAll(target) == nil {
 					boxFreed += sz
@@ -672,6 +674,32 @@ func (a *App) cleanSandboxCache(w http.ResponseWriter, r *http.Request) {
 			cleanedBoxes++
 			freedBytes += boxFreed
 		}
+	}
+	return cleanedBoxes, skippedRunning, freedBytes, nil
+}
+
+// cleanSandboxCache 清理所有未在运行的 IDE 沙盒（含多槽位 slots 与旧按号 ide 目录）中的浏览器/GPU 运行缓存，保留登录态、设备指纹与全部历史对话。
+func (a *App) cleanSandboxCache(w http.ResponseWriter, r *http.Request) {
+	roots := []string{
+		filepath.Join(a.dataDir, "sandboxes", sandboxSlotsDirName),
+		filepath.Join(a.dataDir, "sandboxes", "ide"),
+	}
+	cleanedBoxes := 0
+	skippedRunning := 0
+	var freedBytes int64
+
+	a.sandboxMu.Lock()
+	defer a.sandboxMu.Unlock()
+
+	for _, root := range roots {
+		c, s, f, err := cleanSandboxCacheInRoot(root)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		cleanedBoxes += c
+		skippedRunning += s
+		freedBytes += f
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

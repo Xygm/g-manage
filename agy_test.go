@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -189,5 +190,63 @@ func TestNextCandidates(t *testing.T) {
 	st.NextPool = poolGemini
 	if got := nextCandidates([]Account{lowClaude}, st, now, 0); len(got) != 1 {
 		t.Fatal("gemini pool should ignore the low Claude quota")
+	}
+}
+
+func TestExtractUserDataDirAndSandboxProcessIsolation(t *testing.T) {
+	cases := []struct {
+		cmdLine string
+		want    string
+	}{
+		{`"C:\Antigravity.exe" "--user-data-dir=D:\Antigravity Tools\g-manage\dist\data\sandboxes\ide\a@b.com" --new-window`, `D:\Antigravity Tools\g-manage\dist\data\sandboxes\ide\a@b.com`},
+		{`"C:\Antigravity.exe" --type=renderer --user-data-dir="C:\Users\u\AppData\Roaming\Antigravity"`, `C:\Users\u\AppData\Roaming\Antigravity`},
+		{`Antigravity.exe --user-data-dir=C:\CustomDir --foo`, `C:\CustomDir`},
+		{`Antigravity.exe --user-data-dir "D:\My Space Dir" --new-window`, `D:\My Space Dir`},
+		{`"C:\Antigravity.exe"`, ""},
+	}
+	for _, tc := range cases {
+		if got := extractUserDataDir(tc.cmdLine); got != tc.want {
+			t.Fatalf("extractUserDataDir(%q) = %q, want %q", tc.cmdLine, got, tc.want)
+		}
+	}
+
+	appData := t.TempDir()
+	defaultData := filepath.Join(appData, "Antigravity")
+	if err := os.MkdirAll(filepath.Join(defaultData, "User"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("APPDATA", appData)
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("ProgramFiles", t.TempDir())
+	t.Setenv("ProgramFiles(x86)", t.TempDir())
+
+	exe := `C:\Programs\Antigravity\Antigravity.exe`
+	sandboxDir := `D:\Antigravity Tools\g-manage\dist\data\sandboxes\ide\sb@gmail.com`
+	procs := []procInfo{
+		{pid: 100, ppid: 1, exe: exe, cmdLine: `"` + exe + `"`},
+		{pid: 101, ppid: 100, exe: exe, cmdLine: `"` + exe + `" --type=renderer --user-data-dir="` + defaultData + `"`},
+		{pid: 102, ppid: 100, exe: "", cmdLine: ""},
+		{pid: 103, ppid: 102, exe: exe, cmdLine: `"` + exe + `" --import=file:///C:/Users/u/.gemini/antigravity/register.js`},
+		{pid: 200, ppid: 1, exe: exe, cmdLine: `"` + exe + `" "--user-data-dir=` + sandboxDir + `" --new-window`},
+		{pid: 201, ppid: 200, exe: exe, cmdLine: `"` + exe + `" --type=renderer --user-data-dir="` + sandboxDir + `"`},
+		{pid: 202, ppid: 200, exe: "", cmdLine: ""},
+		{pid: 203, ppid: 202, exe: exe, cmdLine: `"` + exe + `" --import=file:///D:/Antigravity%20Tools/g-manage/dist/data/sandboxes/ide/sb@gmail.com/_home/.gemini/register.js`},
+		{pid: 300, ppid: 999, exe: exe, cmdLine: `"` + exe + `" --import=file:///D:/data/sandboxes/ide/orphan@gmail.com/_home/main.mjs`},
+	}
+
+	got := locateDesktop(targetClassic, "", procs)
+	if !slices.Equal(got.pids, []uint32{100}) {
+		t.Fatalf("locateDesktop pids = %v, want [100] (must never include sandbox or child pids)", got.pids)
+	}
+	if got.exe != exe {
+		t.Fatalf("locateDesktop exe = %q, want %q", got.exe, exe)
+	}
+
+	onlySandbox := locateDesktop(targetClassic, "", procs[4:])
+	if len(onlySandbox.pids) != 0 {
+		t.Fatalf("only-sandbox locateDesktop pids = %v, want empty", onlySandbox.pids)
+	}
+	if onlySandbox.exe != exe {
+		t.Fatalf("only-sandbox fallback exe = %q, want %q", onlySandbox.exe, exe)
 	}
 }

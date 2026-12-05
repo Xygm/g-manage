@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,10 +26,13 @@ var (
 )
 
 const (
-	credTypeGeneric         = 1
-	credPersistLocalMachine = 2
-	createNoWindow          = 0x08000000
-	detachedProcess         = 0x00000008
+	credTypeGeneric               = 1
+	credPersistLocalMachine       = 2
+	createNoWindow                = 0x08000000
+	detachedProcess               = 0x00000008
+	processCommandLineInformation = 60
+	initCmdLineBufBytes           = 4096
+	maxCmdLineBufBytes            = 256 * 1024
 )
 
 // credentialW 对应 Win32 CREDENTIALW。
@@ -95,27 +99,53 @@ func listProcesses() ([]procInfo, error) {
 	for err = windows.Process32First(snap, &entry); err == nil; err = windows.Process32Next(snap, &entry) {
 		name := windows.UTF16ToString(entry.ExeFile[:])
 		p := procInfo{pid: entry.ProcessID, ppid: entry.ParentProcessID}
-		// 只查可能相关的进程的完整路径，避免对几百个进程逐个 OpenProcess。
+		// 只查可能相关的进程的完整路径与命令行，避免对几百个进程逐个 OpenProcess。
 		if lower := strings.ToLower(name); strings.Contains(lower, "antigravity") || strings.Contains(lower, "agy") {
-			p.exe = processPath(entry.ProcessID)
+			p.exe, p.cmdLine = queryProcessImageAndCmd(entry.ProcessID)
 		}
 		out = append(out, p)
 	}
 	return out, nil
 }
 
-func processPath(pid uint32) string {
+func queryProcessImageAndCmd(pid uint32) (exe, cmdLine string) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	defer windows.CloseHandle(h)
 	buf := make([]uint16, windows.MAX_LONG_PATH)
 	n := uint32(len(buf))
-	if windows.QueryFullProcessImageName(h, 0, &buf[0], &n) != nil {
+	if windows.QueryFullProcessImageName(h, 0, &buf[0], &n) == nil {
+		exe = windows.UTF16ToString(buf[:n])
+	}
+	return exe, readProcessCommandLine(h)
+}
+
+func isCmdLineBufTooSmall(err error) bool {
+	return errors.Is(err, windows.STATUS_INFO_LENGTH_MISMATCH) ||
+		errors.Is(err, windows.STATUS_BUFFER_TOO_SMALL) ||
+		errors.Is(err, windows.STATUS_BUFFER_OVERFLOW)
+}
+
+func readProcessCommandLine(h windows.Handle) string {
+	buf := make([]byte, initCmdLineBufBytes)
+	var retLen uint32
+	err := windows.NtQueryInformationProcess(h, processCommandLineInformation, unsafe.Pointer(&buf[0]), uint32(len(buf)), &retLen)
+	if isCmdLineBufTooSmall(err) && retLen > uint32(len(buf)) && retLen <= maxCmdLineBufBytes {
+		buf = make([]byte, retLen)
+		err = windows.NtQueryInformationProcess(h, processCommandLineInformation, unsafe.Pointer(&buf[0]), uint32(len(buf)), &retLen)
+	}
+	if err != nil || len(buf) < int(unsafe.Sizeof(windows.NTUnicodeString{})) {
 		return ""
 	}
-	return windows.UTF16ToString(buf[:n])
+	us := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0]))
+	if us.Length == 0 || us.Buffer == nil {
+		return ""
+	}
+	cmd := us.String()
+	runtime.KeepAlive(buf)
+	return cmd
 }
 
 func processAlive(pid uint32) bool {
@@ -219,6 +249,19 @@ func windowsLockfileHeld(lockPath string) bool {
 // electronSandboxRunning 判断指定 --user-data-dir 的 Electron / IDE 实例是否正在运行。
 func electronSandboxRunning(userDataDir string) bool {
 	return windowsLockfileHeld(filepath.Join(userDataDir, "lockfile"))
+}
+
+// stopSandboxDirProcessesPlatform 仅关闭指定沙盒 --user-data-dir 对应的进程树，不影响主端与其它沙盒。
+func stopSandboxDirProcessesPlatform(userDataDir string) error {
+	procs, err := listProcesses()
+	if err != nil {
+		return fmt.Errorf("读取进程列表失败：%w", err)
+	}
+	pids := findUserDataDirPIDs(userDataDir, procs)
+	if len(pids) == 0 {
+		return nil
+	}
+	return closeProcessTrees(pids, closeTimeout[targetIDE])
 }
 
 // linkDirIfMissing 在沙盒目录内为 .ssh 等目录建立免管理员权限的 Windows 目录联接（Junction）。

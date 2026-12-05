@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,11 +59,12 @@ type AccountView struct {
 	HasAvatar   bool       `json:"has_avatar"`
 	HasPassword bool       `json:"has_password"`
 	HasTotp     bool          `json:"has_totp"`
-	HasPending  bool          `json:"has_pending_password"` // 有生成了但还没确认的新密码
-	SandboxIDE  bool          `json:"sandbox_ide,omitempty"`
-	SandboxWSL  bool          `json:"sandbox_wsl,omitempty"`
-	Quota       *QuotaInfo    `json:"quota"`
-	Perks       *AccountPerks `json:"perks"`
+	HasPending   bool          `json:"has_pending_password"` // 有生成了但还没确认的新密码
+	SandboxIDE   bool          `json:"sandbox_ide,omitempty"`
+	SandboxSlots []string      `json:"sandbox_slots,omitempty"`
+	SandboxWSL   bool          `json:"sandbox_wsl,omitempty"`
+	Quota        *QuotaInfo    `json:"quota"`
+	Perks        *AccountPerks `json:"perks"`
 }
 
 func daysBetween(from, to string) int {
@@ -181,9 +183,10 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("PUT /api/tag-colors", a.putTagColor)
 	mux.HandleFunc("GET /api/clients", a.listClients)
 	mux.HandleFunc("POST /api/accounts/{id}/switch", a.switchAccount)
-	mux.HandleFunc("POST /api/accounts/{id}/sandbox/ide", a.openAccountIDESandbox)
-	mux.HandleFunc("POST /api/accounts/{id}/sandbox/wsl", a.openAccountWSLSandbox)
-	mux.HandleFunc("POST /api/sandboxes/clean-cache", a.cleanSandboxCache)
+	a.registerSandboxRoutes(mux)
+	mux.HandleFunc("POST /api/proxy/probe", a.probeProxy)
+	mux.HandleFunc("GET /api/events", a.listEvents)
+	mux.HandleFunc("DELETE /api/events", a.clearEvents)
 	mux.HandleFunc("POST /api/clients/{target}/next", a.switchNextAccount)
 	mux.HandleFunc("POST /api/clients/{target}/restore-fingerprint", a.restoreFingerprint)
 	mux.HandleFunc("GET /api/ui-prefs", a.getUIPrefs)
@@ -192,7 +195,51 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("POST /api/system/full-disk-access", a.openFullDiskAccess)
 	mux.HandleFunc("POST /api/system/reveal-app", a.revealApp)
 	mux.HandleFunc("GET /api/app", a.appInfo)
-	return a.guard(mux)
+	return recoverHTTP(a.guard(mux))
+}
+
+func (a *App) registerSandboxRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/accounts/{id}/sandbox/ide", a.openAccountIDESandbox)
+	mux.HandleFunc("POST /api/accounts/{id}/sandbox/ide-clone", a.openAccountIDESandboxWithClone)
+	mux.HandleFunc("POST /api/accounts/{id}/sandbox/wsl", a.openAccountWSLSandbox)
+	mux.HandleFunc("GET /api/sandboxes", a.listSandboxSlotsHandler)
+	mux.HandleFunc("POST /api/sandboxes", a.createSandboxSlotHandler)
+	mux.HandleFunc("PATCH /api/sandboxes/{id}", a.renameSandboxSlotHandler)
+	mux.HandleFunc("POST /api/sandboxes/{id}/launch", a.launchSandboxSlotHandler)
+	mux.HandleFunc("POST /api/sandboxes/{id}/switch", a.switchSandboxSlotHandler)
+	mux.HandleFunc("POST /api/sandboxes/{id}/sync-main", a.syncSandboxSlotMainHandler)
+	mux.HandleFunc("DELETE /api/sandboxes/{id}", a.deleteSandboxSlotHandler)
+	mux.HandleFunc("POST /api/sandboxes/clean-cache", a.cleanSandboxCache)
+}
+
+type trackingResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *trackingResponseWriter) WriteHeader(code int) {
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *trackingResponseWriter) Write(p []byte) (int, error) {
+	w.wroteHeader = true
+	return w.ResponseWriter.Write(p)
+}
+
+func recoverHTTP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tw := &trackingResponseWriter{ResponseWriter: w}
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("处理请求 %s %s 时崩溃：%v\n%s", r.Method, r.URL.Path, rec, debug.Stack())
+				if !tw.wroteHeader {
+					writeJSON(tw, http.StatusInternalServerError, map[string]string{"error": "内部服务异常，详情见 app.log"})
+				}
+			}
+		}()
+		next.ServeHTTP(tw, r)
+	})
 }
 
 // guard 防止其它网页借浏览器调用本地接口（启动 Chrome、改数据）：
@@ -200,14 +247,27 @@ func (a *App) routes() http.Handler {
 func (a *App) guard(next http.Handler) http.Handler {
 	_, port, _ := net.SplitHostPort(a.addr)
 	allowed := map[string]bool{a.addr: true, "127.0.0.1:" + port: true, "localhost:" + port: true}
+	allowedOrigins := map[string]bool{
+		"http://" + a.addr:         true,
+		"http://127.0.0.1:" + port: true,
+		"http://localhost:" + port: true,
+		"http://127.0.0.1:5173":    true,
+		"http://localhost:5173":    true,
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !allowed[r.Host] {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-Requested-With") != "gam" {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if r.Header.Get("X-Requested-With") != "gam" {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !allowedOrigins[origin] {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -262,12 +322,18 @@ func (a *App) accountViews() ([]AccountView, error) {
 		return nil, err
 	}
 	ideSlugs, wslSlugs := a.activeSandboxSlugs()
+	slotByID, slotByEmail := a.activeSandboxSlotState()
 	now := today()
 	views := make([]AccountView, 0, len(accs))
 	for _, acc := range accs {
 		v := a.view(acc, now)
 		slug := profileDirName(acc.Email)
-		v.SandboxIDE = ideSlugs[slug]
+		slots := slotByID[acc.ID]
+		if len(slots) == 0 {
+			slots = slotByEmail[strings.ToLower(strings.TrimSpace(acc.Email))]
+		}
+		v.SandboxSlots = slots
+		v.SandboxIDE = ideSlugs[slug] || len(slots) > 0
 		v.SandboxWSL = wslSlugs[slug]
 		views = append(views, v)
 	}
@@ -457,6 +523,7 @@ func (a *App) syncBrowserPassword(acc Account, chrome string, st Settings) error
 // syncPasswordLater 在后台把刚保存的密码写进浏览器；浏览器开着时写不了，下次打开时会再写。
 func (a *App) syncPasswordLater(id int64) {
 	go func() {
+		defer notePanic("后台同步浏览器密码")
 		acc, err := a.store.GetAccount(id)
 		if err != nil || acc.ChromeProfile != "" || acc.Password == "" {
 			return
@@ -645,9 +712,11 @@ func (a *App) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	acc.RefreshToken = tok.RefreshToken
 	if err := a.refreshQuota(ctx, acc, st); err != nil {
+		a.logEvent(acc.ID, acc.Email, eventAuth, levelOK, "已完成 OAuth 授权", "额度查询失败："+err.Error())
 		renderCallback(w, true, "授权成功", "但查询额度失败："+err.Error())
 		return
 	}
+	a.logEvent(acc.ID, acc.Email, eventAuth, levelOK, "已完成 OAuth 授权", "反重力额度已同步更新")
 	renderCallback(w, true, "授权成功", acc.Email+" 的反重力额度已更新。")
 }
 

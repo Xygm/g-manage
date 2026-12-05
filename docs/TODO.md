@@ -4,7 +4,13 @@
 
 ---
 
-## 1. 一键单向克隆主客户端历史对话到指定 IDE 沙盒（待评估）
+## 1. 多槽位独立沙盒与一键复制主端会话接力（已实现）
+
+### 实现说明
+- **多槽位解耦架构（`sandbox_slots.go` + `store.go` `sandbox_slots` 表）**：沙盒目录（`data/sandboxes/slots/<slug>/`）与账号彻底解耦，支持同时创建多个命名沙盒（`沙盒 1`、`沙盒 2`…）并支持任意重命名、启动/唤醒、同步主端新会话与删除清理（路由 `GET/POST /api/sandboxes`、`PATCH/DELETE /api/sandboxes/{id}`、`POST /api/sandboxes/{id}/{launch,switch,sync-main}`）。
+- **沙盒内切号共享对话**：在任意沙盒内执行指定切号或一键「换号接力（`next: true`）」时，通过 `findUserDataDirPIDs` 按 `--user-data-dir` 精准只关闭该目标沙盒进程树（绝不误关主客户端或其它沙盒），仅替换新账号的 OAuth 凭据（同步清除 `jetskiStateSync.agentManagerInitState`）与专属设备指纹，完整保留沙盒内已有全部历史对话与窗口状态。
+- **高速单向增量快照（`sandbox_clone.go`）**：过滤 `.system_generated/`、`browser_sandbox/` 与 `>32MB` 媒体文件，按有效修改时间聚焦最近 30 个活跃会话与对应 Brain 目录，采用 4 协程 + 1MB 复用缓冲并发拷贝（严禁硬链接防共享 inode），活跃 WAL 会话与 `conversation_summaries.db` 走只读 `VACUUM INTO` 一致性快照并支持未变更时 0ms 跳过，同时与远端 `freshCreds` 并行执行；黑+白名单双重防护严禁覆盖目标沙盒凭据与指纹。
+- **主端与沙盒进程隔离（`agy_windows.go` + `agy_client.go`）**：Windows 侧通过 `NtQueryInformationProcess` 读取进程命令行并沿父进程链排除所有独立 `--user-data-dir` / `/sandboxes/` 沙盒进程，主号切换 `Antigravity 经典款` / `IDE` 时不再误关任何运行中的沙盒窗口。
 
 ### 背景与解决痛点
 - **现状**：为了避免多个同时运行的 `language_server` 进程并发争抢同一个 SQLite 摘要库（`conversation_summaries.db`）和整包覆写内存索引快照（`agyhub_summaries_proto.pb`）导致丢记录或坏档，「IDE 独立沙盒多开」采用了一号一沙盒（`data/sandboxes/ide/<邮箱>/_home/.gemini/antigravity/`）完全隔离策略。

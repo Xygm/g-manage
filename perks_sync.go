@@ -2377,6 +2377,45 @@ func (a *App) healStaleFamilyLinks() {
 
 /* ───────── HTTP 接口 ───────── */
 
+func perksSyncEventDetail(saved Account) string {
+	if saved.PerksJSON == "" {
+		return "已完成会员权益采集"
+	}
+	var p AccountPerks
+	if err := json.Unmarshal([]byte(saved.PerksJSON), &p); err != nil {
+		return "已完成会员权益采集"
+	}
+	var parts []string
+	if tier := strings.TrimSpace(p.TierOverride); tier != "" {
+		parts = append(parts, "档位 "+tier)
+	} else if tier := strings.TrimSpace(p.WebTier); tier != "" {
+		parts = append(parts, "档位 "+tier)
+	}
+	if p.FlowCredits != nil {
+		parts = append(parts, fmt.Sprintf("Flow %d", *p.FlowCredits))
+	}
+	if p.ColabCU != nil {
+		parts = append(parts, fmt.Sprintf("Colab %.0f CU", *p.ColabCU))
+	}
+	if region := strings.TrimSpace(p.AccountRegion); region != "" {
+		parts = append(parts, "地区 "+region)
+	}
+	if len(parts) == 0 {
+		return "已完成会员权益采集"
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (a *App) syncOneAccountPerks(ctx context.Context, acc Account, st Settings) (Account, error) {
+	saved, err := a.syncAccountPerks(ctx, acc, st)
+	if err != nil {
+		a.logEvent(acc.ID, acc.Email, eventPerks, levelWarn, "会员权益同步失败", err.Error())
+		return saved, err
+	}
+	a.logEvent(acc.ID, acc.Email, eventPerks, levelInfo, "会员权益已同步", perksSyncEventDetail(saved))
+	return saved, nil
+}
+
 func (a *App) refreshOneAccountPerks(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r)
 	if err != nil {
@@ -2393,7 +2432,7 @@ func (a *App) refreshOneAccountPerks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	saved, err := a.syncAccountPerks(r.Context(), acc, st)
+	saved, err := a.syncOneAccountPerks(r.Context(), acc, st)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -2487,6 +2526,7 @@ func (a *App) refreshAllPerks(w http.ResponseWriter, r *http.Request) {
 		}
 		wg.Add(1)
 		go func(acc Account) {
+			defer notePanic("同步 " + acc.Email + " 的会员权益")
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -2494,7 +2534,7 @@ func (a *App) refreshAllPerks(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			defer func() { <-sem }()
-			if _, err := a.syncAccountPerks(ctx, acc, st); err != nil {
+			if _, err := a.syncOneAccountPerks(ctx, acc, st); err != nil {
 				log.Printf("同步 %s 的会员权益失败：%v", acc.Email, err)
 			}
 		}(acc)
