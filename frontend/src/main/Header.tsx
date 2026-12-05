@@ -8,6 +8,9 @@ import { useStore } from "../lib/store";
 import { fade, spring } from "../lib/motion";
 import { Button, IconButton, Tooltip, cx } from "../ui/button";
 import { Menu, Popover } from "../ui/overlay";
+import { ActivityButton } from "./ActivityPopover";
+import { PoolPulseButton } from "./PoolPopover";
+import { SandboxButton } from "./SandboxPopover";
 
 export const Header = forwardRef<HTMLElement>(function Header(_, ref) {
   const refreshing = useStore(app, (s) => s.refreshingAll);
@@ -15,10 +18,10 @@ export const Header = forwardRef<HTMLElement>(function Header(_, ref) {
   const hasAccounts = useStore(app, (s) => visibleAccounts(s).length > 0);
   const hasAuthed = useStore(app, (s) => s.accounts.some((a) => a.has_token));
   const hasSyncable = useStore(app, (s) => s.accounts.some((a) => !a.chrome_profile));
-  const [transferOpen, setTransferOpen] = useState(false);
-  const transferRef = useRef<HTMLButtonElement>(null);
   return (
     <header ref={ref} className={cx("flex h-[52px] shrink-0 items-center gap-2 pr-3", isNativeMac ? "pl-[84px]" : "pl-4")}>
+      <PoolPulseButton />
+      <SandboxButton />
       <VaultPill />
       <div className="flex-1" />
       <Tooltip label="搜索账号或执行命令" kbd={modLabel("K")}>
@@ -46,23 +49,40 @@ export const Header = forwardRef<HTMLElement>(function Header(_, ref) {
           </Button>
         </Tooltip>
       )}
+      <TransferMenu hasAccounts={hasAccounts} />
+      <ActivityButton />
+      <IconButton icon={Settings2} label="设置" kbd={modLabel(",")} onClick={() => app.set({ sheet: { kind: "settings" } })} />
+      <Tooltip label="添加账号" kbd={modLabel("N")}>
+        <Button variant="primary" icon={Plus} onClick={() => app.set({ sheet: { kind: "add" } })}>
+          <span className="hidden sm:inline">添加账号</span>
+        </Button>
+      </Tooltip>
+    </header>
+  );
+});
+
+function TransferMenu({ hasAccounts }: { hasAccounts: boolean }) {
+  const [open, setOpen] = useState(false);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  return (
+    <>
       <Button
-        ref={transferRef}
+        ref={btnRef}
         icon={Share2}
         aria-haspopup="menu"
-        aria-expanded={transferOpen}
-        onClick={() => setTransferOpen((v) => !v)}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
         className="hidden rounded-[8px] sm:inline-flex"
       >
         <span className="hidden lg:inline">导入 / 分享</span>
         <span className="lg:hidden">分享</span>
-        <motion.span animate={{ rotate: transferOpen ? 180 : 0 }} transition={spring.snap} className="-mr-0.5 inline-grid text-ink-3">
+        <motion.span animate={{ rotate: open ? 180 : 0 }} transition={spring.snap} className="-mr-0.5 inline-grid text-ink-3">
           <ChevronDown size={13} strokeWidth={2} />
         </motion.span>
       </Button>
-      <Popover open={transferOpen} onClose={() => setTransferOpen(false)} anchor={transferRef} placement="bottom-end">
+      <Popover open={open} onClose={() => setOpen(false)} anchor={btnRef} placement="bottom-end">
         <Menu
-          onClose={() => setTransferOpen(false)}
+          onClose={() => setOpen(false)}
           items={[
             {
               icon: Share2,
@@ -90,15 +110,9 @@ export const Header = forwardRef<HTMLElement>(function Header(_, ref) {
           ]}
         />
       </Popover>
-      <IconButton icon={Settings2} label="设置" kbd={modLabel(",")} onClick={() => app.set({ sheet: { kind: "settings" } })} />
-      <Tooltip label="添加账号" kbd={modLabel("N")}>
-        <Button variant="primary" icon={Plus} onClick={() => app.set({ sheet: { kind: "add" } })}>
-          <span className="hidden sm:inline">添加账号</span>
-        </Button>
-      </Tooltip>
-    </header>
+    </>
   );
-});
+}
 
 /** 解锁期间才出现：显示剩余时间，点一下立即锁上。 */
 function VaultPill() {

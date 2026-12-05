@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -102,23 +103,30 @@ func (a *App) markServiceLogDisabled(target clientTarget, modified time.Time) {
 		}
 		acc, err := a.store.GetAccount(status.AccountID)
 		if err != nil {
+			log.Printf("读取 %s 当前账号（id=%d）失败：%v", target.longName(), status.AccountID, err)
 			continue
 		}
 		// 日志写入可能稍有延迟；切号前产生的错误不能算到新账号头上。
 		if acc.SwitchedAt > 0 && modified.Unix() < acc.SwitchedAt {
 			continue
 		}
+		wasDisabled := acc.ServiceDisabled
 		if err := a.store.SetServiceDisabled(acc.ID, ""); err != nil {
 			log.Printf("保存 %s 的日志停用状态失败：%v", acc.Email, err)
 			continue
 		}
 		log.Printf("从 %s 日志确认 %s 的 Antigravity 服务已停用", target.longName(), acc.Email)
+		if !wasDisabled {
+			a.logEvent(acc.ID, acc.Email, eventAlert, levelDanger, "客户端日志检测到服务停用",
+				fmt.Sprintf("从 %s 日志确认 %s 的 Antigravity 服务已停用", target.longName(), acc.Email))
+		}
 	}
 }
 
 func (a *App) markSandboxServiceLogDisabled(slug, errorID string, _ time.Time) {
 	accs, err := a.store.ListAccounts()
 	if err != nil {
+		log.Printf("读取账号列表以标记沙盒停用（slug=%s）失败：%v", slug, err)
 		return
 	}
 	for _, acc := range accs {
@@ -133,13 +141,62 @@ func (a *App) markSandboxServiceLogDisabled(slug, errorID string, _ time.Time) {
 			return
 		}
 		log.Printf("从沙盒 IDE 日志确认 %s 的 Antigravity 服务已停用", acc.Email)
+		detail := fmt.Sprintf("从沙盒 IDE 日志确认 %s 的 Antigravity 服务已停用", acc.Email)
+		if errorID != "" {
+			detail += fmt.Sprintf("（Error ID: %s）", errorID)
+		}
+		a.logEvent(acc.ID, acc.Email, eventAlert, levelDanger, "沙盒日志检测到服务停用", detail)
 		return
 	}
 }
 
+func (a *App) markSlotServiceLogDisabled(slug, errorID string, modified time.Time) {
+	slot, err := a.store.GetSandboxSlotBySlug(slug)
+	if err != nil || slot.AccountID == 0 {
+		return
+	}
+	// 切号前产生的旧日志不能算到新切入账号头上。
+	if slot.UpdatedAt > 0 && modified.Unix() < slot.UpdatedAt {
+		return
+	}
+	acc, err := a.store.GetAccount(slot.AccountID)
+	if err != nil {
+		return
+	}
+	if acc.ServiceDisabled && (errorID == "" || acc.ServiceErrorID == errorID) {
+		return
+	}
+	if err := a.store.SetServiceDisabled(acc.ID, errorID); err != nil {
+		log.Printf("保存 %s 的沙盒槽位日志停用状态失败：%v", acc.Email, err)
+		return
+	}
+	log.Printf("从沙盒「%s」日志确认 %s 的 Antigravity 服务已停用", slot.Name, acc.Email)
+	detail := fmt.Sprintf("从沙盒「%s」日志确认 %s 的 Antigravity 服务已停用", slot.Name, acc.Email)
+	if errorID != "" {
+		detail += fmt.Sprintf("（Error ID: %s）", errorID)
+	}
+	a.logEvent(acc.ID, acc.Email, eventAlert, levelDanger, "沙盒日志检测到服务停用", detail)
+}
+
 func (a *App) initSandboxLogCursors(cursors map[string]*serviceLogCursor) {
-	ideRoot := filepath.Join(a.dataDir, "sandboxes", "ide")
-	entries, err := os.ReadDir(ideRoot)
+	for _, sub := range []string{"ide", sandboxSlotsDirName} {
+		root := filepath.Join(a.dataDir, "sandboxes", sub)
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			logPath := filepath.Join(root, e.Name(), "logs", "language_server.log")
+			cursors[logPath] = newServiceLogCursor(logPath)
+		}
+	}
+}
+
+func (a *App) scanSandboxRootLogs(root string, cursors map[string]*serviceLogCursor, onHit func(slug, errorID string, modified time.Time)) {
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return
 	}
@@ -147,8 +204,21 @@ func (a *App) initSandboxLogCursors(cursors map[string]*serviceLogCursor) {
 		if !e.IsDir() {
 			continue
 		}
-		logPath := filepath.Join(ideRoot, e.Name(), "logs", "language_server.log")
-		cursors[logPath] = newServiceLogCursor(logPath)
+		slug := e.Name()
+		logPath := filepath.Join(root, slug, "logs", "language_server.log")
+		if cursors[logPath] == nil {
+			cursors[logPath] = &serviceLogCursor{}
+		}
+		lines, modified, err := readServiceLogDelta(logPath, cursors[logPath])
+		if err != nil {
+			continue
+		}
+		for _, line := range lines {
+			if errorID, hit := serviceDisabledText(line); hit {
+				onHit(slug, errorID, modified)
+				break
+			}
+		}
 	}
 }
 
@@ -174,34 +244,8 @@ func (a *App) scanServiceLogs(paths map[clientTarget][]string, cursors map[strin
 			}
 		}
 	}
-
-	// 动态扫描所有独立 IDE 沙盒下的 language_server.log（每个沙盒目录一对一绑定账号，不会误伤其它账号）。
-	// 运行期新创建的沙盒日志从 offset=0 开始读，防止沙盒刚启动前 2 秒内输出的停用报错被漏掉。
-	ideRoot := filepath.Join(a.dataDir, "sandboxes", "ide")
-	entries, err := os.ReadDir(ideRoot)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		slug := e.Name()
-		logPath := filepath.Join(ideRoot, slug, "logs", "language_server.log")
-		if cursors[logPath] == nil {
-			cursors[logPath] = &serviceLogCursor{}
-		}
-		lines, modified, err := readServiceLogDelta(logPath, cursors[logPath])
-		if err != nil {
-			continue
-		}
-		for _, line := range lines {
-			if errorID, hit := serviceDisabledText(line); hit {
-				a.markSandboxServiceLogDisabled(slug, errorID, modified)
-				break
-			}
-		}
-	}
+	a.scanSandboxRootLogs(filepath.Join(a.dataDir, "sandboxes", "ide"), cursors, a.markSandboxServiceLogDisabled)
+	a.scanSandboxRootLogs(filepath.Join(a.dataDir, "sandboxes", sandboxSlotsDirName), cursors, a.markSlotServiceLogDisabled)
 }
 
 // monitorServiceLogs 被动监听真实客户端错误，不发送测试消息，也不消耗账号额度。

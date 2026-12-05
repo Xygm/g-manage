@@ -74,6 +74,8 @@ type Settings struct {
 	AutoRefreshMinutes int `json:"auto_refresh_minutes"`
 	// 客户端正在用的号，任一额度池剩余低于这个 % 时弹系统通知，0 = 不提醒。
 	LowQuotaAlert int `json:"low_quota_alert"`
+	// CLI / WSL 在用账号低于低额度阈值时，自动无感接力切到下一个可用账号（不干扰桌面 IDE/经典款）。
+	AutoSwitchCLI bool `json:"auto_switch_cli,omitempty"`
 }
 
 var defaultSettings = Settings{DefaultRiskDays: 7, NextPool: poolAny, NextThreshold: 10, AutoRefreshMinutes: 30, LowQuotaAlert: 20}
@@ -228,17 +230,11 @@ func decodeTags(raw string) []string {
 
 type Store struct {
 	db      *sql.DB
+	mu      sync.Mutex // 保护 account_events 的原子读写与裁剪
 	perksMu sync.Mutex // 保护 perks_json 的「读出 → 字段合并 → 写回」原子性
 }
 
-func OpenStore(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, err
-	}
-	// 单连接：本地单用户程序，避免 SQLite 写锁竞争，PRAGMA 也只需设一次。
-	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`
+const initSchemaSQL = `
 PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS accounts (
@@ -259,7 +255,38 @@ CREATE TABLE IF NOT EXISTS accounts (
 CREATE TABLE IF NOT EXISTS settings (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
-);`); err != nil {
+);
+CREATE TABLE IF NOT EXISTS account_events (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	account_id INTEGER NOT NULL DEFAULT 0,
+	email      TEXT    NOT NULL DEFAULT '',
+	kind       TEXT    NOT NULL,
+	level      TEXT    NOT NULL,
+	title      TEXT    NOT NULL,
+	detail     TEXT    NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_account_events_created ON account_events(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_account_events_acc ON account_events(account_id, created_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS sandbox_slots (
+	id           INTEGER PRIMARY KEY AUTOINCREMENT,
+	name         TEXT    NOT NULL,
+	slug         TEXT    NOT NULL UNIQUE,
+	account_id   INTEGER NOT NULL DEFAULT 0,
+	email        TEXT    NOT NULL DEFAULT '',
+	last_sync_at INTEGER NOT NULL DEFAULT 0,
+	updated_at   INTEGER NOT NULL DEFAULT 0,
+	created_at   INTEGER NOT NULL
+);`
+
+func OpenStore(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	// 单连接：本地单用户程序，避免 SQLite 写锁竞争，PRAGMA 也只需设一次。
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(initSchemaSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("初始化数据库：%w", err)
 	}

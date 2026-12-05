@@ -22,28 +22,18 @@ import { Inspector } from "./Inspector";
 import { Palette } from "./Palette";
 import { AccountSheet, BulkImportSheet, ImportSheet, SettingsSheet } from "./Sheets";
 import { ShareExportSheet, ShareImportSheet } from "./ShareSheets";
+import { ShortcutsSheet } from "./ShortcutsSheet";
 import { ChromeBanner } from "./ChromeBanner";
+
+const FOCUS_RELOAD_DEBOUNCE_MS = 3000;
 
 function isShareFile(f: File): boolean {
   const n = f.name.toLowerCase();
   return n.endsWith(".gam") || n.endsWith(".json") || f.type === "application/json";
 }
 
-export function MainApp() {
-  const wide = useMedia("(min-width: 1040px)");
-  const loaded = useStore(app, (s) => s.loaded);
-  const selectedId = useStore(app, (s) => s.selectedId);
-  const rows = useStore(app, displayRows);
-  const hasDrawerSelection = useStore(app, (s) => !!s.selectedId && visibleAccounts(s).some((a) => a.id === s.selectedId));
+function useShareFileDrop(): boolean {
   const [droppingShare, setDroppingShare] = useState(false);
-  const headerRef = useRef<HTMLElement>(null);
-
-  useEffect(() => {
-    loadAll();
-    bindTitlebar(headerRef.current);
-  }, []);
-
-  // 主窗口任意位置拖入 .gam / .json 分享包一键呼出导入预览（添加/编辑账号弹窗打开时让位给 2FA 二维码识别）。
   useEffect(() => {
     let depth = 0;
     const shouldYield = () => {
@@ -93,21 +83,129 @@ export function MainApp() {
       window.removeEventListener("drop", onDrop);
     };
   }, []);
+  return droppingShare;
+}
 
-  // 宽屏下若未选中或当前选中项不在当前筛选结果里，自动选中当前列表首条，避免左右两侧错位。
+function handleMainKeydown(e: KeyboardEvent, wide: boolean): void {
+  const mod = e.metaKey || e.ctrlKey;
+  const s = app.get();
+  const modalOpen = !!s.sheet || s.palette;
+  if (mod && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    app.set({ palette: !s.palette });
+    return;
+  }
+  if (modalOpen) return;
+  if (mod && e.key === ",") {
+    e.preventDefault();
+    app.set({ sheet: { kind: "settings" } });
+    return;
+  }
+  if (mod && e.key.toLowerCase() === "n") {
+    e.preventDefault();
+    app.set({ sheet: { kind: "add" } });
+    return;
+  }
+  if (mod && e.key.toLowerCase() === "r") {
+    e.preventDefault();
+    if (e.shiftKey) refreshAll();
+    else if (s.selectedId) refreshOne(s.selectedId);
+    return;
+  }
+  if (mod && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    document.getElementById("list-search")?.focus();
+    return;
+  }
+  if (typing()) return;
+  if (e.key === "?" && !mod && !e.altKey) {
+    e.preventDefault();
+    app.set({ sheet: { kind: "shortcuts" } });
+    return;
+  }
+  if (e.key === "Escape" && (s.multiMode || s.checkedIds.length > 0)) {
+    e.preventDefault();
+    clearMultiSelection();
+    return;
+  }
+  if (mod && e.key.toLowerCase() === "a" && (s.multiMode || s.checkedIds.length > 0)) {
+    e.preventDefault();
+    selectAllDisplayed();
+    return;
+  }
+  handleAccountShortcut(e, mod, wide, s.selectedId);
+}
+
+function handleAccountShortcut(e: KeyboardEvent, mod: boolean, wide: boolean, selectedId: number): void {
+  const a = selectedId ? accountById(selectedId) : undefined;
+  if (e.key === "/" && !mod) {
+    e.preventDefault();
+    document.getElementById("list-search")?.focus();
+  } else if ((e.key === "ArrowDown" || e.key === "j") && !mod) {
+    e.preventDefault();
+    moveSelection(1);
+  } else if ((e.key === "ArrowUp" || e.key === "k") && !mod) {
+    e.preventDefault();
+    moveSelection(-1);
+  } else if (a && mod && e.key.toLowerCase() === "o") {
+    e.preventDefault();
+    openTarget(a, "browser");
+  } else if (a && mod && e.key.toLowerCase() === "c" && !hasTextSelection()) {
+    e.preventDefault();
+    if (e.shiftKey) {
+      if (a.has_password) copyPassword(a);
+    } else if (a.has_totp) copyTotp(a);
+  } else if (a && mod && e.key.toLowerCase() === "e") {
+    e.preventDefault();
+    app.set({ sheet: { kind: "edit", id: a.id } });
+  } else if (a && mod && e.key === "Backspace") {
+    e.preventDefault();
+    deleteWithUndo(a);
+  } else if (e.key === "Escape" && !wide && selectedId) {
+    app.set({ selectedId: 0 });
+  }
+}
+
+function ShareDropOverlay({ visible }: { visible: boolean }) {
+  return (
+    <AnimatePresence>
+      {visible && (
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1, transition: fade.in }}
+          exit={{ opacity: 0, transition: fade.out }}
+          className="pointer-events-none fixed inset-3 z-50 grid place-items-center rounded-[20px] bg-[color-mix(in_srgb,var(--surface)_88%,transparent)] backdrop-blur-xs shadow-[inset_0_0_0_2px_var(--accent)]"
+        >
+          <div className="flex flex-col items-center gap-2 text-center">
+            <span className="grid size-12 place-items-center rounded-full bg-accent-soft text-accent">
+              <FileUp size={24} strokeWidth={2} />
+            </span>
+            <p className="text-lg font-semibold text-ink">松开即可预览并导入分享包</p>
+            <p className="text-sm text-ink-3">支持 .gam 加密/普通分享包与 .json 备份文件</p>
+          </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
+
+function useMainEffects(wide: boolean, loaded: boolean, selectedId: number, rows: ReturnType<typeof displayRows>, headerRef: React.RefObject<HTMLElement | null>) {
   useEffect(() => {
-    if (!wide || !loaded) return;
-    if (!rows.length) return;
+    loadAll();
+    bindTitlebar(headerRef.current);
+  }, [headerRef]);
+
+  useEffect(() => {
+    if (!wide || !loaded || !rows.length) return;
     if (!selectedId || !rows.some((r) => r.a.id === selectedId)) {
       select(rows[0].a.id);
     }
   }, [wide, loaded, selectedId, rows]);
 
-  // 从浏览器授权完切回来时自动拉一次最新状态。
   useEffect(() => {
     let last = 0;
     const onFocus = () => {
-      if (Date.now() - last < 3000) return;
+      if (Date.now() - last < FOCUS_RELOAD_DEBOUNCE_MS) return;
       last = Date.now();
       reloadAccounts();
     };
@@ -116,86 +214,29 @@ export function MainApp() {
   }, []);
 
   useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      const s = app.get();
-      const modalOpen = !!s.sheet || s.palette;
-      if (mod && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        app.set({ palette: !s.palette });
-        return;
-      }
-      if (modalOpen) return;
-      if (mod && e.key === ",") {
-        e.preventDefault();
-        app.set({ sheet: { kind: "settings" } });
-        return;
-      }
-      if (mod && e.key.toLowerCase() === "n") {
-        e.preventDefault();
-        app.set({ sheet: { kind: "add" } });
-        return;
-      }
-      if (mod && e.key.toLowerCase() === "r") {
-        e.preventDefault();
-        if (e.shiftKey) refreshAll();
-        else if (s.selectedId) refreshOne(s.selectedId);
-        return;
-      }
-      if (mod && e.key.toLowerCase() === "f") {
-        e.preventDefault();
-        document.getElementById("list-search")?.focus();
-        return;
-      }
-      if (typing()) return;
-      if (e.key === "Escape" && (s.multiMode || s.checkedIds.length > 0)) {
-        e.preventDefault();
-        clearMultiSelection();
-        return;
-      }
-      if (mod && e.key.toLowerCase() === "a" && (s.multiMode || s.checkedIds.length > 0)) {
-        e.preventDefault();
-        selectAllDisplayed();
-        return;
-      }
-      const a = s.selectedId ? accountById(s.selectedId) : undefined;
-      if (e.key === "/" && !mod) {
-        e.preventDefault();
-        document.getElementById("list-search")?.focus();
-      } else if ((e.key === "ArrowDown" || e.key === "j") && !mod) {
-        e.preventDefault();
-        moveSelection(1);
-      } else if ((e.key === "ArrowUp" || e.key === "k") && !mod) {
-        e.preventDefault();
-        moveSelection(-1);
-      } else if (a && mod && e.key.toLowerCase() === "o") {
-        e.preventDefault();
-        openTarget(a, "browser");
-      } else if (a && mod && e.key.toLowerCase() === "c" && !hasTextSelection()) {
-        e.preventDefault();
-        if (e.shiftKey) {
-          if (a.has_password) copyPassword(a);
-        } else if (a.has_totp) copyTotp(a);
-      } else if (a && mod && e.key.toLowerCase() === "e") {
-        e.preventDefault();
-        app.set({ sheet: { kind: "edit", id: a.id } });
-      } else if (a && mod && e.key === "Backspace") {
-        e.preventDefault();
-        deleteWithUndo(a);
-      } else if (e.key === "Escape" && !wide && s.selectedId) {
-        app.set({ selectedId: 0 });
-      }
-    };
-    document.addEventListener("keydown", key);
-    return () => document.removeEventListener("keydown", key);
+    const onKey = (e: KeyboardEvent) => handleMainKeydown(e, wide);
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
   }, [wide]);
+}
+
+export function MainApp() {
+  const wide = useMedia("(min-width: 1040px)");
+  const loaded = useStore(app, (s) => s.loaded);
+  const selectedId = useStore(app, (s) => s.selectedId);
+  const shortcutsOpen = useStore(app, (s) => s.sheet?.kind === "shortcuts");
+  const rows = useStore(app, displayRows);
+  const hasDrawerSelection = useStore(app, (s) => !!s.selectedId && visibleAccounts(s).some((a) => a.id === s.selectedId));
+  const droppingShare = useShareFileDrop();
+  const headerRef = useRef<HTMLElement>(null);
+
+  useMainEffects(wide, loaded, selectedId, rows, headerRef);
 
   return (
     <>
       <div className="flex h-full flex-col">
         <Header ref={headerRef} />
         <main className={cx("flex min-h-0 flex-1 gap-2 px-2 pb-2", isNativeMac && "pt-0")}>
-          {/* 托盘：微内凹底，包着凸起的表面；外 20 = 内 14 + 6 */}
           <section className="flex min-w-0 flex-1 flex-col rounded-[20px] bg-tray-deep p-1.5 shadow-tray">
             <Toolbar />
             <ChromeBanner />
@@ -229,28 +270,12 @@ export function MainApp() {
       <Palette />
       <AccountSheet />
       <SettingsSheet />
+      <ShortcutsSheet open={shortcutsOpen} onClose={() => app.set({ sheet: null })} />
       <ImportSheet />
       <BulkImportSheet />
       <ShareExportSheet />
       <ShareImportSheet />
-      <AnimatePresence>
-        {droppingShare && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1, transition: fade.in }}
-            exit={{ opacity: 0, transition: fade.out }}
-            className="pointer-events-none fixed inset-3 z-50 grid place-items-center rounded-[20px] bg-[color-mix(in_srgb,var(--surface)_88%,transparent)] backdrop-blur-xs shadow-[inset_0_0_0_2px_var(--accent)]"
-          >
-            <div className="flex flex-col items-center gap-2 text-center">
-              <span className="grid size-12 place-items-center rounded-full bg-accent-soft text-accent">
-                <FileUp size={24} strokeWidth={2} />
-              </span>
-              <p className="text-lg font-semibold text-ink">松开即可预览并导入分享包</p>
-              <p className="text-sm text-ink-3">支持 .gam 加密/普通分享包与 .json 备份文件</p>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <ShareDropOverlay visible={droppingShare} />
       <Toaster />
     </>
   );

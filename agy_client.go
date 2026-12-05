@@ -14,7 +14,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -76,9 +79,17 @@ var errUnsupportedOS = errors.New("切换 Antigravity 账号只支持 Windows")
 
 /* ---------- 桌面客户端定位 ---------- */
 
+const (
+	userDataDirFlag     = "--user-data-dir"
+	sandboxIDEPathToken = "/sandboxes/"
+	maxProcAncestorHops = 16
+	tempExePathMarker   = `\appdata\local\temp\`
+)
+
 type procInfo struct {
 	pid, ppid uint32
 	exe       string // 完整路径，读不到时为空
+	cmdLine   string // 进程命令行，用于区分默认主客户端与 --user-data-dir 沙盒实例
 }
 
 // desktopClient 是 IDE / 经典款在本机的位置与运行状态。
@@ -156,6 +167,196 @@ func exeCandidates(t clientTarget) []string {
 	return out
 }
 
+// splitCommandLineArgs 按 Windows/POSIX 常规双引号规则拆分进程命令行，兼容值内嵌引号（如 --user-data-dir="C:\..."）。
+func splitCommandLineArgs(cmdLine string) []string {
+	var args []string
+	var cur strings.Builder
+	inQuote := false
+	hasToken := false
+	for i := 0; i < len(cmdLine); i++ {
+		ch := cmdLine[i]
+		switch {
+		case ch == '"':
+			inQuote = !inQuote
+			hasToken = true
+		case !inQuote && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'):
+			if hasToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				hasToken = false
+			}
+		default:
+			cur.WriteByte(ch)
+			hasToken = true
+		}
+	}
+	if hasToken {
+		args = append(args, cur.String())
+	}
+	return args
+}
+
+// extractUserDataDir 从命令行中提取 --user-data-dir 参数值（支持等号与空格分隔两种形式）。
+func extractUserDataDir(cmdLine string) string {
+	args := splitCommandLineArgs(cmdLine)
+	prefix := userDataDirFlag + "="
+	for i, arg := range args {
+		if len(arg) >= len(prefix) && strings.EqualFold(arg[:len(prefix)], prefix) {
+			return strings.TrimSpace(arg[len(prefix):])
+		}
+		if strings.EqualFold(arg, userDataDirFlag) && i+1 < len(args) {
+			return strings.TrimSpace(args[i+1])
+		}
+	}
+	return ""
+}
+
+func normalizeComparablePath(p string) string {
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return ""
+	}
+	s = path.Clean(strings.ReplaceAll(s, "\\", "/"))
+	return strings.TrimRight(s, "/")
+}
+
+func sameCleanPath(a, b string) bool {
+	na, nb := normalizeComparablePath(a), normalizeComparablePath(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if runtime.GOOS == "windows" || (len(na) >= 2 && na[1] == ':') || (len(nb) >= 2 && nb[1] == ':') {
+		return strings.EqualFold(na, nb)
+	}
+	return na == nb
+}
+
+func isSandboxCommandLine(cmdLine string) bool {
+	lower := strings.ToLower(strings.ReplaceAll(cmdLine, "\\", "/"))
+	return strings.Contains(lower, sandboxIDEPathToken)
+}
+
+// isIsolatedSandboxProc 沿父进程链追溯，识别使用独立 --user-data-dir 或沙盒路径的实例及其子进程（含隔代 sidecar）。
+func isIsolatedSandboxProc(p procInfo, defaultDataDir string, byPID map[uint32]procInfo) bool {
+	cur := p
+	seen := map[uint32]bool{cur.pid: true}
+	for hop := 0; hop < maxProcAncestorHops; hop++ {
+		if udd := extractUserDataDir(cur.cmdLine); udd != "" {
+			if defaultDataDir == "" || !sameCleanPath(udd, defaultDataDir) {
+				return true
+			}
+		}
+		if isSandboxCommandLine(cur.cmdLine) {
+			return true
+		}
+		if cur.ppid == 0 || cur.ppid == cur.pid || seen[cur.ppid] {
+			break
+		}
+		parent, ok := byPID[cur.ppid]
+		if !ok {
+			break
+		}
+		seen[parent.pid] = true
+		cur = parent
+	}
+	return false
+}
+
+func hasAncestorInMine(p procInfo, mine, byPID map[uint32]procInfo) bool {
+	cur := p
+	seen := map[uint32]bool{cur.pid: true}
+	for hop := 0; hop < maxProcAncestorHops; hop++ {
+		if cur.ppid == 0 || cur.ppid == cur.pid || seen[cur.ppid] {
+			return false
+		}
+		if _, ok := mine[cur.ppid]; ok {
+			return true
+		}
+		parent, ok := byPID[cur.ppid]
+		if !ok {
+			return false
+		}
+		seen[parent.pid] = true
+		cur = parent
+	}
+	return false
+}
+
+func matchesTargetUserDataDir(cmdLine, targetDir, targetPrefix string) bool {
+	if udd := extractUserDataDir(cmdLine); udd != "" && sameCleanPath(udd, targetDir) {
+		return true
+	}
+	if targetPrefix == "" {
+		return false
+	}
+	normCmd := strings.ToLower(strings.ReplaceAll(cmdLine, "\\", "/"))
+	return strings.Contains(normCmd, targetPrefix)
+}
+
+func belongsToUserDataDirTree(p procInfo, targetDir, targetPrefix string, byPID map[uint32]procInfo) bool {
+	cur := p
+	seen := map[uint32]bool{cur.pid: true}
+	for hop := 0; hop < maxProcAncestorHops; hop++ {
+		if matchesTargetUserDataDir(cur.cmdLine, targetDir, targetPrefix) {
+			return true
+		}
+		if cur.ppid == 0 || cur.ppid == cur.pid || seen[cur.ppid] {
+			break
+		}
+		parent, ok := byPID[cur.ppid]
+		if !ok {
+			break
+		}
+		seen[parent.pid] = true
+		cur = parent
+	}
+	return false
+}
+
+// findUserDataDirPIDs 按指定沙盒目录定位该沙盒的根进程 PID 列表，只关目标沙盒而不误伤主端或其它沙盒。
+func findUserDataDirPIDs(targetDir string, procs []procInfo) []uint32 {
+	normTarget := normalizeComparablePath(targetDir)
+	if normTarget == "" || len(procs) == 0 {
+		return nil
+	}
+	targetPrefix := strings.ToLower(normTarget) + "/"
+	byPID := make(map[uint32]procInfo, len(procs))
+	for _, p := range procs {
+		byPID[p.pid] = p
+	}
+	matched := map[uint32]procInfo{}
+	for _, p := range procs {
+		if belongsToUserDataDirTree(p, targetDir, targetPrefix, byPID) {
+			matched[p.pid] = p
+		}
+	}
+	var roots []uint32
+	for _, p := range matched {
+		if !hasAncestorInMine(p, matched, byPID) {
+			roots = append(roots, p.pid)
+		}
+	}
+	sort.Slice(roots, func(i, j int) bool { return roots[i] < roots[j] })
+	return roots
+}
+
+func resolveDesktopExe(t clientTarget, configuredExe, mainRunning, fallbackRunning string) string {
+	if configuredExe != "" && fileExists(configuredExe) {
+		return configuredExe
+	}
+	for _, c := range exeCandidates(t) {
+		if fileExists(c) {
+			return c
+		}
+	}
+	for _, candidate := range []string{mainRunning, fallbackRunning} {
+		if candidate != "" && !strings.Contains(strings.ToLower(candidate), tempExePathMarker) {
+			return candidate
+		}
+	}
+	return ""
+}
+
 func locateDesktop(t clientTarget, configuredExe string, procs []procInfo) desktopClient {
 	d := desktopClient{target: t}
 	if appData := os.Getenv("APPDATA"); appData != "" {
@@ -166,32 +367,33 @@ func locateDesktop(t clientTarget, configuredExe string, procs []procInfo) deskt
 			}
 		}
 	}
-	mine := map[uint32]procInfo{}
+	byPID := make(map[uint32]procInfo, len(procs))
 	for _, p := range procs {
-		if belongsTo(t, p.exe) {
-			mine[p.pid] = p
-		}
+		byPID[p.pid] = p
 	}
-	running := ""
+	mine := map[uint32]procInfo{}
+	fallbackRunning := ""
+	for _, p := range procs {
+		if !belongsTo(t, p.exe) {
+			continue
+		}
+		if fallbackRunning == "" {
+			fallbackRunning = p.exe
+		}
+		if isIsolatedSandboxProc(p, d.dataDir, byPID) {
+			continue
+		}
+		mine[p.pid] = p
+	}
+	mainRunning := ""
 	for _, p := range mine {
-		if _, child := mine[p.ppid]; !child {
+		if !hasAncestorInMine(p, mine, byPID) {
 			d.pids = append(d.pids, p.pid)
-			running = p.exe
+			mainRunning = p.exe
 		}
 	}
-	// 重启用的程序：设置里填的 > 常见安装位置 > 正在运行的那个。正在运行的可能是自动更新时
-	// 挪到临时目录里的旧版本（本机实测过），所以排在最后，并且不用临时目录里的。
-	if configuredExe != "" && fileExists(configuredExe) {
-		d.exe = configuredExe
-	}
-	for _, c := range exeCandidates(t) {
-		if d.exe == "" && fileExists(c) {
-			d.exe = c
-		}
-	}
-	if d.exe == "" && running != "" && !strings.Contains(strings.ToLower(running), `\appdata\local\temp\`) {
-		d.exe = running
-	}
+	sort.Slice(d.pids, func(i, j int) bool { return d.pids[i] < d.pids[j] })
+	d.exe = resolveDesktopExe(t, configuredExe, mainRunning, fallbackRunning)
 	return d
 }
 

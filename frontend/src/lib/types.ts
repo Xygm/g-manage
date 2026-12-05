@@ -136,6 +136,7 @@ export interface Account {
   has_totp: boolean;
   has_pending_password: boolean;
   sandbox_ide?: boolean;
+  sandbox_slots?: string[];
   sandbox_wsl?: boolean;
   quota: QuotaInfo | null;
   perks: AccountPerks | null;
@@ -165,6 +166,7 @@ export interface Settings {
   next_threshold: number;
   auto_refresh_minutes: number; // 后台每隔多少分钟刷新一次额度，0 = 不自动刷新
   low_quota_alert: number; // 客户端正在用的号低于这个 % 时弹系统通知，0 = 不提醒
+  auto_switch_cli?: boolean; // CLI / WSL 低于低额度门槛时自动无感接力切号
 }
 
 /** 批量导入的一行（整行文本解析后的结果）。 */
@@ -265,10 +267,64 @@ export interface SandboxLaunchResult {
   warning?: string;
 }
 
+export interface CloneSandboxResult {
+  email: string;
+  cloned_conversations: number;
+  cloned_brains: number;
+  warning?: string;
+}
+
+export interface ProxyProbeResult {
+  ok: boolean;
+  proxy: string;
+  latency_ms: number;
+  exit_region?: string;
+  exit_ip?: string;
+  account_region?: string;
+  region_mismatch?: boolean;
+  error?: string;
+}
+
+export interface AccountEvent {
+  id: number;
+  account_id: number;
+  email: string;
+  kind: "switch" | "sandbox" | "alert" | "auth" | "perks" | "password" | string;
+  level: "ok" | "info" | "warn" | "danger" | string;
+  title: string;
+  detail: string;
+  created_at: number;
+}
+
 export interface SandboxCacheCleanResult {
   cleaned_boxes: number;
   skipped_running: number;
   freed_bytes: number;
+}
+
+export interface SandboxSlot {
+  id: number;
+  name: string;
+  slug: string;
+  account_id: number;
+  email: string;
+  last_sync_at: number;
+  updated_at: number;
+  created_at: number;
+  running: boolean;
+}
+
+export interface SandboxSlotCreateResult {
+  slot: SandboxSlot;
+  cloned_conversations: number;
+  cloned_brains: number;
+  warning?: string;
+}
+
+export interface SandboxSlotSwitchResult {
+  slot: SandboxSlot;
+  previous_email?: string;
+  warning?: string;
 }
 
 export interface BatchRequest {

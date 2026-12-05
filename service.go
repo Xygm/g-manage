@@ -290,6 +290,94 @@ func (g *googleClient) probeChat(ctx context.Context, accessToken, project strin
 	return "unknown", "", probeDetail(lastDetail)
 }
 
+func (a *App) logServiceDisabledEvent(acc Account, errorID, detail string) {
+	if errorID != "" {
+		detail += fmt.Sprintf("（Error ID: %s）", errorID)
+	}
+	a.logEvent(acc.ID, acc.Email, eventAlert, levelDanger, "检测到服务停用", detail)
+}
+
+func (a *App) handleServiceDisabledDetected(w http.ResponseWriter, acc Account, errorID string, info *QuotaInfo, cause error) {
+	if err := a.store.SetServiceDisabled(acc.ID, errorID); err != nil {
+		log.Printf("保存 %s 的停用状态失败：%v", acc.Email, err)
+	}
+	if err := a.store.SetQuota(acc.ID, info, cause); err != nil {
+		log.Printf("保存 %s 的额度报错失败：%v", acc.Email, err)
+	}
+	a.logServiceDisabledEvent(acc, errorID, fmt.Sprintf("%s 的 Antigravity 服务已被停用", acc.Email))
+	a.writeServiceCheck(w, "disabled", "仍检测到 Antigravity 服务停用，请提交或等待申诉审核")
+}
+
+func (a *App) handleServiceProbeOutcome(w http.ResponseWriter, acc Account, status, errorID, detail string) {
+	switch status {
+	case "available":
+		if err := a.store.ClearServiceDisabled(acc.ID); err != nil {
+			writeErr(w, err)
+			return
+		}
+		msg := "真实对话检测正常，Antigravity 服务可用"
+		if acc.ServiceDisabled {
+			msg = "真实对话检测通过，Antigravity 已恢复可用"
+			a.logEvent(acc.ID, acc.Email, eventAlert, levelOK, "服务停用状态已恢复",
+				fmt.Sprintf("%s 真实对话检测通过，已清除服务停用标记", acc.Email))
+		}
+		a.writeServiceCheck(w, "available", msg)
+	case "disabled":
+		if err := a.store.SetServiceDisabled(acc.ID, errorID); err != nil {
+			writeErr(w, err)
+			return
+		}
+		msg := "检测到 Antigravity 对话服务已被停用，请提交申诉"
+		if acc.ServiceDisabled {
+			msg = "真实对话仍返回服务停用，请提交或等待申诉审核"
+		}
+		a.logServiceDisabledEvent(acc, errorID, fmt.Sprintf("%s 真实对话检测返回服务停用", acc.Email))
+		a.writeServiceCheck(w, "disabled", msg)
+	default:
+		if err := a.store.SetServiceChecked(acc.ID); err != nil {
+			log.Printf("保存 %s 的服务检测时间失败：%v", acc.Email, err)
+		}
+		writeErr(w, errors.New("对话检测未完成："+detail))
+	}
+}
+
+func (a *App) runAccountServiceProbe(ctx context.Context, w http.ResponseWriter, acc Account, g *googleClient) {
+	access, authErr := g.accessToken(ctx, acc.RefreshToken)
+	if authErr != nil {
+		if errorID, disabled := serviceDisabledFromError(authErr); disabled {
+			a.handleServiceDisabledDetected(w, acc, errorID, nil, authErr)
+			return
+		}
+		if err := a.store.SetQuota(acc.ID, nil, authErr); err != nil {
+			log.Printf("保存 %s 的额度报错失败：%v", acc.Email, err)
+		}
+		if err := a.store.SetServiceChecked(acc.ID); err != nil {
+			log.Printf("保存 %s 的服务检测时间失败：%v", acc.Email, err)
+		}
+		writeErr(w, fmt.Errorf("检测未完成：%w", authErr))
+		return
+	}
+
+	info, project, queryErr := g.fetchQuotaWithAccess(ctx, access)
+	if errorID, disabled := serviceDisabledFromError(queryErr); disabled {
+		a.handleServiceDisabledDetected(w, acc, errorID, &info, queryErr)
+		return
+	}
+	if err := a.store.SetQuota(acc.ID, &info, queryErr); err != nil {
+		log.Printf("保存 %s 的额度失败：%v", acc.Email, err)
+	}
+	if queryErr != nil {
+		if err := a.store.SetServiceChecked(acc.ID); err != nil {
+			log.Printf("保存 %s 的服务检测时间失败：%v", acc.Email, err)
+		}
+		writeErr(w, fmt.Errorf("检测未完成：%w", queryErr))
+		return
+	}
+
+	status, errorID, detail := g.probeChat(ctx, access, project)
+	a.handleServiceProbeOutcome(w, acc, status, errorID, detail)
+}
+
 func (a *App) checkAccountService(w http.ResponseWriter, r *http.Request) {
 	if !a.serviceCheckMu.TryLock() {
 		writeErr(w, errors.New("另一个账号正在做对话检测，请稍后"))
@@ -327,65 +415,5 @@ func (a *App) checkAccountService(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-
-	access, authErr := g.accessToken(ctx, acc.RefreshToken)
-	if authErr != nil {
-		if errorID, disabled := serviceDisabledFromError(authErr); disabled {
-			if err := a.store.SetServiceDisabled(acc.ID, errorID); err != nil {
-				log.Printf("保存 %s 的停用状态失败：%v", acc.Email, err)
-			}
-			_ = a.store.SetQuota(acc.ID, nil, authErr)
-			a.writeServiceCheck(w, "disabled", "仍检测到 Antigravity 服务停用，请提交或等待申诉审核")
-			return
-		}
-		_ = a.store.SetQuota(acc.ID, nil, authErr)
-		_ = a.store.SetServiceChecked(id)
-		writeErr(w, fmt.Errorf("检测未完成：%w", authErr))
-		return
-	}
-
-	info, project, queryErr := g.fetchQuotaWithAccess(ctx, access)
-	if errorID, disabled := serviceDisabledFromError(queryErr); disabled {
-		if err := a.store.SetServiceDisabled(acc.ID, errorID); err != nil {
-			log.Printf("保存 %s 的停用状态失败：%v", acc.Email, err)
-		}
-		_ = a.store.SetQuota(acc.ID, &info, queryErr)
-		a.writeServiceCheck(w, "disabled", "仍检测到 Antigravity 服务停用，请提交或等待申诉审核")
-		return
-	}
-	if err := a.store.SetQuota(acc.ID, &info, queryErr); err != nil {
-		log.Printf("保存 %s 的额度失败：%v", acc.Email, err)
-	}
-	if queryErr != nil {
-		_ = a.store.SetServiceChecked(id)
-		writeErr(w, fmt.Errorf("检测未完成：%w", queryErr))
-		return
-	}
-
-	status, errorID, detail := g.probeChat(ctx, access, project)
-	switch status {
-	case "available":
-		if err := a.store.ClearServiceDisabled(id); err != nil {
-			writeErr(w, err)
-			return
-		}
-		msg := "真实对话检测正常，Antigravity 服务可用"
-		if acc.ServiceDisabled {
-			msg = "真实对话检测通过，Antigravity 已恢复可用"
-		}
-		a.writeServiceCheck(w, "available", msg)
-	case "disabled":
-		if err := a.store.SetServiceDisabled(id, errorID); err != nil {
-			writeErr(w, err)
-			return
-		}
-		msg := "检测到 Antigravity 对话服务已被停用，请提交申诉"
-		if acc.ServiceDisabled {
-			msg = "真实对话仍返回服务停用，请提交或等待申诉审核"
-		}
-		a.writeServiceCheck(w, "disabled", msg)
-	default:
-		_ = a.store.SetServiceChecked(id)
-		writeErr(w, errors.New("对话检测未完成："+detail))
-	}
+	a.runAccountServiceProbe(ctx, w, acc, g)
 }
