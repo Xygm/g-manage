@@ -118,6 +118,7 @@ func (a *App) refreshQuotasWithPacing(ctx context.Context, accs []Account, st Se
 	for idx, acc := range authed {
 		wg.Add(1)
 		go func(idx int, acc Account) {
+			defer notePanic("刷新 " + acc.Email + " 的额度")
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -161,6 +162,7 @@ func (a *App) activeClientAccountSet(accs []Account) map[int64]bool {
 
 // autoRefreshLoop 后台低噪轮询：仅刷新在用号与到点回血号，且每轮间隔带 ±20% 随机抖动。改了间隔不用重启。
 func (a *App) autoRefreshLoop() {
+	defer notePanic("定时刷新额度")
 	last := time.Now()
 	var prevMinutes int
 	var nextWait time.Duration

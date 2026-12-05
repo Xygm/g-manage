@@ -49,6 +49,10 @@ func TestReadServiceLogDelta(t *testing.T) {
 }
 
 func TestMarkServiceLogDisabledUsesCurrentClientAccount(t *testing.T) {
+	origCredRead := credReadFn
+	credReadFn = func(string) ([]byte, error) { return nil, errUnsupportedOS }
+	t.Cleanup(func() { credReadFn = origCredRead })
+
 	root := t.TempDir()
 	t.Setenv("APPDATA", root)
 	store, err := OpenStore(filepath.Join(root, "gam.db"))

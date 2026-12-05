@@ -206,6 +206,7 @@ func (a *App) scanServiceLogs(paths map[clientTarget][]string, cursors map[strin
 
 // monitorServiceLogs 被动监听真实客户端错误，不发送测试消息，也不消耗账号额度。
 func (a *App) monitorServiceLogs() {
+	defer notePanic("监听客户端日志")
 	paths := serviceLogPaths()
 	cursors := map[string]*serviceLogCursor{}
 	for _, candidates := range paths {

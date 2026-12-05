@@ -2487,6 +2487,7 @@ func (a *App) refreshAllPerks(w http.ResponseWriter, r *http.Request) {
 		}
 		wg.Add(1)
 		go func(acc Account) {
+			defer notePanic("同步 " + acc.Email + " 的会员权益")
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:

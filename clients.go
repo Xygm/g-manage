@@ -46,8 +46,10 @@ type switchResult struct {
 	Warning string       `json:"warning,omitempty"` // 账号已切好，但有附带步骤没成功
 }
 
+var credReadFn = credRead
+
 func readKeyring() (refreshToken, email string) {
-	raw, err := credRead(keyringTarget)
+	raw, err := credReadFn(keyringTarget)
 	if err != nil {
 		return "", ""
 	}

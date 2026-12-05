@@ -108,10 +108,14 @@ func findWSLAgyBin(uncRoot, linuxHome string) string {
 }
 
 func probeWSLImpl() wslProbeResult {
+	// 先查注册表 Lxss：未安装任何 WSL 发行版时直接返回，避免每分钟扫描整个 PATH。
+	distros := listWSLDistrosFromRegistry()
+	if len(distros) == 0 {
+		return wslProbeResult{}
+	}
 	if _, err := exec.LookPath("wsl.exe"); err != nil {
 		return wslProbeResult{}
 	}
-	distros := listWSLDistrosFromRegistry()
 	for _, d := range distros {
 		uncRoot := findWSLRoot(d.name)
 		if uncRoot == "" {

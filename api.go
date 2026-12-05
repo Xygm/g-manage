@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -192,7 +193,37 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("POST /api/system/full-disk-access", a.openFullDiskAccess)
 	mux.HandleFunc("POST /api/system/reveal-app", a.revealApp)
 	mux.HandleFunc("GET /api/app", a.appInfo)
-	return a.guard(mux)
+	return recoverHTTP(a.guard(mux))
+}
+
+type trackingResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *trackingResponseWriter) WriteHeader(code int) {
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *trackingResponseWriter) Write(p []byte) (int, error) {
+	w.wroteHeader = true
+	return w.ResponseWriter.Write(p)
+}
+
+func recoverHTTP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tw := &trackingResponseWriter{ResponseWriter: w}
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("处理请求 %s %s 时崩溃：%v\n%s", r.Method, r.URL.Path, rec, debug.Stack())
+				if !tw.wroteHeader {
+					writeJSON(tw, http.StatusInternalServerError, map[string]string{"error": "内部服务异常，详情见 app.log"})
+				}
+			}
+		}()
+		next.ServeHTTP(tw, r)
+	})
 }
 
 // guard 防止其它网页借浏览器调用本地接口（启动 Chrome、改数据）：
@@ -457,6 +488,7 @@ func (a *App) syncBrowserPassword(acc Account, chrome string, st Settings) error
 // syncPasswordLater 在后台把刚保存的密码写进浏览器；浏览器开着时写不了，下次打开时会再写。
 func (a *App) syncPasswordLater(id int64) {
 	go func() {
+		defer notePanic("后台同步浏览器密码")
 		acc, err := a.store.GetAccount(id)
 		if err != nil || acc.ChromeProfile != "" || acc.Password == "" {
 			return

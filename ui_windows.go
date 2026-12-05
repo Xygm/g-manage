@@ -7,15 +7,12 @@ package main
 
 import (
 	"log"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unsafe"
 
-	"github.com/jchv/go-webview2/pkg/edge"
 	"golang.org/x/sys/windows"
 )
 
@@ -63,31 +60,31 @@ const (
 	wsClipChildren     = 0x02000000
 	wsExToolWindow     = 0x00000080
 	csDropShadow       = 0x00020000
-	cwUseDefault       = 0x80000000
 
 	swHide    = 0
 	swShow    = 5
 	swRestore = 9
 
-	wmDestroy     = 0x0002
-	wmMove        = 0x0003
-	wmSize        = 0x0005
-	wmActivate    = 0x0006
-	wmClose       = 0x0010
-	wmNull        = 0x0000
-	wmLButtonUp   = 0x0202
-	wmLButtonDbl  = 0x0203
-	wmRButtonUp   = 0x0205
-	wmApp         = 0x8000
-	wmTray        = wmApp + 1
-	wmShowMain    = wmApp + 2
-	wmApplyPrefs  = wmApp + 3
-	waInactive    = 0
-	hwndTopmost   = ^uintptr(0)     // -1
-	hwndNoTopmost = ^uintptr(0) - 1 // -2
-	swpNoSize     = 0x0001
-	swpNoMove     = 0x0002
-	swpShowWindow = 0x0040
+	wmDestroy        = 0x0002
+	wmMove           = 0x0003
+	wmSize           = 0x0005
+	wmActivate       = 0x0006
+	wmClose          = 0x0010
+	wmNull           = 0x0000
+	wmLButtonUp      = 0x0202
+	wmLButtonDbl     = 0x0203
+	wmRButtonUp      = 0x0205
+	wmApp            = 0x8000
+	wmTray           = wmApp + 1
+	wmShowMain       = wmApp + 2
+	wmApplyPrefs     = wmApp + 3
+	wmRecoverWebView = wmApp + 4
+	waInactive       = 0
+	hwndTopmost      = ^uintptr(0)     // -1
+	hwndNoTopmost    = ^uintptr(0) - 1 // -2
+	swpNoSize        = 0x0001
+	swpNoMove        = 0x0002
+	swpShowWindow    = 0x0040
 
 	nimAdd      = 0
 	nimModify   = 1
@@ -103,20 +100,33 @@ const (
 	mfString       = 0x0000
 	mfSeparator    = 0x0800
 
+	trayMenuShowMain = 1
+	trayMenuShowMini = 2
+	trayMenuQuit     = 3
+
 	smCxScreen = 0
 	smCyScreen = 1
 	smCxIcon   = 11
 	smCxSmIcon = 49
 
 	imageIcon = 1
-	appIconID = 1 // build.sh 用 windres 把 tools/mkicon 生成的 app.ico 以这个编号编进 exe
+	appIconID = 1 // tools/mkicon 生成 app.ico / app.syso 并以这个编号编进 exe
 
 	monitorDefaultToNearest = 2
 	idcArrow                = 32512
+	mbIconError             = 0x10
+
+	dwmwaUseImmersiveDarkMode   = 20
+	dwmwaWindowCornerPreference = 33
+	dwmwaCaptionColor           = 35
+	dwmwcRound                  = 2
+	captionColorLight           = 0x00F4F2F2 // COLORREF BGR = #F2F2F4（与页面浅色 --tray 一致）
+	captionColorDark            = 0x000D0B0B // COLORREF BGR = #0B0B0D（与页面深色 --tray 一致）
 
 	mainWidth, mainHeight = 1320, 820
 	miniWidth, miniHeight = 400, 486
 	trayIconID            = 1
+	miniDebounceWindow    = 400 * time.Millisecond
 )
 
 type wndClassExW struct {
@@ -135,12 +145,13 @@ type wndClassExW struct {
 }
 
 type winMsg struct {
-	Hwnd    uintptr
-	Message uint32
-	WParam  uintptr
-	LParam  uintptr
-	Time    uint32
-	Pt      winPoint
+	Hwnd     uintptr
+	Message  uint32
+	WParam   uintptr
+	LParam   uintptr
+	Time     uint32
+	Pt       winPoint
+	LPrivate uint32
 }
 
 type winPoint struct{ X, Y int32 }
@@ -174,7 +185,7 @@ type notifyIconData struct {
 
 type webWindow struct {
 	hwnd uintptr
-	view *edge.Chromium
+	view *webViewHost
 	mini bool
 }
 
@@ -198,17 +209,70 @@ var ui struct {
 
 var trayHwnd atomic.Uintptr
 
-func call(p *windows.LazyProc, args ...uintptr) uintptr {
-	r, _, _ := p.Call(args...)
+func registerWindowClass(name string, style uint32, proc, cursor uintptr) {
+	clsName, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return
+	}
+	wc := wndClassExW{
+		Style:     style,
+		WndProc:   proc,
+		Instance:  ui.instance,
+		ClassName: clsName,
+		Icon:      windows.Handle(ui.iconBig),
+		IconSm:    windows.Handle(ui.icon),
+		Cursor:    windows.Handle(cursor),
+	}
+	wc.Size = uint32(unsafe.Sizeof(wc))
+	_, _, _ = pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	runtime.KeepAlive(clsName)
+	runtime.KeepAlive(&wc)
+}
+
+func createWin32Window(exStyle uintptr, className, title string, style uintptr, x, y, w, h uintptr) uintptr {
+	clsPtr, err := windows.UTF16PtrFromString(className)
+	if err != nil {
+		return 0
+	}
+	titlePtr, err := windows.UTF16PtrFromString(title)
+	if err != nil {
+		return 0
+	}
+	hwnd, _, _ := pCreateWindowExW.Call(
+		exStyle,
+		uintptr(unsafe.Pointer(clsPtr)),
+		uintptr(unsafe.Pointer(titlePtr)),
+		style,
+		x, y, w, h,
+		0, 0, uintptr(ui.instance), 0,
+	)
+	runtime.KeepAlive(clsPtr)
+	runtime.KeepAlive(titlePtr)
+	return hwnd
+}
+
+func registerWindowMessage(name string) uintptr {
+	p, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0
+	}
+	r, _, _ := pRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(p)))
+	runtime.KeepAlive(p)
 	return r
 }
 
-func utf16(s string) *uint16 {
-	p, _ := windows.UTF16PtrFromString(s)
-	return p
+func appendMenuString(menu, id uintptr, text string) {
+	p, err := windows.UTF16PtrFromString(text)
+	if err != nil {
+		return
+	}
+	_, _, _ = pAppendMenuW.Call(menu, mfString, id, uintptr(unsafe.Pointer(p)))
+	runtime.KeepAlive(p)
 }
 
 func runUI(pageURL, dataDir string, loadPrefs func() UIPrefs) {
+	initWebViewCOM()
+
 	ui.pageURL, ui.dataDir, ui.loadPrefs = pageURL, dataDir, loadPrefs
 	ui.prefs = loadPrefs()
 	ui.windows = map[uintptr]*webWindow{}
@@ -216,24 +280,18 @@ func runUI(pageURL, dataDir string, loadPrefs func() UIPrefs) {
 	ui.icon, ui.iconBig = loadAppIcon(smCxSmIcon), loadAppIcon(smCxIcon)
 
 	proc := windows.NewCallback(wndProc)
-	cursor := call(pLoadCursorW, 0, idcArrow)
+	cursor, _, _ := pLoadCursorW.Call(0, idcArrow)
 	for _, c := range []struct {
 		name  string
 		style uint32
 	}{{"gamMain", 0}, {"gamMini", csDropShadow}, {"gamTray", 0}} {
-		wc := wndClassExW{
-			Style: c.style, WndProc: proc, Instance: ui.instance, ClassName: utf16(c.name),
-			Icon: windows.Handle(ui.iconBig), IconSm: windows.Handle(ui.icon), Cursor: windows.Handle(cursor),
-		}
-		wc.Size = uint32(unsafe.Sizeof(wc))
-		call(pRegisterClassExW, uintptr(unsafe.Pointer(&wc)))
+		registerWindowClass(c.name, c.style, proc, cursor)
 	}
 
 	// 托盘图标挂在一个不显示的顶层窗口上（纯消息窗口收不到资源管理器重启的广播）。
-	tray := call(pCreateWindowExW, 0, uintptr(unsafe.Pointer(utf16("gamTray"))), uintptr(unsafe.Pointer(utf16("谷歌账号管理"))),
-		0, 0, 0, 0, 0, 0, 0, uintptr(ui.instance), 0)
+	tray := createWin32Window(0, "gamTray", "谷歌账号管理", 0, 0, 0, 0, 0)
 	trayHwnd.Store(tray)
-	ui.taskbarCreated = call(pRegisterWindowMessageW, uintptr(unsafe.Pointer(utf16("TaskbarCreated"))))
+	ui.taskbarCreated = registerWindowMessage("TaskbarCreated")
 	ui.trayOK = addTrayIcon()
 
 	if !showMain() {
@@ -241,25 +299,89 @@ func runUI(pageURL, dataDir string, loadPrefs func() UIPrefs) {
 			"请到 https://developer.microsoft.com/microsoft-edge/webview2/ 下载安装「常青版」后重试。")
 	}
 
-	var msg winMsg
+	// msg 必须堆分配并 Pin 住：GetMessageW 阻塞期间若通过 wndProc / WebView2 COM 回调触发
+	// Go 协程栈缩容或迁移，栈上的 winMsg 地址会失效并引发 0xC0000005。
+	msg := new(winMsg)
+	var msgPin runtime.Pinner
+	msgPin.Pin(msg)
+	defer msgPin.Unpin()
+
 	for {
-		r := int32(call(pGetMessageW, uintptr(unsafe.Pointer(&msg)), 0, 0, 0))
-		if r <= 0 {
+		r, _, _ := pGetMessageW.Call(uintptr(unsafe.Pointer(msg)), 0, 0, 0)
+		ret := int32(r)
+		if ret <= 0 {
+			log.Printf("界面消息循环结束（返回 %d），程序退出", ret)
 			break
 		}
-		call(pTranslateMessage, uintptr(unsafe.Pointer(&msg)))
-		call(pDispatchMessageW, uintptr(unsafe.Pointer(&msg)))
+		_, _, _ = pTranslateMessage.Call(uintptr(unsafe.Pointer(msg)))
+		_, _, _ = pDispatchMessageW.Call(uintptr(unsafe.Pointer(msg)))
 	}
+	runtime.KeepAlive(msg)
+
+	shutdownWindows()
 	removeTrayIcon()
 }
 
+func shutdownWindows() {
+	if ui.mini != nil {
+		destroyWebWindow(ui.mini)
+		ui.mini = nil
+	}
+	if ui.main != nil {
+		destroyWebWindow(ui.main)
+		ui.main = nil
+	}
+}
+
+func destroyWebWindow(w *webWindow) {
+	if w == nil {
+		return
+	}
+	if w.view != nil {
+		w.view.Close()
+		w.view = nil
+	}
+	if w.hwnd != 0 {
+		delete(ui.windows, w.hwnd)
+		_, _, _ = pDestroyWindow.Call(w.hwnd)
+		w.hwnd = 0
+	}
+}
+
+func recoverWebWindow(mini bool) {
+	if mini {
+		if ui.mini == nil {
+			return
+		}
+		wasVisible := isVisible(ui.mini.hwnd)
+		destroyWebWindow(ui.mini)
+		ui.mini = nil
+		if wasVisible {
+			log.Printf("小窗 WebView2 已自动重建")
+			showMini()
+		}
+		return
+	}
+	if ui.main == nil {
+		return
+	}
+	wasVisible := isVisible(ui.main.hwnd)
+	destroyWebWindow(ui.main)
+	ui.main = nil
+	if wasVisible {
+		log.Printf("主控制台 WebView2 已自动重建")
+		_ = showMain()
+	}
+}
+
 func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
+	defer notePanic("窗口过程")
 	w := ui.windows[hwnd]
 	switch {
 	case msg == wmSize && w != nil && w.view != nil:
 		w.view.Resize()
 	case msg == wmMove && w != nil && w.view != nil:
-		_ = w.view.NotifyParentWindowPositionChanged()
+		w.view.NotifyParentWindowPositionChanged()
 	case msg == wmActivate && w != nil:
 		if wp&0xffff == waInactive {
 			if w.mini && !ui.prefs.MiniPinned {
@@ -297,11 +419,15 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 			setTopmost(ui.mini.hwnd, ui.prefs.MiniPinned)
 		}
 		return 0
+	case msg == wmRecoverWebView:
+		recoverWebWindow(wp != 0)
+		return 0
 	case msg == ui.taskbarCreated && msg != 0:
 		ui.trayOK = addTrayIcon()
 		return 0
 	}
-	return call(pDefWindowProcW, hwnd, msg, wp, lp)
+	r, _, _ := pDefWindowProcW.Call(hwnd, msg, wp, lp)
+	return r
 }
 
 // createWebWindow 创建窗口并记录耗时：创建卡住时日志里能看到只有开始没有结束。
@@ -312,7 +438,7 @@ func createWebWindow(mini bool) *webWindow {
 	}
 	start := time.Now()
 	log.Printf("开始创建%s", name)
-	w := newWebWindow(mini)
+	w := newWebWindow(mini, name)
 	if w == nil {
 		log.Printf("创建%s失败", name)
 	} else {
@@ -321,19 +447,25 @@ func createWebWindow(mini bool) *webWindow {
 	return w
 }
 
-func newWebWindow(mini bool) *webWindow {
+func newWebWindow(mini bool, label string) *webWindow {
 	var hwnd uintptr
 	if mini {
-		hwnd = call(pCreateWindowExW, wsExToolWindow, uintptr(unsafe.Pointer(utf16("gamMini"))), uintptr(unsafe.Pointer(utf16("谷歌账号管理"))),
-			wsPopup|wsClipChildren, 0, 0, miniWidth, miniHeight, 0, 0, uintptr(ui.instance), 0)
-		// Windows 11 圆角（旧系统忽略）。
-		corner := uint32(2) // DWMWCP_ROUND
-		call(pDwmSetWindowAttribute, hwnd, 33, uintptr(unsafe.Pointer(&corner)), 4)
+		hwnd = createWin32Window(wsExToolWindow, "gamMini", "谷歌账号管理", wsPopup|wsClipChildren, 0, 0, miniWidth, miniHeight)
+		if hwnd != 0 {
+			// Windows 11 圆角（旧系统忽略）。
+			corner := uint32(dwmwcRound)
+			_, _, _ = pDwmSetWindowAttribute.Call(hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&corner)), 4)
+		}
 	} else {
-		sw, sh := int(call(pGetSystemMetrics, smCxScreen)), int(call(pGetSystemMetrics, smCyScreen))
+		swRaw, _, _ := pGetSystemMetrics.Call(smCxScreen)
+		shRaw, _, _ := pGetSystemMetrics.Call(smCyScreen)
+		sw, sh := int(swRaw), int(shRaw)
 		w, h := min(mainWidth, sw), min(mainHeight, sh-40)
-		hwnd = call(pCreateWindowExW, 0, uintptr(unsafe.Pointer(utf16("gamMain"))), uintptr(unsafe.Pointer(utf16("谷歌账号管理"))),
-			wsOverlappedWindow|wsClipChildren, uintptr((sw-w)/2), uintptr(max(0, (sh-h)/2-20)), uintptr(w), uintptr(h), 0, 0, uintptr(ui.instance), 0)
+		hwnd = createWin32Window(
+			0, "gamMain", "谷歌账号管理",
+			wsOverlappedWindow|wsClipChildren,
+			uintptr((sw-w)/2), uintptr(max(0, (sh-h)/2-20)), uintptr(w), uintptr(h),
+		)
 	}
 	if hwnd == 0 {
 		return nil
@@ -342,21 +474,19 @@ func newWebWindow(mini bool) *webWindow {
 	ww := &webWindow{hwnd: hwnd, mini: mini}
 	ui.windows[hwnd] = ww
 	if !mini {
-		call(pShowWindow, hwnd, swShow)
+		_, _, _ = pShowWindow.Call(hwnd, swShow)
 	}
 
-	view := edge.NewChromium()
-	view.DataPath = filepath.Join(ui.dataDir, "webview")
-	view.SetPermission(edge.CoreWebView2PermissionKindClipboardRead, edge.CoreWebView2PermissionStateAllow)
-	view.MessageCallback = func(m string) { onWebMessage(ww, m) }
+	view := newWebViewHost(
+		ui.dataDir,
+		label,
+		func(m string) { onWebMessage(ww, m) },
+		func() { postRecoverWebView(mini) },
+	)
 	if !view.Embed(hwnd) {
 		delete(ui.windows, hwnd)
-		call(pDestroyWindow, hwnd)
+		_, _, _ = pDestroyWindow.Call(hwnd)
 		return nil
-	}
-	if settings, err := view.GetSettings(); err == nil {
-		_ = settings.PutAreDefaultContextMenusEnabled(false)
-		_ = settings.PutAreDevToolsEnabled(false)
 	}
 	ww.view = view
 	view.Resize()
@@ -369,21 +499,32 @@ func newWebWindow(mini bool) *webWindow {
 	return ww
 }
 
+func postRecoverWebView(mini bool) {
+	h := trayHwnd.Load()
+	if h == 0 {
+		return
+	}
+	var wp uintptr
+	if mini {
+		wp = 1
+	}
+	_, _, _ = pPostMessageW.Call(h, wmRecoverWebView, wp, 0)
+}
+
 // applyWindowTheme 把页面当前浅色/深色同步给 Windows 10/11 标题栏与边框（旧版系统自动忽略不支持的属性）。
 func applyWindowTheme(hwnd uintptr, mini, dark bool) {
 	if hwnd == 0 {
 		return
 	}
 	var useDark uint32
-	caption := uint32(0x00F4F2F2) // COLORREF BGR = #F2F2F4（与页面浅色 --tray 一致）
+	caption := uint32(captionColorLight)
 	if dark {
 		useDark = 1
-		caption = 0x000D0B0B // COLORREF BGR = #0B0B0D（与页面深色 --tray 一致）
+		caption = captionColorDark
 	}
-	// 20 = DWMWA_USE_IMMERSIVE_DARK_MODE；35 = DWMWA_CAPTION_COLOR（Windows 11 起支持）
-	call(pDwmSetWindowAttribute, hwnd, 20, uintptr(unsafe.Pointer(&useDark)), 4)
+	_, _, _ = pDwmSetWindowAttribute.Call(hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&useDark)), 4)
 	if !mini {
-		call(pDwmSetWindowAttribute, hwnd, 35, uintptr(unsafe.Pointer(&caption)), 4)
+		_, _, _ = pDwmSetWindowAttribute.Call(hwnd, dwmwaCaptionColor, uintptr(unsafe.Pointer(&caption)), 4)
 	}
 }
 
@@ -398,7 +539,7 @@ func onWebMessage(w *webWindow, m string) {
 		}
 		showMain()
 	case m == "app:quit":
-		call(pPostQuitMessage, 0)
+		_, _, _ = pPostQuitMessage.Call(0)
 	case strings.HasPrefix(m, "dwm:"):
 		ui.dark = strings.TrimPrefix(m, "dwm:") == "dark"
 		if ui.main != nil {
@@ -412,14 +553,17 @@ func onWebMessage(w *webWindow, m string) {
 	}
 }
 
-func isVisible(hwnd uintptr) bool { return call(pIsWindowVisible, hwnd) != 0 }
+func isVisible(hwnd uintptr) bool {
+	r, _, _ := pIsWindowVisible.Call(hwnd)
+	return r != 0
+}
 
 func setTopmost(hwnd uintptr, on bool) {
 	after := hwndNoTopmost
 	if on {
 		after = hwndTopmost
 	}
-	call(pSetWindowPos, hwnd, after, 0, 0, 0, 0, swpNoMove|swpNoSize)
+	_, _, _ = pSetWindowPos.Call(hwnd, after, 0, 0, 0, 0, swpNoMove|swpNoSize)
 }
 
 func showMain() bool {
@@ -434,14 +578,15 @@ func showMain() bool {
 			return false
 		}
 	} else {
-		if call(pIsIconic, ui.main.hwnd) != 0 {
-			call(pShowWindow, ui.main.hwnd, swRestore)
+		iconic, _, _ := pIsIconic.Call(ui.main.hwnd)
+		if iconic != 0 {
+			_, _, _ = pShowWindow.Call(ui.main.hwnd, swRestore)
 		} else {
-			call(pShowWindow, ui.main.hwnd, swShow)
+			_, _, _ = pShowWindow.Call(ui.main.hwnd, swShow)
 		}
-		_ = ui.main.view.Show()
+		ui.main.view.Show()
 	}
-	call(pSetForegroundWindow, ui.main.hwnd)
+	_, _, _ = pSetForegroundWindow.Call(ui.main.hwnd)
 	return true
 }
 
@@ -452,27 +597,16 @@ func closeMain() {
 		return
 	}
 	if !ui.trayOK {
-		call(pPostQuitMessage, 0)
+		_, _, _ = pPostQuitMessage.Call(0)
 		return
 	}
 	if !ui.prefs.Lightweight {
-		_ = m.view.Hide()
-		call(pShowWindow, m.hwnd, swHide)
+		m.view.Hide()
+		_, _, _ = pShowWindow.Call(m.hwnd, swHide)
 		return
 	}
 	ui.main = nil
-	closeController(m.view)
-	call(pDestroyWindow, m.hwnd)
-}
-
-// closeController 调 ICoreWebView2Controller::Close（vtable 第 24 项），让 WebView2 释放这个页面占用的进程和内存。
-func closeController(view *edge.Chromium) {
-	ctrl := view.GetController()
-	if ctrl == nil {
-		return
-	}
-	vtbl := *(**[26]uintptr)(unsafe.Pointer(ctrl))
-	syscall.SyscallN(vtbl[24], uintptr(unsafe.Pointer(ctrl)))
+	destroyWebWindow(m)
 }
 
 func toggleMini() {
@@ -481,7 +615,7 @@ func toggleMini() {
 		return
 	}
 	// 点托盘图标时小窗先失焦收起，紧接着的这次点击不应再把它打开。
-	if time.Since(ui.miniHiddenAt) < 400*time.Millisecond {
+	if time.Since(ui.miniHiddenAt) < miniDebounceWindow {
 		return
 	}
 	showMini()
@@ -504,9 +638,9 @@ func showMini() {
 	if ui.prefs.MiniPinned {
 		after = hwndTopmost
 	}
-	call(pSetWindowPos, ui.mini.hwnd, after, uintptr(x), uintptr(y), miniWidth, miniHeight, swpShowWindow)
-	_ = ui.mini.view.Show()
-	call(pSetForegroundWindow, ui.mini.hwnd)
+	_, _, _ = pSetWindowPos.Call(ui.mini.hwnd, after, uintptr(x), uintptr(y), miniWidth, miniHeight, swpShowWindow)
+	ui.mini.view.Show()
+	_, _, _ = pSetForegroundWindow.Call(ui.mini.hwnd)
 	ui.mini.view.Eval("window.gamMini && gamMini.onShow()")
 }
 
@@ -514,8 +648,8 @@ func hideMini() {
 	if ui.mini == nil || !isVisible(ui.mini.hwnd) {
 		return
 	}
-	call(pShowWindow, ui.mini.hwnd, swHide)
-	_ = ui.mini.view.Hide()
+	_, _, _ = pShowWindow.Call(ui.mini.hwnd, swHide)
+	ui.mini.view.Hide()
 	ui.miniHiddenAt = time.Now()
 	ui.mini.view.Eval("window.gamMini && gamMini.onHide()")
 }
@@ -524,11 +658,11 @@ func hideMini() {
 // 不用 Shell_NotifyIconGetRect：本机实测它给的位置和图标实际位置对不上（小窗弹到了另一块屏幕上）。
 func miniPosition() (int32, int32) {
 	var pt winPoint
-	call(pGetCursorPos, uintptr(unsafe.Pointer(&pt)))
+	_, _, _ = pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	mi := monitorInfo{}
 	mi.Size = uint32(unsafe.Sizeof(mi))
-	mon := call(pMonitorFromPoint, uintptr(uint32(pt.X))|uintptr(uint32(pt.Y))<<32, monitorDefaultToNearest)
-	call(pGetMonitorInfoW, mon, uintptr(unsafe.Pointer(&mi)))
+	mon, _, _ := pMonitorFromPoint.Call(uintptr(uint32(pt.X))|uintptr(uint32(pt.Y))<<32, monitorDefaultToNearest)
+	_, _, _ = pGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi)))
 	work := mi.Work
 	const gap = 12
 	x := pt.X - miniWidth/2
@@ -542,27 +676,29 @@ func miniPosition() (int32, int32) {
 }
 
 func showTrayMenu(hwnd uintptr) {
-	menu := call(pCreatePopupMenu)
+	menu, _, _ := pCreatePopupMenu.Call()
 	if menu == 0 {
 		return
 	}
-	defer call(pDestroyMenu, menu)
-	call(pAppendMenuW, menu, mfString, 1, uintptr(unsafe.Pointer(utf16("打开主控制台"))))
-	call(pAppendMenuW, menu, mfString, 2, uintptr(unsafe.Pointer(utf16("额度小窗"))))
-	call(pAppendMenuW, menu, mfSeparator, 0, 0)
-	call(pAppendMenuW, menu, mfString, 3, uintptr(unsafe.Pointer(utf16("退出"))))
+	defer func() {
+		_, _, _ = pDestroyMenu.Call(menu)
+	}()
+	appendMenuString(menu, trayMenuShowMain, "打开主控制台")
+	appendMenuString(menu, trayMenuShowMini, "额度小窗")
+	_, _, _ = pAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	appendMenuString(menu, trayMenuQuit, "退出")
 	var pt winPoint
-	call(pGetCursorPos, uintptr(unsafe.Pointer(&pt)))
-	call(pSetForegroundWindow, hwnd) // 否则点菜单外不会收起
-	cmd := call(pTrackPopupMenu, menu, tpmReturnCmd|tpmRightButton, uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
-	call(pPostMessageW, hwnd, wmNull, 0, 0)
+	_, _, _ = pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	_, _, _ = pSetForegroundWindow.Call(hwnd) // 否则点菜单外不会收起
+	cmd, _, _ := pTrackPopupMenu.Call(menu, tpmReturnCmd|tpmRightButton, uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
+	_, _, _ = pPostMessageW.Call(hwnd, wmNull, 0, 0)
 	switch cmd {
-	case 1:
+	case trayMenuShowMain:
 		showMain()
-	case 2:
+	case trayMenuShowMini:
 		showMini()
-	case 3:
-		call(pPostQuitMessage, 0)
+	case trayMenuQuit:
+		_, _, _ = pPostQuitMessage.Call(0)
 	}
 }
 
@@ -587,14 +723,14 @@ func uiNotify(title, msg string) {
 	m, _ := windows.UTF16FromString(msg)
 	copy(d.InfoTitle[:len(d.InfoTitle)-1], t)
 	copy(d.Info[:len(d.Info)-1], m)
-	if call(pShellNotifyIconW, nimModify, uintptr(unsafe.Pointer(&d))) == 0 {
+	if r, _, _ := pShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&d))); r == 0 {
 		log.Printf("弹系统通知失败：%s：%s", title, msg)
 	}
 }
 
 func addTrayIcon() bool {
 	d := trayData()
-	if call(pShellNotifyIconW, nimAdd, uintptr(unsafe.Pointer(&d))) == 0 {
+	if r, _, _ := pShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&d))); r == 0 {
 		log.Print("添加托盘图标失败")
 		return false
 	}
@@ -603,32 +739,38 @@ func addTrayIcon() bool {
 
 func removeTrayIcon() {
 	d := trayData()
-	call(pShellNotifyIconW, nimDelete, uintptr(unsafe.Pointer(&d)))
+	_, _, _ = pShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&d)))
 }
 
 // loadAppIcon 从 exe 的图标资源里按系统度量 metric 的两倍边长取图：程序没声明 DPI 感知，系统给的是 96 DPI 下的尺寸，
 // 取大一号再让系统缩小，高分屏上托盘和标题栏才不糊。没编进资源时返回 0（用系统默认图标）。
 func loadAppIcon(metric uintptr) uintptr {
-	size := call(pGetSystemMetrics, metric) * 2
-	return call(pLoadImageW, uintptr(ui.instance), appIconID, imageIcon, size, size, 0)
+	m, _, _ := pGetSystemMetrics.Call(metric)
+	size := m * 2
+	r, _, _ := pLoadImageW.Call(uintptr(ui.instance), appIconID, imageIcon, size, size, 0)
+	return r
 }
 
 // uiShowMain 可在任意线程调用：让界面线程把主控制台调到前台。
 func uiShowMain() {
 	if h := trayHwnd.Load(); h != 0 {
-		call(pPostMessageW, h, wmShowMain, 0, 0)
+		_, _, _ = pPostMessageW.Call(h, wmShowMain, 0, 0)
 	}
 }
 
 // uiApplyPrefs 可在任意线程调用：小窗偏好改了，让界面线程重新读取并生效。
 func uiApplyPrefs() {
 	if h := trayHwnd.Load(); h != 0 {
-		call(pPostMessageW, h, wmApplyPrefs, 0, 0)
+		_, _, _ = pPostMessageW.Call(h, wmApplyPrefs, 0, 0)
 	}
 }
 
 func showError(msg string) {
-	call(pMessageBoxW, 0, uintptr(unsafe.Pointer(utf16(msg))), uintptr(unsafe.Pointer(utf16("谷歌账号管理"))), 0x10) // MB_ICONERROR
+	msgPtr, _ := windows.UTF16PtrFromString(msg)
+	titlePtr, _ := windows.UTF16PtrFromString("谷歌账号管理")
+	_, _, _ = pMessageBoxW.Call(0, uintptr(unsafe.Pointer(msgPtr)), uintptr(unsafe.Pointer(titlePtr)), mbIconError)
+	runtime.KeepAlive(msgPtr)
+	runtime.KeepAlive(titlePtr)
 }
 
 func processHasVisibleWindow(pid int) bool { return pid > 0 }
