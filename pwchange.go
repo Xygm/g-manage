@@ -8,7 +8,6 @@ import (
 	"errors"
 	"math/big"
 	"net/http"
-	"time"
 )
 
 const newPasswordLength = 16
@@ -50,7 +49,7 @@ func generatePassword() string {
 
 // startPasswordChange 返回当前密码和待确认的新密码；已有待确认的新密码时沿用，regenerate 时换一个。
 func (a *App) startPasswordChange(w http.ResponseWriter, r *http.Request) {
-	if !a.vaultUnlocked(time.Now()) {
+	if !a.vaultUnlocked() {
 		writeErr(w, ErrVaultLocked)
 		return
 	}

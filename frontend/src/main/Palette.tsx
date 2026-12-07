@@ -1,8 +1,8 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
-import { AlertTriangle, AppWindow, Crown, Download, ExternalLink, FileUp, GitBranch, KeyRound, ListChecks, ListPlus, Lock, Monitor, Moon, Plus, RefreshCw, Search, Settings2, Share2, SkipForward, Sparkles, Sun, Terminal, Users, type LucideIcon } from "lucide-react";
+import { AlertTriangle, AppWindow, Copy, Crown, Download, ExternalLink, FileUp, GitBranch, KeyRound, ListChecks, ListPlus, Lock, Monitor, Moon, Plus, RefreshCw, Search, Settings2, Share2, SkipForward, Sparkles, Sun, Terminal, Users, type LucideIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { accountById, app, canIdeSandbox, canSwitch, canWslSandbox, cleanIdleSandboxCache, CLIENTS, copyPassword, copyTotp, familyTopology, isUnlocked, lockVault, openIdeSandbox, openTarget, openWslSandbox, refreshAll, refreshPerksAll, refreshPerksOne, resetListViewAuto, select, switchNext, toggleFamilyTree, toggleMultiMode, visibleAccounts } from "../lib/app";
+import { accountById, app, canIdeSandbox, canSwitch, canWslSandbox, cleanIdleSandboxCache, CLIENTS, copyPassword, copyTotp, familyTopology, lockVault, openIdeSandbox, openShareExport, openTarget, openWslSandbox, refreshAll, refreshPerksAll, refreshPerksOne, resetListViewAuto, runExportRtJson, select, selectAllDisplayed, switchNext, toggleFamilyTree, visibleAccounts } from "../lib/app";
 import { fuzzyScore } from "../lib/format";
 import { hasFamilyAttention, hasOpenFamilySeats, hasUrgentBilling, healthLabel, healthOf, isExternalFamilyMember, tierGroupOf } from "../lib/health";
 import { modLabel } from "../lib/bridge";
@@ -48,18 +48,20 @@ export function Palette() {
   const selectedId = useStore(app, (s) => s.selectedId);
   const isCustomCols = useStore(app, (s) => s.listView.mode === "custom");
   const familyTree = useStore(app, (s) => s.familyTree);
+  const unlocked = useStore(app, (s) => s.vaultUnlocked);
   const topo = useStore(app, familyTopology);
   const commands = useMemo<Cmd[]>(() => {
     const sel = selectedId ? accountById(selectedId) : undefined;
     const cmds: Cmd[] = [
       { id: "add", icon: Plus, label: "添加账号", keywords: "新建 add", kbd: modLabel("N"), run: () => app.set({ sheet: { kind: "add" } }) },
-      { id: "share-export", icon: Share2, label: "导出跨机分享包", keywords: "share export 分享 导出 迁移 跨机 打包 gam", run: () => app.set({ sheet: { kind: "share_export" } }) },
+      { id: "share-export", icon: Share2, label: "导出已勾选账号的跨机分享包", keywords: "share export 分享 导出 迁移 跨机 打包 gam", run: () => openShareExport() },
+      { id: "rt-export", icon: Copy, label: "复制RTjson（已勾选账号）", keywords: "rt json copy export 复制 导出 卡密 token 密码 2fa", run: () => void runExportRtJson() },
       { id: "share-import", icon: FileUp, label: "导入跨机分享包", keywords: "share import 分享 导入 迁移 跨机 解密 gam json", run: () => app.set({ sheet: { kind: "share_import" } }) },
       { id: "import", icon: Download, label: "从 Chrome 导入", keywords: "import 导入", run: () => app.set({ sheet: { kind: "import" } }) },
       { id: "bulk", icon: ListPlus, label: "批量导入账号", keywords: "import bulk 批量 导入 粘贴 refresh token", run: () => app.set({ sheet: { kind: "bulk" } }) },
       { id: "backup", icon: Settings2, label: "本机全量备份与恢复", keywords: "backup restore export 备份 导出 恢复", run: () => app.set({ sheet: { kind: "settings" } }) },
       { id: "refresh", icon: RefreshCw, label: "刷新所有额度", keywords: "quota 额度 刷新", kbd: modLabel("⇧R"), run: refreshAll },
-      { id: "multi-select", icon: ListChecks, label: "开启 / 退出列表批量多选模式", keywords: "batch multi select 批量 多选 标签 代理 删除", run: toggleMultiMode },
+      { id: "select-all", icon: ListChecks, label: "全选 / 取消全选当前列表", keywords: "batch select all 全选 批量 勾选", kbd: modLabel("A"), run: selectAllDisplayed },
       ...(canIdeSandbox() ? [{ id: "clean-sb-cache", icon: Sparkles, label: "清理闲置 IDE 沙盒运行缓存", keywords: "sandbox cache clean 沙盒 缓存 清理 释放空间", run: () => void cleanIdleSandboxCache() }] : []),
       { id: "settings", icon: Settings2, label: "打开设置", keywords: "settings 设置 代理", kbd: modLabel(","), run: () => app.set({ sheet: { kind: "settings" } }) },
     ];
@@ -67,13 +69,22 @@ export function Palette() {
       cmds.push({ id: "sync-perks-all", icon: Crown, label: "同步所有独立浏览器号的权益与家庭组归属", keywords: "perks flow colab family 会员 家庭组 归属 主号 积分 同步 刷新", run: refreshPerksAll });
     }
     if (sel) {
-      cmds.push({
-        id: "share-export-one",
-        icon: Share2,
-        label: `导出 ${sel.email} 的跨机分享包`,
-        keywords: "share export 分享 导出 迁移 打包",
-        run: () => app.set({ sheet: { kind: "share_export", initialIds: [sel.id] } }),
-      });
+      cmds.push(
+        {
+          id: "share-export-one",
+          icon: Share2,
+          label: `导出 ${sel.email} 的跨机分享包`,
+          keywords: "share export 分享 导出 迁移 打包",
+          run: () => openShareExport([sel.id]),
+        },
+        {
+          id: "rt-export-one",
+          icon: Copy,
+          label: `复制 ${sel.email} 的 RTjson`,
+          keywords: "rt json copy export 复制 导出 卡密 token",
+          run: () => void runExportRtJson([sel.id]),
+        },
+      );
       if (sel.has_token) {
         if (canIdeSandbox()) {
           cmds.push({
@@ -139,14 +150,14 @@ export function Palette() {
     if (isCustomCols) {
       cmds.push({ id: "reset-cols", icon: Sparkles, label: "列表显示列：恢复智能自动", keywords: "columns 列 表头 自动 默认", run: resetListViewAuto });
     }
-    if (isUnlocked()) cmds.push({ id: "lock", icon: Lock, label: "锁上密码查看", keywords: "lock 锁", run: lockVault });
+    if (unlocked) cmds.push({ id: "lock", icon: Lock, label: "锁上凭据查看", keywords: "lock 锁 密码 2fa", run: lockVault });
     if (canSwitch()) {
       for (const c of clients.filter((x) => x.installed)) {
         cmds.push({ id: `next-${c.target}`, icon: SkipForward, label: `${CLIENTS[c.target].short} 切下个号`, keywords: `切号 next ${c.target}`, run: () => switchNext(c.target) });
       }
     }
     return cmds;
-  }, [accounts, clients, familyTree, isCustomCols, open, selectedId, topo]);
+  }, [accounts, clients, familyTree, isCustomCols, open, selectedId, topo, unlocked]);
 
   const items = useMemo<Item[]>(() => {
     const s = q.trim();

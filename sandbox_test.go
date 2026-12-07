@@ -213,6 +213,34 @@ func TestBrowserIdentityStampPreservesUserBookmarks(t *testing.T) {
 	if !strings.Contains(first, "captain@gmail.com") || !strings.Contains(first, "Ultra") || !strings.Contains(first, "新备注") || second != "My Docs" {
 		t.Fatalf("unexpected bookmark order/names: [0]=%q [1]=%q", first, second)
 	}
+
+	// 模拟 Chrome 启动后写回 checksum：账号信息未变动时再次调用应保持幂等零写盘，保留 checksum
+	bm["checksum"] = "chrome_computed_hash"
+	bmWithSum, _ := json.MarshalIndent(bm, "", "  ")
+	if err := os.WriteFile(filepath.Join(defaultDir, "Bookmarks"), bmWithSum, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-10 * time.Second)
+	_ = os.Chtimes(filepath.Join(defaultDir, "Preferences"), past, past)
+	_ = os.Chtimes(filepath.Join(defaultDir, "Bookmarks"), past, past)
+
+	if err := stampBrowserIdentity(profileDir, acc); err != nil {
+		t.Fatalf("stampBrowserIdentity idempotent run: %v", err)
+	}
+	if fi, err := os.Stat(filepath.Join(defaultDir, "Preferences")); err != nil || !fi.ModTime().Equal(past) {
+		t.Fatalf("expected Preferences not to be rewritten when unchanged, got mtime=%v want=%v", fi.ModTime(), past)
+	}
+	bmAfterRaw, err := os.ReadFile(filepath.Join(defaultDir, "Bookmarks"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bmAfter map[string]any
+	if err := json.Unmarshal(bmAfterRaw, &bmAfter); err != nil {
+		t.Fatal(err)
+	}
+	if bmAfter["checksum"] != "chrome_computed_hash" {
+		t.Fatalf("expected unchanged Bookmarks to keep Chrome checksum, got %v", bmAfter["checksum"])
+	}
 }
 
 func TestBatchOperationsSandboxCacheCleanAndSandboxLogMonitor(t *testing.T) {

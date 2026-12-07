@@ -121,7 +121,7 @@ func TestShareEncryptedRoundTripAndPathStripping(t *testing.T) {
 
 	// 3. 解锁后带口令加密导出完整包（不含单号代理）
 	srcApp.mu.Lock()
-	srcApp.vault.unlockedUntil = time.Now().Add(5 * time.Minute)
+	srcApp.vault.unlocked = true
 	srcApp.mu.Unlock()
 
 	recExp := doGamPost(t, srcH, "/api/share/export", shareExportReq{
@@ -326,5 +326,68 @@ func TestShareConflictModesAndFamilyReconcile(t *testing.T) {
 	_ = json.Unmarshal([]byte(afterKid.PerksJSON), &kidPerks)
 	if kidPerks.FamilyRole != "member" || kidPerks.FamilyManager != "boss@gmail.com" {
 		t.Fatalf("导入车头后本机在库子号应自动认亲，实际: %+v", kidPerks)
+	}
+}
+
+func TestExportRTFormatAndVaultCheck(t *testing.T) {
+	app, h := newShareTestApp(t)
+
+	a1 := Account{
+		Email:        "first@gmail.com",
+		LoginDate:    "2026-11-01",
+		RiskDays:     7,
+		Password:     "Pw#111",
+		TotpSecret:   "JBSWY3DPEHPK3PXP",
+		RefreshToken: "1//06token_first",
+	}
+	a2 := Account{
+		Email:        "second@gmail.com",
+		LoginDate:    "2026-11-01",
+		RiskDays:     7,
+		Password:     "Pw#222",
+		TotpSecret:   "WER6NE636HISCJBM6JVRVT33RWFYQOJU",
+		RefreshToken: "1//06token_second",
+	}
+	if err := app.store.CreateAccount(&a1); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.store.CreateAccount(&a2); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 未传 IDs 应提示先勾选
+	recEmpty := doGamPost(t, h, "/api/accounts/export-rt", exportRTReq{})
+	if recEmpty.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when ids empty, got %d", recEmpty.Code)
+	}
+
+	// 2. 未解锁电脑密码时导出含密码/2FA 账号应返回 401
+	recLocked := doGamPost(t, h, "/api/accounts/export-rt", exportRTReq{IDs: []int64{a2.ID, a1.ID}})
+	if recLocked.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when vault locked, got %d: %s", recLocked.Code, recLocked.Body.String())
+	}
+
+	// 3. 解锁后按传入 IDs 顺序导出 邮箱----密码----2FA----RT 并落盘
+	app.mu.Lock()
+	app.vault.unlocked = true
+	app.mu.Unlock()
+
+	recOK := doGamPost(t, h, "/api/accounts/export-rt", exportRTReq{IDs: []int64{a2.ID, a1.ID}})
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("export-rt failed %d: %s", recOK.Code, recOK.Body.String())
+	}
+	var resp struct {
+		Count   int    `json:"count"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(recOK.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	wantContent := "second@gmail.com----Pw#222----WER6NE636HISCJBM6JVRVT33RWFYQOJU----1//06token_second\nfirst@gmail.com----Pw#111----JBSWY3DPEHPK3PXP----1//06token_first"
+	if resp.Count != 2 || resp.Content != wantContent {
+		t.Fatalf("unexpected resp: count=%d content=%q want=%q", resp.Count, resp.Content, wantContent)
+	}
+	if _, err := os.Stat(filepath.Join(app.dataDir, "exports")); !os.IsNotExist(err) {
+		t.Fatalf("expected export-rt not to write files to exports/, err=%v", err)
 	}
 }

@@ -10,6 +10,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -21,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -127,7 +129,9 @@ func loginDataHasTable(loginDataPath string) bool {
 }
 
 // ensureChromeProfile：资料还没被 Chrome 完整初始化（缺少密钥或 logins 表尚未建好）时，用无界面模式启动一次让它生成。
-// 若历史异常留下了无 logins 表的半成品空库，自动清理后重建自愈。
+// 注意：Windows 下运行中的 Chrome 独占锁定 Default\Login Data，运行期间外部无法用 SQLite 打开该库；
+// 因此运行期仅等待 Local State 密钥与调试端点就绪且 Login Data 落盘，随后通过 CDP Browser.close 让无头实例优雅刷盘退出，
+// 等文件锁释放后再校验 logins 表结构。
 func ensureChromeProfile(chrome, userDataDir, proxy string) error {
 	loginDataPath := filepath.Join(userDataDir, "Default", "Login Data")
 	ready := func() bool {
@@ -151,7 +155,17 @@ func ensureChromeProfile(chrome, userDataDir, proxy string) error {
 	if err := os.MkdirAll(userDataDir, 0o755); err != nil {
 		return err
 	}
-	args := []string{"--headless=new", "--user-data-dir=" + userDataDir, "--no-first-run", "--no-default-browser-check"}
+	_ = os.Remove(filepath.Join(userDataDir, "DevToolsActivePort"))
+
+	args := []string{
+		"--headless=new",
+		"--user-data-dir=" + userDataDir,
+		"--remote-debugging-port=0",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-background-networking",
+		"--disable-features=" + chromeQuietFeatures,
+	}
 	if proxy != "" {
 		args = append(args, "--proxy-server="+proxy)
 	}
@@ -159,27 +173,64 @@ func ensureChromeProfile(chrome, userDataDir, proxy string) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("初始化浏览器资料失败：%w", err)
 	}
-	defer func() {
-		if cmd.Process != nil {
-			// 先发温和关闭请求让 Chrome 正常刷盘提交 SQLite，超时再兜底结束该临时无头进程树
-			closeProcessTrees([]uint32{uint32(cmd.Process.Pid)}, 3*time.Second)
-		}
+
+	exited := make(chan struct{})
+	go func() {
 		_ = cmd.Wait()
-		for deadline := time.Now().Add(5 * time.Second); chromeRunning(userDataDir) && time.Now().Before(deadline); {
-			time.Sleep(200 * time.Millisecond)
-		}
+		close(exited)
 	}()
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(300 * time.Millisecond) {
-		if !chromeRunning(userDataDir) {
+
+	var stopOnce sync.Once
+	stopHeadless := func() {
+		stopOnce.Do(func() {
+			dctx, dcancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+			if cli, err := dialCDPFromDir(dctx, userDataDir); err == nil {
+				cctx, ccancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+				_ = cli.call(cctx, "", "Browser.close", nil, nil)
+				ccancel()
+				_ = cli.Close()
+			}
+			dcancel()
+
+			select {
+			case <-exited:
+			case <-time.After(2 * time.Second):
+				if cmd.Process != nil {
+					taskkill([]uint32{uint32(cmd.Process.Pid)}, true)
+				}
+				<-exited
+			}
+			for deadline := time.Now().Add(3 * time.Second); chromeRunning(userDataDir) && time.Now().Before(deadline); {
+				time.Sleep(100 * time.Millisecond)
+			}
+			_ = os.Remove(filepath.Join(userDataDir, "DevToolsActivePort"))
+		})
+	}
+	defer stopHeadless()
+
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(150 * time.Millisecond) {
+		select {
+		case <-exited:
 			if ready() {
 				return nil
 			}
-		} else if loginDataHasTable(loginDataPath) {
-			if _, err := chromeOSCryptKey(userDataDir); err == nil {
-				// 额外留 250ms 让 WAL 落盘后再进入 defer 优雅退出
-				time.Sleep(250 * time.Millisecond)
+			return errors.New("浏览器资料初始化进程提前退出")
+		default:
+		}
+		if _, _, err := readDevToolsEndpoint(userDataDir); err != nil {
+			continue
+		}
+		if _, err := chromeOSCryptKey(userDataDir); err != nil {
+			continue
+		}
+		if fileExists(loginDataPath) {
+			// 给 PasswordStore 后台线程留短暂窗口完成初始化，再通过 Browser.close 触发正常刷盘退出释放锁
+			time.Sleep(300 * time.Millisecond)
+			stopHeadless()
+			if ready() {
 				return nil
 			}
+			break
 		}
 	}
 	return errors.New("初始化浏览器资料超时")

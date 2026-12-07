@@ -209,6 +209,11 @@ export interface ShareExportResponse {
   encrypted: boolean;
 }
 
+export interface RtExportResponse {
+  count: number;
+  content: string;
+}
+
 export interface SharePreviewItem {
   email: string;
   note?: string;

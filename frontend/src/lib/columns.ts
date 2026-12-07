@@ -125,10 +125,10 @@ export function resolveColumns(accounts: Account[], containerWidth: number, pref
   const want = desiredColumns(accounts, prefs, sort);
   const active = new Set<ListColId>(LIST_COLUMNS.filter((c) => want[c.id]).map((c) => c.id));
 
-  // 外层内边距 (8px) + 行内边距 (20px) + 头像及间距 (38px) + 身份列后间距 (8px) + 浏览器按钮 (28px) = 102px 固定骨架
+  // 外层内边距 (8px) + 行内边距 (20px) + 常驻勾选框及间距 (24px) + 头像及间距 (38px) + 身份列后间距 (8px) + 浏览器按钮 (28px) = 126px 固定骨架
   const GAP = 8;
   const minIdentity = containerWidth < 560 ? 180 : 248;
-  const fixedChrome = 102 + minIdentity;
+  const fixedChrome = 126 + minIdentity;
 
   const totalWidth = () => {
     let sum = fixedChrome;

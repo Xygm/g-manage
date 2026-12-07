@@ -150,6 +150,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("POST /api/share/export", a.exportShare)
 	mux.HandleFunc("POST /api/share/preview", a.previewShare)
 	mux.HandleFunc("POST /api/share/import", a.importShare)
+	mux.HandleFunc("POST /api/accounts/export-rt", a.exportRT)
 	mux.HandleFunc("PUT /api/accounts/{id}", a.updateAccount)
 	mux.HandleFunc("DELETE /api/accounts/{id}", a.deleteAccount)
 	mux.HandleFunc("PUT /api/accounts/{id}/tags", a.updateTags)
@@ -497,15 +498,14 @@ func (a *App) launchFor(acc Account, url string) (warning string, err error) {
 		log.Printf("把 %s 的密码存进浏览器失败：%v", acc.Email, err)
 		warning = "密码没能存进浏览器：" + err.Error()
 	}
-	var windowName, themeRGB string
+	var windowName string
 	if acc.ChromeProfile == "" {
 		windowName = buildBrowserWindowName(acc)
-		themeRGB = browserThemeRGBArg(acc.Email)
 		if err := stampBrowserIdentity(a.profilePath(acc), acc); err != nil {
 			log.Printf("写入 %s 的浏览器身份签失败：%v", acc.Email, err)
 		}
 	}
-	if err := launchChrome(chrome, a.profilePath(acc), acc.ChromeProfile, proxyFor(acc, st), windowName, themeRGB, url); err != nil {
+	if err := launchChrome(chrome, a.profilePath(acc), acc.ChromeProfile, proxyFor(acc, st), windowName, url); err != nil {
 		return "", errors.New("启动 Chrome 失败：" + err.Error())
 	}
 	return warning, nil

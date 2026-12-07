@@ -83,7 +83,7 @@ func (b backupAccount) account() Account {
 
 // exportBackup 把全部账号和设置写到 数据目录/backups 下的一个 JSON 文件，并在文件管理器里打开这个文件夹。
 func (a *App) exportBackup(w http.ResponseWriter, r *http.Request) {
-	if !a.vaultUnlocked(time.Now()) {
+	if !a.vaultUnlocked() {
 		writeErr(w, ErrVaultLocked)
 		return
 	}

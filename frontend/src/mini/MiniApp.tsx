@@ -5,7 +5,7 @@ import { api, ApiError } from "../lib/api";
 import {
   appealAccount, app, canIdeSandbox, canSwitch, canWslSandbox, checkAccountService, CLIENTS, clientRestartsOnSwitch, copyPlain, copyTotp,
   isNextCandidate, isUnlocked, loadAll, loadClients, openIdeSandbox, openTarget, openWslSandbox, reloadAccounts, switchClient, switchNext,
-  unlock, visibleAccounts,
+  syncVaultQuiet, unlock, visibleAccounts,
 } from "../lib/app";
 import { effectiveTier, fmtCountdown, fmtTime, fromNow, fuzzyScore, humanQuotaError, isUltraTier, pct, poolRemaining, shortGroupName, tierLabel, windowLabel } from "../lib/format";
 import { accountNeedsAuth, comparer, healthLabel, healthOf } from "../lib/health";
@@ -64,6 +64,7 @@ export function MiniApp() {
     api.uiPrefs().then(setPrefs).catch(() => {});
     window.gamMini = {
       onShow() {
+        void syncVaultQuiet();
         reloadAccounts().then(() => refreshActive(false));
         setTimeout(() => input.current?.focus(), 30);
       },
@@ -105,12 +106,16 @@ export function MiniApp() {
   };
 
   const copyMiniPassword = async (a: Account): Promise<boolean> => {
-    if (!isUnlocked()) {
+    if (!isUnlocked() && !(await syncVaultQuiet())) {
       setUnlockTargetId(a.id);
       return false;
     }
     try {
       const r = await api.revealPassword(a.id);
+      if (!r.password) {
+        toast.err("这个账号没有保存密码");
+        return false;
+      }
       await copyText(r.password);
       toast.ok("密码已复制");
       return true;

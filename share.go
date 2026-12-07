@@ -394,7 +394,7 @@ func (a *App) exportShare(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		if hasSecretPwd && !a.vaultUnlocked(time.Now()) {
+		if hasSecretPwd && !a.vaultUnlocked() {
 			writeErr(w, ErrVaultLocked)
 			return
 		}
@@ -908,5 +908,69 @@ func (a *App) importShare(w http.ResponseWriter, r *http.Request) {
 		"updated":   updated,
 		"unchanged": unchanged,
 		"failed":    failed,
+	})
+}
+
+type exportRTReq struct {
+	IDs []int64 `json:"ids"`
+}
+
+// exportRT 将所选账号按「邮箱----密码----2FA密钥----RefreshToken」逐行拼好返回前端写入剪贴板（不生成本地文件）。
+func (a *App) exportRT(w http.ResponseWriter, r *http.Request) {
+	var req exportRTReq
+	if err := readJSON(w, r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if len(req.IDs) == 0 {
+		writeErr(w, errors.New("请先在列表勾选要复制的账号"))
+		return
+	}
+
+	all, err := a.store.ListAccounts()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	byID := make(map[int64]Account, len(all))
+	for _, acc := range all {
+		byID[acc.ID] = acc
+	}
+
+	seen := make(map[int64]bool, len(req.IDs))
+	picked := make([]Account, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		if acc, ok := byID[id]; ok {
+			seen[id] = true
+			picked = append(picked, acc)
+		}
+	}
+	if len(picked) == 0 {
+		writeErr(w, errors.New("请先在列表勾选至少 1 个有效账号"))
+		return
+	}
+
+	needVault := false
+	for _, acc := range picked {
+		if acc.Password != "" || acc.TotpSecret != "" {
+			needVault = true
+			break
+		}
+	}
+	if needVault && !a.vaultUnlocked() {
+		writeErr(w, ErrVaultLocked)
+		return
+	}
+
+	lines := make([]string, 0, len(picked))
+	for _, acc := range picked {
+		lines = append(lines, fmt.Sprintf("%s----%s----%s----%s", acc.Email, acc.Password, acc.TotpSecret, acc.RefreshToken))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":   len(picked),
+		"content": strings.Join(lines, "\n"),
 	})
 }

@@ -1,7 +1,7 @@
 package main
 
-// 查看账号密码前要先输入 Windows 登录密码；验证通过后 5 分钟内可查看。
-// 2FA 验证码不需要验证，直接显示。
+// 查看账号密码或原始 2FA 密钥前要先输入电脑登录密码；验证通过后在本次程序运行期间保持解锁（退出重开后需重新验证）。
+// 6 位动态 2FA 验证码不需要验证，直接显示。
 
 import (
 	"errors"
@@ -14,7 +14,6 @@ import (
 )
 
 const (
-	vaultUnlockFor   = 5 * time.Minute
 	vaultMaxFailures = 5
 	vaultBlockFor    = 5 * time.Minute
 )
@@ -26,15 +25,15 @@ var (
 )
 
 type vaultState struct {
-	unlockedUntil time.Time
-	failures      int
-	blockedUntil  time.Time
+	unlocked     bool
+	failures     int
+	blockedUntil time.Time
 }
 
-func (a *App) vaultUnlocked(now time.Time) bool {
+func (a *App) vaultUnlocked() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return now.Before(a.vault.unlockedUntil)
+	return a.vault.unlocked
 }
 
 func osUserName() string {
@@ -49,14 +48,7 @@ func osUserName() string {
 }
 
 func (a *App) vaultStatus(w http.ResponseWriter, r *http.Request) {
-	a.mu.Lock()
-	until := a.vault.unlockedUntil
-	a.mu.Unlock()
-	var ts int64
-	if time.Now().Before(until) {
-		ts = until.Unix()
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"unlocked_until": ts, "user": osUserName()})
+	writeJSON(w, http.StatusOK, map[string]any{"unlocked": a.vaultUnlocked(), "user": osUserName()})
 }
 
 func (a *App) vaultUnlock(w http.ResponseWriter, r *http.Request) {
@@ -86,8 +78,8 @@ func (a *App) vaultUnlock(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err == nil:
 		a.vault.failures = 0
-		a.vault.unlockedUntil = now.Add(vaultUnlockFor)
-		writeJSON(w, http.StatusOK, map[string]int64{"unlocked_until": a.vault.unlockedUntil.Unix()})
+		a.vault.unlocked = true
+		writeJSON(w, http.StatusOK, map[string]bool{"unlocked": true})
 	case errors.Is(err, ErrBadOSPassword):
 		a.vault.failures++
 		if a.vault.failures >= vaultMaxFailures {
@@ -104,13 +96,13 @@ func (a *App) vaultUnlock(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) vaultLock(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
-	a.vault.unlockedUntil = time.Time{}
+	a.vault.unlocked = false
 	a.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *App) revealPassword(w http.ResponseWriter, r *http.Request) {
-	if !a.vaultUnlocked(time.Now()) {
+	if !a.vaultUnlocked() {
 		writeErr(w, ErrVaultLocked)
 		return
 	}
@@ -124,14 +116,18 @@ func (a *App) revealPassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	if acc.Password == "" {
-		writeErr(w, errors.New("这个账号没有保存密码"))
+	if acc.Password == "" && acc.TotpSecret == "" {
+		writeErr(w, errors.New("这个账号没有保存密码或 2FA 密钥"))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"password": acc.Password, "previous_password": acc.PreviousPassword})
+	writeJSON(w, http.StatusOK, map[string]string{
+		"password":          acc.Password,
+		"previous_password": acc.PreviousPassword,
+		"totp_secret":       acc.TotpSecret,
+	})
 }
 
-// totpCodes 返回所有存了 2FA 密钥的账号当前的验证码；密钥本身不出后端。
+// totpCodes 返回所有存了 2FA 密钥的账号当前的动态验证码（免解锁；原始密钥须解锁后经 reveal-password 读取）。
 func (a *App) totpCodes(w http.ResponseWriter, r *http.Request) {
 	accs, err := a.store.ListAccounts()
 	if err != nil {

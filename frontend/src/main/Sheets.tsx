@@ -3,7 +3,7 @@ import { Check, ChevronDown, Copy, Download, FileUp, Fingerprint, Share2, Sparkl
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type Dispatch, type DragEvent, type SetStateAction } from "react";
 import { ApiError, api } from "../lib/api";
 import {
-  app, canIdeSandbox, canSwitch, cleanIdleSandboxCache, CLIENTS, copyPlain, exportBackup, importAccounts, reloadAccounts, restoreBackup, saveAccount, saveSettings, unlock,
+  activeCheckedIds, app, canIdeSandbox, canSwitch, cleanIdleSandboxCache, CLIENTS, copyPlain, exportBackup, importAccounts, openShareExport, reloadAccounts, restoreBackup, saveAccount, saveSettings, unlock, visibleAccounts,
 } from "../lib/app";
 import { parseImportText, parseSmartLine } from "../lib/lineparse";
 import { decodeQrImage, imageFileFromTransfer, secretFromQrText, transferHasFiles } from "../lib/qr";
@@ -937,7 +937,7 @@ export function ImportSheet() {
 
 function BackupControls() {
   const canUnlock = useStore(app, (s) => s.app?.capabilities.os_unlock ?? true);
-  const unlocked = useStore(app, (s) => s.vaultUntil > Date.now() / 1000);
+  const unlocked = useStore(app, (s) => s.vaultUnlocked);
   const osUser = useStore(app, (s) => s.osUser);
   const [asking, setAsking] = useState(false);
   const [pw, setPw] = useState("");
@@ -994,7 +994,15 @@ function BackupControls() {
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
-        <Button size="sm" variant="secondary" icon={Share2} onClick={() => app.set({ sheet: { kind: "share_export" } })}>
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={Share2}
+          onClick={() => {
+            const checked = activeCheckedIds();
+            openShareExport(checked.length ? checked : visibleAccounts(app.get()).map((a) => a.id));
+          }}
+        >
           导出跨机分享包…
         </Button>
         <Button size="sm" variant="secondary" icon={FileUp} onClick={() => app.set({ sheet: { kind: "share_import" } })}>

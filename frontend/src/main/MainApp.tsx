@@ -21,7 +21,7 @@ import { BatchBar } from "./BatchBar";
 import { Inspector } from "./Inspector";
 import { Palette } from "./Palette";
 import { AccountSheet, BulkImportSheet, ImportSheet, SettingsSheet } from "./Sheets";
-import { ShareExportSheet, ShareImportSheet } from "./ShareSheets";
+import { RtUnlockSheet, ShareExportSheet, ShareImportSheet } from "./ShareSheets";
 import { ChromeBanner } from "./ChromeBanner";
 
 function isShareFile(f: File): boolean {
@@ -148,12 +148,12 @@ export function MainApp() {
         return;
       }
       if (typing()) return;
-      if (e.key === "Escape" && (s.multiMode || s.checkedIds.length > 0)) {
+      if (e.key === "Escape" && s.checkedIds.length > 0) {
         e.preventDefault();
         clearMultiSelection();
         return;
       }
-      if (mod && e.key.toLowerCase() === "a" && (s.multiMode || s.checkedIds.length > 0)) {
+      if (mod && e.key.toLowerCase() === "a") {
         e.preventDefault();
         selectAllDisplayed();
         return;
@@ -233,6 +233,7 @@ export function MainApp() {
       <BulkImportSheet />
       <ShareExportSheet />
       <ShareImportSheet />
+      <RtUnlockSheet />
       <AnimatePresence>
         {droppingShare && (
           <motion.div

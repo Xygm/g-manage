@@ -13,7 +13,15 @@ import type {
   ShareConflictMode, ShareExportRequest,
 } from "./types";
 
-export type UnlockThen = "reveal" | "copy" | "pwchange" | "pwresume";
+export type UnlockThen = "reveal" | "reveal_totp" | "copy" | "pwchange" | "pwresume";
+
+export interface RevealedCreds {
+  password: string;
+  previous: string;
+  totpSecret: string;
+  showPassword?: boolean;
+  showTotp?: boolean;
+}
 
 export interface AppState {
   accounts: Account[];
@@ -24,9 +32,9 @@ export interface AppState {
   dataDir: string;
   defaultUserData: string;
   app: AppInfo | null;
-  vaultUntil: number;
+  vaultUnlocked: boolean;
   osUser: string;
-  revealed: Record<number, { password: string; previous: string }>;
+  revealed: Record<number, RevealedCreds>;
   totp: { codes: Record<string, string>; errors: Record<string, string>; periodEnd: number; period: number };
   filter: Filter;
   scope: Scope;
@@ -61,7 +69,8 @@ export interface AppState {
     | { kind: "import" }
     | { kind: "bulk" }
     | { kind: "share_export"; initialIds?: number[] }
-    | { kind: "share_import"; initialFile?: File };
+    | { kind: "share_import"; initialFile?: File }
+    | { kind: "rt_unlock"; ids: number[] };
   palette: boolean;
   bannerDismissed: boolean;
 }
@@ -83,7 +92,7 @@ export const app = createStore<AppState>({
   dataDir: "",
   defaultUserData: "",
   app: null,
-  vaultUntil: 0,
+  vaultUnlocked: false,
   osUser: "",
   revealed: {},
   totp: { codes: {}, errors: {}, periodEnd: 0, period: 30 },
@@ -308,7 +317,7 @@ export async function loadAll() {
       accounts,
       loaded: true,
       loadError: "",
-      vaultUntil: vault.unlocked_until,
+      vaultUnlocked: vault.unlocked,
       osUser: vault.user || info.os_user,
     };
     if (uiPrefs && (uiPrefs.list_mode === "auto" || uiPrefs.list_mode === "custom")) {
@@ -320,7 +329,6 @@ export async function loadAll() {
       saveLocalListView(lv);
     }
     app.set(patch);
-    scheduleVault();
     if (info.capabilities.switch_clients) loadClients();
     loadTotp();
     startBackgroundSync();
@@ -333,6 +341,9 @@ let syncTimer: ReturnType<typeof setInterval> | undefined;
 /** 内核会按设置定时刷新额度：界面每分钟静默拉一次账号列表，让后台刷新的结果自己显示出来。 */
 function startBackgroundSync() {
   if (syncTimer) return;
+  window.addEventListener("focus", () => {
+    void syncVaultQuiet();
+  });
   syncTimer = setInterval(() => {
     if (document.visibilityState === "visible") reloadAccountsQuiet();
   }, 60_000);
@@ -413,23 +424,25 @@ export async function loadTotp() {
 
 /* ───────── 解锁 ───────── */
 
-let vaultTimer: ReturnType<typeof setTimeout> | undefined;
-function scheduleVault() {
-  clearTimeout(vaultTimer);
-  const left = app.get().vaultUntil - now();
-  if (left > 0) vaultTimer = setTimeout(() => setVault(0), left * 1000);
+function setVault(unlocked: boolean) {
+  app.set(unlocked ? { vaultUnlocked: true } : { vaultUnlocked: false, revealed: {} });
 }
 
-function setVault(until: number) {
-  app.set(until > now() ? { vaultUntil: until } : { vaultUntil: 0, revealed: {} });
-  scheduleVault();
-}
+export const isUnlocked = () => app.get().vaultUnlocked;
 
-export const isUnlocked = () => app.get().vaultUntil > now();
+export async function syncVaultQuiet(): Promise<boolean> {
+  try {
+    const v = await api.vault();
+    setVault(v.unlocked);
+    return v.unlocked;
+  } catch {
+    return app.get().vaultUnlocked;
+  }
+}
 
 export async function unlock(password: string): Promise<void> {
   const r = await api.unlock(password);
-  setVault(r.unlocked_until);
+  setVault(r.unlocked);
   const req = app.get().unlockFor;
   app.set({ unlockFor: null });
   if (req) {
@@ -440,12 +453,13 @@ export async function unlock(password: string): Promise<void> {
 
 export function lockVault() {
   api.lock().catch(() => {});
-  setVault(0);
-  toast.info("已锁上，再看密码要重新验证");
+  setVault(false);
+  toast.info("已锁上，再看密码或密钥要重新验证");
 }
 
 function runAfterUnlock(a: Account, then: UnlockThen) {
   if (then === "reveal") reveal(a);
+  else if (then === "reveal_totp") revealTotpSecret(a);
   else if (then === "copy") copyPassword(a);
   else if (then === "pwresume") startPasswordChange(a, false);
   else startPasswordChange(a, true);
@@ -457,7 +471,7 @@ function needUnlock(a: Account, then: UnlockThen) {
 }
 
 async function withVault<T>(a: Account, then: UnlockThen, fn: () => Promise<T>): Promise<T | undefined> {
-  if (!isUnlocked()) {
+  if (!isUnlocked() && !(await syncVaultQuiet())) {
     needUnlock(a, then);
     return undefined;
   }
@@ -465,7 +479,7 @@ async function withVault<T>(a: Account, then: UnlockThen, fn: () => Promise<T>):
     return await fn();
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) {
-      setVault(0);
+      setVault(false);
       needUnlock(a, then);
       return undefined;
     }
@@ -473,19 +487,49 @@ async function withVault<T>(a: Account, then: UnlockThen, fn: () => Promise<T>):
   }
 }
 
+async function fetchCreds(id: number): Promise<RevealedCreds> {
+  const cur = app.get().revealed[id];
+  if (cur) return cur;
+  const r = await api.revealPassword(id);
+  return { password: r.password, previous: r.previous_password, totpSecret: r.totp_secret };
+}
+
 export async function reveal(a: Account) {
-  if (app.get().revealed[a.id]) {
+  if (app.get().revealed[a.id]?.showPassword) {
     app.set((s) => {
-      const r = { ...s.revealed };
-      delete r[a.id];
-      return { revealed: r };
+      const cur = s.revealed[a.id];
+      if (!cur) return {};
+      return { revealed: { ...s.revealed, [a.id]: { ...cur, showPassword: false } } };
     });
     return;
   }
   try {
     await withVault(a, "reveal", async () => {
-      const r = await api.revealPassword(a.id);
-      app.set((s) => ({ revealed: { ...s.revealed, [a.id]: { password: r.password, previous: r.previous_password } } }));
+      const creds = await fetchCreds(a.id);
+      app.set((s) => ({
+        revealed: { ...s.revealed, [a.id]: { ...(s.revealed[a.id] ?? creds), showPassword: true } },
+      }));
+    });
+  } catch (e) {
+    toast.err(errText(e));
+  }
+}
+
+export async function revealTotpSecret(a: Account) {
+  if (app.get().revealed[a.id]?.showTotp) {
+    app.set((s) => {
+      const cur = s.revealed[a.id];
+      if (!cur) return {};
+      return { revealed: { ...s.revealed, [a.id]: { ...cur, showTotp: false } } };
+    });
+    return;
+  }
+  try {
+    await withVault(a, "reveal_totp", async () => {
+      const creds = await fetchCreds(a.id);
+      app.set((s) => ({
+        revealed: { ...s.revealed, [a.id]: { ...(s.revealed[a.id] ?? creds), showTotp: true } },
+      }));
     });
   } catch (e) {
     toast.err(errText(e));
@@ -495,8 +539,12 @@ export async function reveal(a: Account) {
 export async function copyPassword(a: Account): Promise<boolean> {
   try {
     const done = await withVault(a, "copy", async () => {
-      const pw = app.get().revealed[a.id]?.password ?? (await api.revealPassword(a.id)).password;
-      await copyText(pw);
+      const creds = await fetchCreds(a.id);
+      if (!creds.password) {
+        toast.err("这个账号没有保存密码");
+        return false;
+      }
+      await copyText(creds.password);
       toast.ok("密码已复制");
       return true;
     });
@@ -826,7 +874,13 @@ function commitDelete(id: number, keepalive = false) {
   pendingDeletes.delete(id);
   return api
     .deleteAccount(id, keepalive)
-    .then(() => app.set((s) => ({ accounts: s.accounts.filter((a) => a.id !== id), hidden: s.hidden.filter((x) => x !== id) })))
+    .then(() =>
+      app.set((s) => ({
+        accounts: s.accounts.filter((a) => a.id !== id),
+        hidden: s.hidden.filter((x) => x !== id),
+        checkedIds: s.checkedIds.filter((x) => x !== id),
+      })),
+    )
     .catch((e) => {
       app.set((s) => ({ hidden: s.hidden.filter((x) => x !== id) }));
       toast.err(`没删掉：${errText(e)}`);
@@ -973,7 +1027,7 @@ export async function exportBackup() {
   try {
     return await api.exportBackup();
   } catch (e) {
-    if (e instanceof ApiError && e.status === 401) setVault(0);
+    if (e instanceof ApiError && e.status === 401) setVault(false);
     throw e;
   }
 }
@@ -991,7 +1045,7 @@ export async function exportSharePackage(req: ShareExportRequest) {
   try {
     return await api.exportShare(req);
   } catch (e) {
-    if (e instanceof ApiError && e.status === 401) setVault(0);
+    if (e instanceof ApiError && e.status === 401) setVault(false);
     throw e;
   }
 }
@@ -1004,6 +1058,65 @@ export async function importSharePackage(raw: string, opts: { passphrase?: strin
   return r;
 }
 
+/** 按当前列表展示顺序整理有效已勾选账号 ID（被筛选暂时隐藏的已勾选项附在末尾，已删除项自动剔除）。 */
+export function activeCheckedIds(s: AppState = app.get()): number[] {
+  if (!s.checkedIds.length) return [];
+  const visSet = new Set(visibleAccounts(s).map((a) => a.id));
+  const pickedSet = new Set(s.checkedIds.filter((id) => visSet.has(id)));
+  if (!pickedSet.size) return [];
+  const ordered: number[] = [];
+  const emitted = new Set<number>();
+  for (const r of displayRows(s)) {
+    if (pickedSet.has(r.a.id) && !emitted.has(r.a.id)) {
+      emitted.add(r.a.id);
+      ordered.push(r.a.id);
+    }
+  }
+  for (const id of s.checkedIds) {
+    if (pickedSet.has(id) && !emitted.has(id)) {
+      emitted.add(id);
+      ordered.push(id);
+    }
+  }
+  return ordered;
+}
+
+export function openShareExport(explicitIds?: number[]) {
+  const ids = explicitIds ?? activeCheckedIds();
+  if (!ids.length) {
+    toast.info("请先在列表左侧勾选要导出的账号");
+    return;
+  }
+  app.set({ sheet: { kind: "share_export", initialIds: ids } });
+}
+
+export async function runExportRtJson(explicitIds?: number[]) {
+  const ids = explicitIds ?? activeCheckedIds();
+  if (!ids.length) {
+    toast.info("请先在列表左侧勾选要复制的账号");
+    return;
+  }
+  const s = app.get();
+  const idSet = new Set(ids);
+  const needSecret = s.accounts.some((a) => idSet.has(a.id) && (a.has_password || a.has_totp));
+  const canUnlock = s.app?.capabilities.os_unlock ?? true;
+  if (needSecret && canUnlock && !isUnlocked() && !(await syncVaultQuiet())) {
+    app.set({ sheet: { kind: "rt_unlock", ids } });
+    return;
+  }
+  try {
+    const r = await api.exportRt(ids);
+    await copyText(r.content);
+    toast.ok(r.count === 1 ? "已复制该号的 RTjson" : `已复制 ${r.count} 个号的 RTjson`);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) {
+      setVault(false);
+      app.set({ sheet: { kind: "rt_unlock", ids } });
+      return;
+    }
+    toast.err(errText(e));
+  }
+}
 /** 给定任意车头或本地子号 ID，返回该家庭组在本库内的完整整车账号 ID 列表（车头 + 所有在库子号）。 */
 export function familyGroupIdsOf(s: AppState, accountId: number): number[] {
   const topo = familyTopology(s);
@@ -1090,16 +1203,6 @@ export async function cleanIdleSandboxCache() {
 
 /* ───────── 列表多选与批量操作 ───────── */
 
-export function toggleMultiMode() {
-  const s = app.get();
-  if (s.multiMode || s.checkedIds.length > 0) {
-    app.set({ multiMode: false, checkedIds: [], anchorId: 0 });
-  } else {
-    const init = s.selectedId ? [s.selectedId] : [];
-    app.set({ multiMode: true, checkedIds: init, anchorId: s.selectedId });
-  }
-}
-
 export function clearMultiSelection() {
   app.set({ multiMode: false, checkedIds: [], anchorId: 0 });
 }
@@ -1107,24 +1210,38 @@ export function clearMultiSelection() {
 export function selectAllDisplayed() {
   const s = app.get();
   const ids = displayRows(s).map((r) => r.a.id);
-  const allOn = ids.length > 0 && ids.every((id) => s.checkedIds.includes(id));
-  app.set({
-    multiMode: true,
-    checkedIds: allOn ? [] : ids,
-  });
+  if (!ids.length) return;
+  const allOn = ids.every((id) => s.checkedIds.includes(id));
+  if (allOn) {
+    const drop = new Set(ids);
+    app.set({ multiMode: false, checkedIds: s.checkedIds.filter((id) => !drop.has(id)) });
+  } else {
+    app.set({ multiMode: false, checkedIds: [...new Set([...s.checkedIds, ...ids])] });
+  }
 }
 
-export function toggleCheckedId(id: number) {
-  app.set((s) => {
-    const has = s.checkedIds.includes(id);
-    const next = has ? s.checkedIds.filter((x) => x !== id) : [...s.checkedIds, id];
-    return {
-      multiMode: s.multiMode || next.length > 0,
-      checkedIds: next,
-      anchorId: id,
-      selectedId: id,
-      unlockFor: null,
-    };
+export function toggleCheckedId(id: number, shift = false) {
+  const s = app.get();
+  if (shift && s.anchorId) {
+    const rows = displayRows(s);
+    const i1 = rows.findIndex((r) => r.a.id === s.anchorId);
+    const i2 = rows.findIndex((r) => r.a.id === id);
+    if (i1 >= 0 && i2 >= 0) {
+      const [lo, hi] = i1 <= i2 ? [i1, i2] : [i2, i1];
+      const rangeIds = rows.slice(lo, hi + 1).map((r) => r.a.id);
+      const merged = [...new Set([...s.checkedIds, ...rangeIds])];
+      app.set({ multiMode: false, checkedIds: merged, anchorId: id, selectedId: s.selectedId || id, unlockFor: null });
+      return;
+    }
+  }
+  const has = s.checkedIds.includes(id);
+  const next = has ? s.checkedIds.filter((x) => x !== id) : [...s.checkedIds, id];
+  app.set({
+    multiMode: false,
+    checkedIds: next,
+    anchorId: id,
+    selectedId: s.selectedId || id,
+    unlockFor: null,
   });
 }
 
@@ -1138,24 +1255,15 @@ export function handleListRowClick(id: number, mod: boolean, shift: boolean) {
     if (i1 >= 0 && i2 >= 0) {
       const [lo, hi] = i1 <= i2 ? [i1, i2] : [i2, i1];
       const rangeIds = rows.slice(lo, hi + 1).map((r) => r.a.id);
-      const merged = mod ? [...new Set([...s.checkedIds, ...rangeIds])] : rangeIds;
-      app.set({ multiMode: true, checkedIds: merged, selectedId: id, unlockFor: null });
+      const merged = mod ? [...new Set([...s.checkedIds, ...rangeIds])] : [...new Set([...s.checkedIds, ...rangeIds])];
+      app.set({ multiMode: false, checkedIds: merged, anchorId: id, selectedId: id, unlockFor: null });
       return;
     }
   }
   if (mod) {
-    const seed = !s.multiMode && s.checkedIds.length === 0 && s.selectedId && s.selectedId !== id ? [s.selectedId] : s.checkedIds;
-    const has = seed.includes(id);
-    const next = has ? seed.filter((x) => x !== id) : [...seed, id];
-    app.set({ multiMode: next.length > 0, checkedIds: next, anchorId: id, selectedId: id, unlockFor: null });
-    return;
-  }
-  if (s.multiMode) {
-    toggleCheckedId(id);
-    return;
-  }
-  if (s.checkedIds.length > 0) {
-    app.set({ checkedIds: [], anchorId: id, selectedId: id, unlockFor: null });
+    const has = s.checkedIds.includes(id);
+    const next = has ? s.checkedIds.filter((x) => x !== id) : [...s.checkedIds, id];
+    app.set({ multiMode: false, checkedIds: next, anchorId: id, selectedId: id, unlockFor: null });
     return;
   }
   select(id);

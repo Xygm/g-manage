@@ -1,9 +1,9 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Check, Crown, Globe, Plus, RefreshCw, Share2, Tag, Trash2, X } from "lucide-react";
+import { Check, Copy, Crown, Globe, Plus, RefreshCw, Share2, Tag, Trash2, X } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import {
-  app, batchModifyProxy, batchModifyTags, batchRefreshSelectedPerks, batchRefreshSelectedQuota, batchRemoveAccounts,
-  clearMultiSelection, displayRows, selectAllDisplayed, visibleAccounts,
+  activeCheckedIds, app, batchModifyProxy, batchModifyTags, batchRefreshSelectedPerks, batchRefreshSelectedQuota, batchRemoveAccounts,
+  clearMultiSelection, displayRows, openShareExport, runExportRtJson, selectAllDisplayed, visibleAccounts,
 } from "../lib/app";
 import { fade, spring } from "../lib/motion";
 import { shallowEqual, useStore } from "../lib/store";
@@ -14,8 +14,7 @@ import { TextInput } from "../ui/form";
 import { ConfirmPop, Popover } from "../ui/overlay";
 
 export function BatchBar() {
-  const checkedIds = useStore(app, (s) => s.checkedIds, shallowEqual);
-  const multiMode = useStore(app, (s) => s.multiMode);
+  const checkedIds = useStore(app, activeCheckedIds, shallowEqual);
   const rows = useStore(app, displayRows);
   const allAccounts = useStore(app, visibleAccounts);
   const tagColors = useStore(app, (s) => s.settings?.tag_colors);
@@ -36,8 +35,8 @@ export function BatchBar() {
   const proxyBtnRef = useRef<HTMLButtonElement>(null);
   const delBtnRef = useRef<HTMLButtonElement>(null);
 
-  const open = multiMode || checkedIds.length > 0;
   const count = checkedIds.length;
+  const open = count > 0;
   const allDisplayedSelected = rows.length > 0 && rows.every((r) => checkedIds.includes(r.a.id));
 
   const selectedAccounts = useMemo(() => {
@@ -182,9 +181,19 @@ export function BatchBar() {
               variant="ghost"
               icon={Share2}
               disabled={!count}
-              onClick={() => app.set({ sheet: { kind: "share_export", initialIds: [...checkedIds] } })}
+              onClick={() => openShareExport([...checkedIds])}
             >
               导出分享
+            </Button>
+
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={Copy}
+              disabled={!count}
+              onClick={() => void runExportRtJson([...checkedIds])}
+            >
+              复制RTjson
             </Button>
 
             <Button
@@ -200,8 +209,8 @@ export function BatchBar() {
 
             <div className="mx-0.5 h-4 w-px shrink-0 bg-line-strong" />
 
-            <Tooltip label="退出多选" kbd="Esc">
-              <IconButton icon={X} label="退出多选" size="sm" tip={false} onClick={clearMultiSelection} />
+            <Tooltip label="清空已勾选" kbd="Esc">
+              <IconButton icon={X} label="清空已勾选" size="sm" tip={false} onClick={clearMultiSelection} />
             </Tooltip>
           </motion.div>
         )}

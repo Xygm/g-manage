@@ -1,9 +1,8 @@
 import { AnimatePresence, motion } from "motion/react";
-import { ChevronDown, Command, Crown, Download, FileUp, ListPlus, LockOpen, Plus, RefreshCw, Settings2, Share2 } from "lucide-react";
+import { ChevronDown, Command, Copy, Crown, Download, FileUp, ListPlus, LockOpen, Plus, RefreshCw, Settings2, Share2 } from "lucide-react";
 import { forwardRef, useRef, useState } from "react";
-import { app, lockVault, refreshAll, refreshPerksAll, visibleAccounts } from "../lib/app";
+import { activeCheckedIds, app, lockVault, openShareExport, refreshAll, refreshPerksAll, runExportRtJson, visibleAccounts } from "../lib/app";
 import { isNativeMac, modLabel } from "../lib/bridge";
-import { useNow } from "../lib/hooks";
 import { useStore } from "../lib/store";
 import { fade, spring } from "../lib/motion";
 import { Button, IconButton, Tooltip, cx } from "../ui/button";
@@ -13,6 +12,7 @@ export const Header = forwardRef<HTMLElement>(function Header(_, ref) {
   const refreshing = useStore(app, (s) => s.refreshingAll);
   const syncingPerks = useStore(app, (s) => s.syncingAllPerks);
   const hasAccounts = useStore(app, (s) => visibleAccounts(s).length > 0);
+  const checkedCount = useStore(app, (s) => activeCheckedIds(s).length);
   const hasAuthed = useStore(app, (s) => s.accounts.some((a) => a.has_token));
   const hasSyncable = useStore(app, (s) => s.accounts.some((a) => !a.chrome_profile));
   const [transferOpen, setTransferOpen] = useState(false);
@@ -67,8 +67,16 @@ export const Header = forwardRef<HTMLElement>(function Header(_, ref) {
             {
               icon: Share2,
               label: "导出跨机分享包…",
+              hint: checkedCount > 0 ? `已选 ${checkedCount} 个` : "先勾选",
               disabled: !hasAccounts,
-              onSelect: () => app.set({ sheet: { kind: "share_export" } }),
+              onSelect: () => openShareExport(),
+            },
+            {
+              icon: Copy,
+              label: "复制RTjson",
+              hint: checkedCount > 0 ? `已选 ${checkedCount} 个` : "先勾选",
+              disabled: !hasAccounts,
+              onSelect: () => void runExportRtJson(),
             },
             {
               icon: FileUp,
@@ -100,15 +108,12 @@ export const Header = forwardRef<HTMLElement>(function Header(_, ref) {
   );
 });
 
-/** 解锁期间才出现：显示剩余时间，点一下立即锁上。 */
+/** 解锁期间才出现：点一下立即锁上。 */
 function VaultPill() {
-  const until = useStore(app, (s) => s.vaultUntil);
-  const now = useNow(1000);
-  const left = Math.max(0, Math.ceil(until - now / 1000));
-  const text = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+  const unlocked = useStore(app, (s) => s.vaultUnlocked);
   return (
     <AnimatePresence initial={false}>
-      {left > 0 && (
+      {unlocked && (
         <motion.span
           key="vault"
           initial={{ opacity: 0, width: 0 }}
@@ -116,14 +121,14 @@ function VaultPill() {
           exit={{ opacity: 0, width: 0, transition: { width: spring.snap, opacity: fade.out } }}
           className="overflow-hidden"
         >
-          <Tooltip label="密码查看已解锁，点一下立即锁上">
+          <Tooltip label="凭据查看已解锁（退出程序自动上锁），点一下立即锁上">
             <button
               type="button"
               onClick={lockVault}
               className="ml-0.5 inline-flex h-[22px] items-center gap-1 whitespace-nowrap rounded-full bg-ok-soft pl-1.5 pr-2 text-xs font-medium text-ok transition-colors duration-[120ms] hover:brightness-95"
             >
               <LockOpen size={12} strokeWidth={2.2} />
-              <span className="tnum">已解锁 {text}</span>
+              <span>已解锁</span>
             </button>
           </Tooltip>
         </motion.span>

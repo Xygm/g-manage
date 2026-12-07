@@ -40,7 +40,7 @@ export async function copyText(text: string): Promise<void> {
     await navigator.clipboard.writeText(text);
     return;
   } catch {
-    if (post(`clip:${text}`)) return;
+    if (isNativeMac && post(`clip:${text}`)) return;
   }
   const ta = document.createElement("textarea");
   ta.value = text;

@@ -2,8 +2,8 @@ import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import { AlertTriangle, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Download, Globe, Plus, SearchX, Sparkles } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  app, clientsOf, CLIENTS, copyTotp, displayRows, familyTopology, handleListRowClick, jumpToAccount, openTarget, select,
-  toggleCheckedId, toggleCollapseFamily, toggleSortBy, visibleAccounts, type DisplayRow,
+  activeCheckedIds, app, clientsOf, CLIENTS, copyTotp, displayRows, familyTopology, handleListRowClick, jumpToAccount, openTarget, select,
+  selectAllDisplayed, toggleCheckedId, toggleCollapseFamily, toggleSortBy, visibleAccounts, type DisplayRow,
 } from "../lib/app";
 import { resolveColumns, type ColSpec, type ResolvedLayout } from "../lib/columns";
 import { billingAlertOf, familyAlertOf, healthLabel, healthOf, openFamilySeatsOf, type Health, type LinkedManager, type Sort } from "../lib/health";
@@ -34,7 +34,7 @@ export function AccountList() {
   const sort = useStore(app, (s) => s.sort);
   const sortDesc = useStore(app, (s) => s.sortDesc);
   const listView = useStore(app, (s) => s.listView);
-  const batchOpen = useStore(app, (s) => s.multiMode || s.checkedIds.length > 0);
+  const batchOpen = useStore(app, (s) => activeCheckedIds(s).length > 0);
   const scroller = useRef<HTMLDivElement>(null);
   const [range, setRange] = useState({ top: 0, height: 900, width: 860 });
 
@@ -107,7 +107,7 @@ export function AccountList() {
 
   return (
     <div ref={scroller} role="listbox" aria-label="账号" className="thin-scroll relative h-full overflow-y-auto overscroll-contain">
-      <ListHeader cols={layout.cols} count={rows.length} sort={sort} sortDesc={sortDesc} />
+      <ListHeader cols={layout.cols} rows={rows} sort={sort} sortDesc={sortDesc} />
       <LayoutGroup id={`list-${viewKey}`}>
         <div
           className="relative px-1 pb-1"
@@ -155,21 +155,54 @@ export function AccountList() {
 
 function ListHeader({
   cols,
-  count,
+  rows,
   sort,
   sortDesc,
 }: {
   cols: ColSpec[];
-  count: number;
+  rows: DisplayRow[];
   sort: Sort;
   sortDesc: boolean;
 }) {
+  const count = rows.length;
+  const checkedInView = useStore(app, (s) => {
+    if (!s.checkedIds.length || !rows.length) return 0;
+    const set = new Set(s.checkedIds);
+    let n = 0;
+    for (const r of rows) {
+      if (set.has(r.a.id)) n++;
+    }
+    return n;
+  });
+  const allChecked = count > 0 && checkedInView === count;
+  const someChecked = checkedInView > 0 && !allChecked;
   const emailActive = sort === "email";
   return (
     <div
       role="presentation"
       className="sticky top-0 z-20 flex h-[28px] select-none items-center gap-2 bg-[color-mix(in_srgb,var(--surface)_84%,transparent)] px-3.5 text-[11px] font-medium tracking-[0.02em] text-ink-3 shadow-[inset_0_-0.5px_0_var(--line-strong)] backdrop-blur-md backdrop-saturate-150"
     >
+      <button
+        type="button"
+        aria-label={allChecked ? "取消全选当前列表" : "全选当前列表"}
+        aria-pressed={allChecked}
+        title={allChecked ? "取消全选当前列表" : `全选当前列表 (${count})`}
+        onClick={selectAllDisplayed}
+        className={cx(
+          "grid size-[16px] shrink-0 place-items-center rounded-[4.5px] transition-colors duration-[120ms]",
+          allChecked
+            ? "bg-accent text-white"
+            : someChecked
+              ? "bg-accent-soft text-accent shadow-[inset_0_0_0_1px_var(--accent)]"
+              : "bg-surface shadow-[inset_0_0_0_1px_var(--line-strong)] hover:bg-fill",
+        )}
+      >
+        {allChecked ? (
+          <Check size={10} strokeWidth={3} />
+        ) : someChecked ? (
+          <span className="h-[1.5px] w-2 rounded-full bg-accent" />
+        ) : null}
+      </button>
       <div className="flex min-w-0 flex-1 items-center">
         <button
           type="button"
@@ -264,7 +297,6 @@ const Row = memo(function Row({
   const a = row.a;
   const selected = useStore(app, (s) => s.selectedId === a.id);
   const beforeSelected = useStore(app, (s) => nextId !== undefined && s.selectedId === nextId);
-  const multiActive = useStore(app, (s) => s.multiMode || s.checkedIds.length > 0);
   const checked = useStore(app, (s) => s.checkedIds.includes(a.id));
   const clients = useStore(app, (s) => clientsOf(s, a.id), (x, y) => x.length === y.length && x.every((c, i) => c.target === y[i].target));
   const awaiting = useStore(app, (s) => s.awaitingAuth.includes(a.id));
@@ -299,18 +331,18 @@ const Row = memo(function Row({
         handleListRowClick(a.id, e.metaKey || e.ctrlKey, e.shiftKey);
       }}
       onFocus={() => {
-        if (!multiActive) select(a.id);
+        select(a.id);
       }}
       onDoubleClick={() => {
-        if (!multiActive) openTarget(a, "browser");
+        openTarget(a, "browser");
       }}
       className={cx(
         "group relative flex h-[54px] items-center gap-2 rounded-[10px] px-2.5 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent",
-        !selected && !checked && !beforeSelected && !isLast && "after:pointer-events-none after:absolute after:bottom-0 after:left-[48px] after:right-2.5 after:h-[0.5px] after:bg-line hover:after:opacity-0",
+        !selected && !checked && !beforeSelected && !isLast && "after:pointer-events-none after:absolute after:bottom-0 after:left-[72px] after:right-2.5 after:h-[0.5px] after:bg-line hover:after:opacity-0",
       )}
     >
       {/* 选中高亮：立体浮雕微内框 + 左侧 2.5px 指示锚条 */}
-      {selected && !multiActive && (
+      {selected && !checked && (
         <motion.span
           layoutId={`row-selection-${viewKey}`}
           transition={spring.snap}
@@ -320,7 +352,9 @@ const Row = memo(function Row({
         </motion.span>
       )}
       {checked && (
-        <span className="pointer-events-none absolute inset-0 rounded-[10px] bg-[color-mix(in_srgb,var(--accent)_9%,transparent)] shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--accent)_28%,transparent)]" />
+        <span className="pointer-events-none absolute inset-0 rounded-[10px] bg-[color-mix(in_srgb,var(--accent)_9%,transparent)] shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--accent)_28%,transparent)]">
+          {selected && <span className="absolute left-1 top-1/2 h-[20px] w-[2.5px] -translate-y-1/2 rounded-full bg-accent" />}
+        </span>
       )}
       {!selected && !checked && <span className="pointer-events-none absolute inset-0 rounded-[10px] transition-colors duration-[100ms] group-hover:bg-fill/55" />}
       {flashAt > 0 && (
@@ -332,8 +366,28 @@ const Row = memo(function Row({
         />
       )}
 
+      <button
+        type="button"
+        aria-label={checked ? `取消勾选 ${a.email}` : `勾选 ${a.email}`}
+        aria-pressed={checked}
+        onMouseDown={(e) => {
+          e.stopPropagation();
+          if (e.shiftKey) e.preventDefault();
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+          toggleCheckedId(a.id, e.shiftKey);
+        }}
+        className={cx(
+          "relative grid size-[16px] shrink-0 place-items-center rounded-[4.5px] transition-colors duration-[120ms]",
+          checked ? "bg-accent text-white" : "bg-surface shadow-[inset_0_0_0_1px_var(--line-strong)] hover:bg-fill",
+        )}
+      >
+        {checked && <Check size={10} strokeWidth={3} />}
+      </button>
+
       {isChild && (
-        <span aria-hidden className="relative ml-2 mr-0.5 flex h-full w-3.5 shrink-0 items-center justify-center">
+        <span aria-hidden className="relative ml-1 mr-0.5 flex h-full w-3.5 shrink-0 items-center justify-center">
           <span
             className={cx(
               "absolute left-1 w-px bg-line-strong",
@@ -342,25 +396,6 @@ const Row = memo(function Row({
           />
           <span className="absolute left-1 top-1/2 h-px w-2.5 bg-line-strong" />
         </span>
-      )}
-
-      {multiActive && (
-        <button
-          type="button"
-          aria-label={checked ? `取消勾选 ${a.email}` : `勾选 ${a.email}`}
-          aria-pressed={checked}
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            toggleCheckedId(a.id);
-          }}
-          className={cx(
-            "relative grid size-[17px] shrink-0 place-items-center rounded-[5px] transition-colors duration-[120ms]",
-            checked ? "bg-accent text-white" : "bg-surface shadow-[inset_0_0_0_1px_var(--line-strong)] hover:bg-fill",
-          )}
-        >
-          {checked && <Check size={11} strokeWidth={3} />}
-        </button>
       )}
 
       <Avatar src={a.has_avatar ? `/api/accounts/${a.id}/avatar` : undefined} email={a.email} size={isChild ? 24 : 28} className="relative ml-0.5" />

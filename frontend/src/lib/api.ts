@@ -1,6 +1,6 @@
 import type {
   Account, AccountInput, AppInfo, BatchRequest, BatchResponse, ChromeProfile, ClientStatus, ClientTarget, ImportItem, ImportResult,
-  OpenTarget, PerksPatch, RestoreResult, SandboxCacheCleanResult, SandboxLaunchResult, ServiceCheckResponse, Settings, SettingsResponse,
+  OpenTarget, PerksPatch, RestoreResult, RtExportResponse, SandboxCacheCleanResult, SandboxLaunchResult, ServiceCheckResponse, Settings, SettingsResponse,
   ShareConflictMode, ShareExportRequest, ShareExportResponse, SharePreviewResponse, SwitchResult, TotpResponse, UIPrefs,
 } from "./types";
 
@@ -71,6 +71,7 @@ export const api = {
   exportBackup: () => request<{ path: string; count: number }>("POST", "/api/backup/export"),
   restoreBackup: (backup: unknown) => request<RestoreResult>("POST", "/api/backup/restore", backup),
   exportShare: (req: ShareExportRequest) => request<ShareExportResponse>("POST", "/api/share/export", req),
+  exportRt: (ids: number[]) => request<RtExportResponse>("POST", "/api/accounts/export-rt", { ids }),
   previewShare: (raw: string, passphrase = "") => request<SharePreviewResponse>("POST", "/api/share/preview", { raw, passphrase }),
   importShare: (raw: string, opts: { passphrase?: string; emails?: string[]; mode: ShareConflictMode }) =>
     request<RestoreResult>("POST", "/api/share/import", { raw, ...opts }),
@@ -90,13 +91,13 @@ export const api = {
   importProfiles: (dirs: string[]) => request<{ added: number; existed: number }>("POST", "/api/chrome-profiles/import", { dirs }),
   detachChrome: () => request<{ converted: number }>("POST", "/api/accounts/detach-chrome"),
   detachAccountChrome: (id: number) => request<Account>("POST", `/api/accounts/${id}/detach-chrome`),
-  revealPassword: (id: number) => request<{ password: string; previous_password: string }>("POST", `/api/accounts/${id}/reveal-password`),
+  revealPassword: (id: number) => request<{ password: string; previous_password: string; totp_secret: string }>("POST", `/api/accounts/${id}/reveal-password`),
   pwStart: (id: number, regenerate = false) => request<{ current_password: string; new_password: string }>("POST", `/api/accounts/${id}/password-change/start`, { regenerate }),
   pwConfirm: (id: number) => request<Account>("POST", `/api/accounts/${id}/password-change/confirm`),
   pwCancel: (id: number) => request<void>("POST", `/api/accounts/${id}/password-change/cancel`),
   totp: () => request<TotpResponse>("GET", "/api/totp"),
-  vault: () => request<{ unlocked_until: number; user: string }>("GET", "/api/vault"),
-  unlock: (password: string) => request<{ unlocked_until: number }>("POST", "/api/vault/unlock", { password }),
+  vault: () => request<{ unlocked: boolean; user: string }>("GET", "/api/vault"),
+  unlock: (password: string) => request<{ unlocked: boolean }>("POST", "/api/vault/unlock", { password }),
   lock: () => request<void>("POST", "/api/vault/lock"),
   settings: () => request<SettingsResponse>("GET", "/api/settings"),
   saveSettings: (s: Settings) => request<Settings>("PUT", "/api/settings", s),

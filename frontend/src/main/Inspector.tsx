@@ -7,8 +7,8 @@ import { useEffect, useRef, useState } from "react";
 import {
   appealAccount, app, authorize, cancelAwaitAuth, cancelPasswordChange, canIdeSandbox, canSwitch, canWslSandbox, checkAccountService,
   CLIENTS, clientRestartsOnSwitch, clientsOf, confirmPasswordChange, copyPassword, copyPlain, copyTotp, deleteWithUndo, detachOneChrome,
-  familyGroupIdsOf, familyTopology, inputOf, jumpToAccount, markChanged, openIdeSandbox, openTarget, openUrl, openWslSandbox, patchPerks,
-  refreshOne, refreshPerksOne, regeneratePassword, reveal, saveAccount, setTagColor, setTags, startPasswordChange, switchClient, unlock,
+  familyGroupIdsOf, familyTopology, inputOf, jumpToAccount, markChanged, openIdeSandbox, openShareExport, openTarget, openUrl, openWslSandbox, patchPerks,
+  refreshOne, refreshPerksOne, regeneratePassword, reveal, revealTotpSecret, runExportRtJson, saveAccount, setTagColor, setTags, startPasswordChange, switchClient, unlock,
   visibleAccounts,
 } from "../lib/app";
 import {
@@ -337,13 +337,14 @@ function ActionsRow({ a }: { a: Account }) {
             ...(a.has_token && !needAuth && wslSandbox
               ? [{ icon: Terminal, label: "沙盒多开 WSL CLI 终端", hint: "独立终端", onSelect: () => openWslSandbox(a) }]
               : []),
-            { icon: Share2, label: "导出这个号的分享包…", onSelect: () => app.set({ sheet: { kind: "share_export", initialIds: [a.id] } }) },
+            { icon: Share2, label: "导出这个号的分享包…", onSelect: () => openShareExport([a.id]) },
+            { icon: Copy, label: "复制这个号的 RTjson", onSelect: () => void runExportRtJson([a.id]) },
             ...(familyIds.length >= 2
               ? [
                   {
                     icon: Users,
                     label: `导出所在家庭组整车（${familyIds.length} 个号）…`,
-                    onSelect: () => app.set({ sheet: { kind: "share_export", initialIds: familyIds } }),
+                    onSelect: () => openShareExport(familyIds),
                   },
                 ]
               : []),
@@ -815,7 +816,8 @@ function TotpLine({ a }: { a: Account }) {
 /* ───────── 凭据：解锁就在卡片里输入 ───────── */
 
 function CredentialsCard({ a }: { a: Account }) {
-  const shown = useStore(app, (s) => s.revealed[a.id]);
+  const shown = useStore(app, (s) => (s.revealed[a.id]?.showPassword ? s.revealed[a.id] : undefined));
+  const shownTotp = useStore(app, (s) => (s.revealed[a.id]?.showTotp ? s.revealed[a.id]?.totpSecret : undefined));
   const wantUnlock = useStore(app, (s) => s.unlockFor?.id === a.id);
   const canUnlock = useStore(app, (s) => s.app?.capabilities.os_unlock ?? true);
   if (!a.has_password && !a.has_totp) {
@@ -857,13 +859,20 @@ function CredentialsCard({ a }: { a: Account }) {
             <CopyButton label="复制上一个密码" onCopy={() => copyPlain(shown?.previous || "", "上一个密码已复制")} />
           </div>
         </Collapse>
-        {a.has_totp && <TotpBig a={a} />}
+        {a.has_totp && <TotpBig a={a} totpShown={!!shownTotp} canUnlock={canUnlock} />}
+        <Collapse open={!!shownTotp}>
+          <div className="flex min-h-7 items-center gap-2 py-0.5">
+            <span className="w-10 shrink-0 text-xs text-ink-3">密钥</span>
+            <code className="selectable min-w-0 flex-1 break-all font-mono text-xs leading-4 text-ink-2">{shownTotp}</code>
+            <CopyButton label="复制 2FA 密钥" onCopy={() => copyPlain(shownTotp || "", "2FA 密钥已复制")} />
+          </div>
+        </Collapse>
       </div>
     </Card>
   );
 }
 
-function TotpBig({ a }: { a: Account }) {
+function TotpBig({ a, totpShown, canUnlock }: { a: Account; totpShown: boolean; canUnlock: boolean }) {
   const code = useStore(app, (s) => s.totp.codes[String(a.id)]);
   const err = useStore(app, (s) => s.totp.errors[String(a.id)]);
   const t = useStore(app, (s) => ({ end: s.totp.periodEnd, period: s.totp.period }), shallowEqual);
@@ -874,7 +883,8 @@ function TotpBig({ a }: { a: Account }) {
     return (
       <div className="flex h-9 items-center gap-2">
         <span className="w-10 shrink-0 text-xs text-ink-3">2FA</span>
-        <span className="text-sm text-danger">密钥有问题，生成不了验证码</span>
+        <span className="min-w-0 flex-1 truncate text-sm text-danger">密钥有问题，生成不了验证码</span>
+        {canUnlock && <IconButton icon={totpShown ? EyeOff : KeyRound} label={totpShown ? "藏起 2FA 密钥" : "查看 2FA 密钥"} active={totpShown} size="xs" onClick={() => revealTotpSecret(a)} />}
       </div>
     );
   }
@@ -898,6 +908,7 @@ function TotpBig({ a }: { a: Account }) {
         <TotpRing periodEnd={t.end} period={t.period} size={16} />
         <span className={cx("w-6 text-right text-xs tnum", left <= 5 ? "text-warn" : "text-ink-3")}>{left}s</span>
       </motion.button>
+      {canUnlock && <IconButton icon={totpShown ? EyeOff : KeyRound} label={totpShown ? "藏起 2FA 密钥" : "查看 2FA 密钥"} active={totpShown} size="xs" onClick={() => revealTotpSecret(a)} />}
       <CopyButton label="复制验证码" copied={done} onCopy={doCopy} />
     </div>
   );
@@ -942,7 +953,7 @@ function UnlockInline() {
         先验证一下电脑密码
       </div>
       <p className="mt-0.5 text-xs text-ink-3">
-        输入 {os} 用户 {user ? <b className="font-medium text-ink-2">{user}</b> : null} 的登录密码{os === "Windows" ? "（不是 PIN）" : ""}，5 分钟内不用再输。
+        输入 {os} 用户 {user ? <b className="font-medium text-ink-2">{user}</b> : null} 的登录密码{os === "Windows" ? "（不是 PIN）" : ""}，本次运行期间不用再输。
       </p>
       <motion.form
         key={shakeKey}

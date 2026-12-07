@@ -1,24 +1,18 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Check, Eye, EyeOff, FileUp, Lock, Search, Share2, ShieldCheck, Upload, Users, X } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, FileUp, Lock, Share2, ShieldCheck, Upload } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { ApiError, api } from "../lib/api";
 import {
-  app, copyPlain, exportSharePackage, familyTopology, filteredAccounts, importSharePackage, unlock, visibleAccounts,
+  activeCheckedIds, app, copyPlain, exportSharePackage, importSharePackage, runExportRtJson, unlock, visibleAccounts,
 } from "../lib/app";
-import { effectiveTier, matchesQuery } from "../lib/format";
 import { fade, spring } from "../lib/motion";
 import { useStore } from "../lib/store";
 import { errText, toast } from "../lib/toast";
-import type { Account, ShareConflictMode, SharePreviewItem, SharePreviewResponse } from "../lib/types";
+import type { ShareConflictMode, SharePreviewItem, SharePreviewResponse } from "../lib/types";
 import { Button, Spinner, cx } from "../ui/button";
 import { Avatar, Pill, TagChip, TierBadge, tagHue } from "../ui/display";
 import { Collapse, Field, Segmented, Switch, TextInput } from "../ui/form";
 import { Sheet } from "../ui/overlay";
-
-function shortLocal(email: string): string {
-  const local = email.split("@")[0] || email;
-  return local.length > 14 ? `${local.slice(0, 12)}…` : local;
-}
 
 function fmtIsoDate(iso: string): string {
   if (!iso) return "";
@@ -28,21 +22,17 @@ function fmtIsoDate(iso: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-/* ───────── 导出跨机分享包 ───────── */
+/* ───────── 导出跨机分享包（账号已在主列表选定，弹窗不再重复选号） ───────── */
 
 export function ShareExportSheet() {
   const sheet = useStore(app, (s) => (s.sheet?.kind === "share_export" ? s.sheet : null));
   const open = !!sheet;
   const accounts = useStore(app, visibleAccounts);
-  const filtered = useStore(app, filteredAccounts);
-  const topo = useStore(app, familyTopology);
-  const tagColors = useStore(app, (s) => s.settings?.tag_colors);
   const canUnlock = useStore(app, (s) => s.app?.capabilities.os_unlock ?? true);
-  const unlocked = useStore(app, (s) => s.vaultUntil > Date.now() / 1000);
+  const unlocked = useStore(app, (s) => s.vaultUnlocked);
   const osUser = useStore(app, (s) => s.osUser);
 
-  const [picked, setPicked] = useState<Set<number>>(new Set());
-  const [search, setSearch] = useState("");
+  const [targetIds, setTargetIds] = useState<number[]>([]);
   const [incCreds, setIncCreds] = useState(true);
   const [incAuth, setIncAuth] = useState(true);
   const [incPerks, setIncPerks] = useState(true);
@@ -57,15 +47,8 @@ export function ShareExportSheet() {
   useEffect(() => {
     if (!open) return;
     const visIds = new Set(accounts.map((a) => a.id));
-    const init = sheet?.initialIds?.filter((id) => visIds.has(id));
-    if (init && init.length > 0) {
-      setPicked(new Set(init));
-    } else if (filtered.length > 0 && filtered.length < accounts.length) {
-      setPicked(new Set(filtered.map((a) => a.id)));
-    } else {
-      setPicked(new Set(accounts.map((a) => a.id)));
-    }
-    setSearch("");
+    const init = (sheet?.initialIds ?? activeCheckedIds()).filter((id) => visIds.has(id));
+    setTargetIds(init);
     setIncCreds(canUnlock);
     setIncAuth(true);
     setIncPerks(true);
@@ -78,74 +61,27 @@ export function ShareExportSheet() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  // 聚合本库内的家庭组整车快捷胶囊（车头 + 所有在库子号）
-  const familyGroups = useMemo(() => {
-    const out: { mgr: Account; ids: number[] }[] = [];
-    for (const a of accounts) {
-      const links = topo.childrenOfManagerId.get(a.id) ?? [];
-      const localKids = links.flatMap((x) => (x.account ? [x.account.id] : []));
-      if (localKids.length > 0 || a.perks?.family_role === "manager") {
-        const ids = [a.id, ...localKids.filter((id) => id !== a.id)];
-        if (ids.length >= 2 || a.perks?.family_role === "manager") {
-          out.push({ mgr: a, ids });
-        }
-      }
-    }
-    return out;
-  }, [accounts, topo]);
-
-  // 聚合常用标签快捷胶囊
-  const allTags = useMemo(() => {
-    const map = new Map<string, number[]>();
-    for (const a of accounts) {
-      for (const t of a.tags) {
-        const list = map.get(t) ?? [];
-        list.push(a.id);
-        map.set(t, list);
-      }
-    }
-    return [...map.entries()].sort((x, y) => y[1].length - x[1].length).slice(0, 8);
-  }, [accounts]);
-
-  const shownAccounts = useMemo(
-    () => (search.trim() ? accounts.filter((a) => matchesQuery(a, search)) : accounts),
-    [accounts, search],
-  );
+  const targetAccounts = useMemo(() => {
+    const byId = new Map(accounts.map((a) => [a.id, a]));
+    return targetIds.flatMap((id) => {
+      const a = byId.get(id);
+      return a ? [a] : [];
+    });
+  }, [accounts, targetIds]);
 
   const selectedHasPassword = useMemo(
-    () => accounts.some((a) => picked.has(a.id) && (a.has_password || a.has_pending_password)),
-    [accounts, picked],
+    () => targetAccounts.some((a) => a.has_password || a.has_pending_password),
+    [targetAccounts],
   );
-
-  const allOn = accounts.length > 0 && accounts.every((a) => picked.has(a.id));
-
-  const toggleOne = (id: number) =>
-    setPicked((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-
-  const toggleGroup = (ids: number[]) =>
-    setPicked((prev) => {
-      const next = new Set(prev);
-      const everyOn = ids.every((id) => next.has(id));
-      for (const id of ids) {
-        if (everyOn) next.delete(id);
-        else next.add(id);
-      }
-      return next;
-    });
 
   const close = () => app.set({ sheet: null });
 
   const doExport = async () => {
-    if (!picked.size) return;
+    if (!targetAccounts.length) return;
     setBusy(true);
     try {
       const r = await exportSharePackage({
-        ids: [...picked],
+        ids: targetAccounts.map((a) => a.id),
         include_credentials: incCreds,
         include_auth: incAuth,
         include_perks: incPerks,
@@ -193,133 +129,63 @@ export function ShareExportSheet() {
       setAskingUnlock(true);
       return;
     }
-    doExport();
+    void doExport();
   };
+
+  const previewEmails = targetAccounts.slice(0, 3).map((a) => a.email).join("、");
 
   return (
     <Sheet
       open={open}
       onClose={close}
       title="导出跨机分享包"
-      subtitle="自由勾选账号与字段，导给另一台 Windows / macOS 的 g-manage"
-      width={640}
+      subtitle="打包列表已勾选的账号，导给另一台 Windows / macOS 的 g-manage"
+      width={500}
       footer={
         <>
           <span className="text-xs text-ink-3 tnum">
-            已选 <strong className="font-semibold text-ink">{picked.size}</strong> / {accounts.length} 个号
+            将导出 <strong className="font-semibold text-ink">{targetAccounts.length}</strong> 个号
           </span>
           <div className="flex-1" />
           <Button variant="ghost" onClick={close}>
             取消
           </Button>
-          <Button variant="primary" icon={Share2} busy={busy} disabled={!picked.size} onClick={onPrimaryClick}>
-            {picked.size ? `导出 ${picked.size} 个号` : "导出分享包"}
+          <Button variant="primary" icon={Share2} busy={busy} disabled={!targetAccounts.length} onClick={onPrimaryClick}>
+            {targetAccounts.length ? `导出 ${targetAccounts.length} 个号` : "导出分享包"}
           </Button>
         </>
       }
     >
       <div className="flex flex-col gap-4">
-        {/* 1. 选择账号 */}
-        <section className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 text-xs font-semibold tracking-[0.02em] text-ink-3">1. 选择账号</span>
-            <QuickPill active={allOn} onClick={() => setPicked(allOn ? new Set() : new Set(accounts.map((a) => a.id)))}>
-              {allOn ? "全不选" : `全选 (${accounts.length})`}
-            </QuickPill>
-            {filtered.length > 0 && filtered.length < accounts.length && (
-              <QuickPill
-                active={filtered.every((a) => picked.has(a.id)) && picked.size === filtered.length}
-                onClick={() => setPicked(new Set(filtered.map((a) => a.id)))}
-              >
-                当前筛选 ({filtered.length})
-              </QuickPill>
-            )}
-            {familyGroups.map((g) => {
-              const groupOn = g.ids.every((id) => picked.has(id));
-              return (
-                <QuickPill key={g.mgr.id} active={groupOn} onClick={() => toggleGroup(g.ids)} icon={Users}>
-                  {shortLocal(g.mgr.email)} 整车 ({g.ids.length})
-                </QuickPill>
-              );
-            })}
-          </div>
-          {allTags.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1">
-              <span className="mr-0.5 text-2xs text-ink-3">按标签：</span>
-              {allTags.map(([t, ids]) => (
-                <TagChip
-                  key={t}
-                  tag={`${t} · ${ids.length}`}
-                  hue={tagHue(t, tagColors)}
-                  active={ids.every((id) => picked.has(id))}
-                  onClick={() => toggleGroup(ids)}
-                />
-              ))}
-            </div>
-          )}
-
-          {accounts.length > 5 && (
-            <div className="relative">
-              <Search size={14} strokeWidth={2} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-3" />
-              <input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜邮箱、备注或标签快速勾选…"
-                spellCheck={false}
-                className="h-7 w-full rounded-[8px] bg-fill pl-8 pr-7 text-sm text-ink outline-none placeholder:text-ink-3 transition-[box-shadow,background-color] duration-[120ms] focus:bg-surface focus:shadow-[0_0_0_1px_var(--accent),0_0_0_3px_var(--accent-soft)]"
+        {/* 顶部只读展示已在列表选好的目标账号摘要 */}
+        <div className="flex items-center gap-2.5 rounded-[10px] bg-surface-2 px-3 py-2.5 shadow-[inset_0_0_0_0.5px_var(--line)]">
+          <div className="flex -space-x-1.5 shrink-0">
+            {targetAccounts.slice(0, 3).map((a) => (
+              <Avatar
+                key={a.id}
+                src={a.has_avatar ? `/api/accounts/${a.id}/avatar` : undefined}
+                email={a.email}
+                size={24}
+                className="ring-2 ring-[var(--surface-2)]"
               />
-              {search && (
-                <button
-                  type="button"
-                  aria-label="清空搜索"
-                  onClick={() => setSearch("")}
-                  className="absolute right-1.5 top-1/2 grid size-5 -translate-y-1/2 place-items-center rounded-full text-ink-3 hover:bg-fill-strong hover:text-ink-2"
-                >
-                  <X size={12} strokeWidth={2.2} />
-                </button>
-              )}
-            </div>
-          )}
+            ))}
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium text-ink tnum">
+              已在列表选定 {targetAccounts.length} 个账号
+            </p>
+            {previewEmails && (
+              <p className="truncate text-xs text-ink-3">
+                {previewEmails}
+                {targetAccounts.length > 3 ? ` 等 ${targetAccounts.length} 个号` : ""}
+              </p>
+            )}
+          </div>
+        </div>
 
-          {accounts.length === 0 ? (
-            <p className="rounded-[10px] bg-surface-2 py-6 text-center text-sm text-ink-3">列表里还没有账号</p>
-          ) : shownAccounts.length === 0 ? (
-            <p className="rounded-[10px] bg-surface-2 py-5 text-center text-sm text-ink-3">没有匹配的账号</p>
-          ) : (
-            <ul className="thin-scroll flex max-h-[196px] flex-col gap-0.5 overflow-y-auto rounded-[10px] bg-surface-2 p-1 shadow-[inset_0_0_0_0.5px_var(--line)]">
-              {shownAccounts.map((a) => {
-                const on = picked.has(a.id);
-                const tier = effectiveTier(a);
-                const role = a.perks?.family_role;
-                return (
-                  <li key={a.id}>
-                    <button
-                      type="button"
-                      onClick={() => toggleOne(a.id)}
-                      aria-pressed={on}
-                      className={cx(
-                        "flex w-full items-center gap-2.5 rounded-[7px] px-2.5 py-1.5 text-left transition-colors duration-[120ms]",
-                        on ? "bg-accent-soft" : "hover:bg-fill",
-                      )}
-                    >
-                      <CheckBox on={on} />
-                      <Avatar src={a.has_avatar ? `/api/accounts/${a.id}/avatar` : undefined} email={a.email} size={22} />
-                      <span className="min-w-0 flex-1 truncate text-sm font-medium text-ink">{a.email}</span>
-                      {a.note && <span className="hidden max-w-[140px] truncate text-xs text-ink-3 sm:inline">{a.note}</span>}
-                      {role === "manager" && <span className="rounded-[5px] bg-violet-soft px-1.5 py-px text-2xs font-medium text-violet">车头</span>}
-                      {role === "member" && <span className="rounded-[5px] bg-fill px-1.5 py-px text-2xs font-medium text-ink-2">成员</span>}
-                      {tier && <TierBadge tier={tier} />}
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
-
-        {/* 2. 包含的数据开关 */}
+        {/* 1. 包含的数据开关 */}
         <section className="flex flex-col gap-2">
-          <span className="text-xs font-semibold tracking-[0.02em] text-ink-3">2. 包含哪些内容</span>
+          <span className="text-xs font-semibold tracking-[0.02em] text-ink-3">1. 包含哪些内容</span>
           <div className="flex flex-col divide-y divide-[var(--line)] rounded-[10px] bg-surface-2 px-3 py-1 shadow-[inset_0_0_0_0.5px_var(--line)]">
             <OptionRow
               title="登录密码与 2FA 密钥"
@@ -357,10 +223,10 @@ export function ShareExportSheet() {
           <p className="text-xs text-ink-3">本机 Chrome 路径等机器绑定目录会自动剥离，Windows 与 macOS 双向通用。</p>
         </section>
 
-        {/* 3. 可选提取口令 */}
+        {/* 2. 可选提取口令 */}
         <section className="flex flex-col gap-1.5">
           <Field
-            label="3. 提取口令（可选，推荐跨微信/群聊发送时设置）"
+            label="2. 提取口令（可选，推荐跨微信/群聊发送时设置）"
             hint="填写后采用 AES-256-GCM 加密，对方拖入分享包时必须输入同一口令才能预览和导入；留空则不加密"
           >
             {(id) => (
@@ -403,7 +269,7 @@ export function ShareExportSheet() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    confirmUnlockAndExport();
+                    void confirmUnlockAndExport();
                   }
                 }}
                 placeholder="电脑开机密码"
@@ -418,6 +284,95 @@ export function ShareExportSheet() {
           </div>
         </Collapse>
       </div>
+    </Sheet>
+  );
+}
+
+/* ───────── 首次未解锁时导出 RTjson 的轻量密码验证窗 ───────── */
+
+export function RtUnlockSheet() {
+  const sheet = useStore(app, (s) => (s.sheet?.kind === "rt_unlock" ? s.sheet : null));
+  const open = !!sheet;
+  const osUser = useStore(app, (s) => s.osUser);
+  const platform = useStore(app, (s) => s.app?.platform);
+  const os = platform === "darwin" ? "Mac" : "Windows";
+
+  const [pw, setPw] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setPw("");
+    setErr("");
+    setBusy(false);
+    const t = setTimeout(() => inputRef.current?.focus(), 50);
+    return () => clearTimeout(t);
+  }, [open]);
+
+  const close = () => app.set({ sheet: null });
+
+  const submit = async () => {
+    if (!pw || busy || !sheet) return;
+    const ids = sheet.ids;
+    setBusy(true);
+    setErr("");
+    try {
+      await unlock(pw);
+      setPw("");
+      close();
+      await runExportRtJson(ids);
+    } catch (e) {
+      setErr(errText(e));
+      requestAnimationFrame(() => inputRef.current?.select());
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open={open}
+      onClose={close}
+      title="验证电脑密码以复制 RTjson"
+      subtitle={`即将按「邮箱----密码----2FA----RT」复制已选的 ${sheet?.ids.length ?? 0} 个号`}
+      width={420}
+      footer={
+        <>
+          <div className="flex-1" />
+          <Button variant="ghost" onClick={close}>
+            取消
+          </Button>
+          <Button variant="primary" icon={Copy} busy={busy} disabled={!pw} onClick={submit}>
+            验证并复制
+          </Button>
+        </>
+      }
+    >
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+        className="flex flex-col gap-2.5"
+      >
+        <p className="text-xs leading-relaxed text-ink-2">
+          复制内容包含明文密码与原始 2FA 密钥。请输入 {os} 用户{osUser ? <strong className="mx-0.5 font-medium text-ink">{osUser}</strong> : ""}的登录密码{os === "Windows" ? "（不是 PIN）" : ""}，本次运行期间验证一次即可。
+        </p>
+        <TextInput
+          ref={inputRef}
+          type="password"
+          value={pw}
+          onChange={(e) => {
+            setPw(e.target.value);
+            setErr("");
+          }}
+          placeholder={`${os} 登录密码`}
+          aria-invalid={!!err}
+        />
+        {err && <p className="text-xs text-danger">{err}</p>}
+      </form>
     </Sheet>
   );
 }
@@ -857,34 +812,6 @@ function CheckBox({ on }: { on: boolean }) {
         )}
       </AnimatePresence>
     </span>
-  );
-}
-
-function QuickPill({
-  active,
-  onClick,
-  icon: Icon,
-  children,
-}: {
-  active?: boolean;
-  onClick: () => void;
-  icon?: typeof Users;
-  children: React.ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={cx(
-        "inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors duration-[120ms] tnum",
-        active
-          ? "bg-accent text-white"
-          : "bg-fill text-ink-2 hover:bg-fill-strong hover:text-ink",
-      )}
-    >
-      {Icon && <Icon size={11} strokeWidth={2.1} />}
-      {children}
-    </button>
   );
 }
 
