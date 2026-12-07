@@ -32,12 +32,20 @@ type App struct {
 	switchMu       sync.Mutex // 同一时间只做一次切号（会关闭 / 重启客户端、改凭据管理器）
 	sandboxMu      sync.Mutex // 保护沙盒目录初始化与 WSL 环境探测缓存
 	wslProbeCache  wslCachedProbe
-	serviceCheckMu sync.Mutex // 同一时间只运行一个对话探针
+	serviceCheckMu sync.Mutex          // 同一时间只运行一个对话探针
+	colabRT        *colabRuntimeManager // Colab 官方协议托管会话调度器（惰性初始化）
 }
 
+const (
+	authKindDefault = ""
+	authKindColab   = "colab"
+)
+
 type pendingAuth struct {
-	accountID int64
-	expires   time.Time
+	accountID      int64
+	expires        time.Time
+	kind           string
+	colabAutoStart bool
 }
 
 const authTimeout = 15 * time.Minute
@@ -54,9 +62,10 @@ type AccountView struct {
 	LoginDays   int        `json:"login_days"`
 	RiskLeft    int        `json:"risk_left"`
 	Status      string     `json:"status"`
-	ProfilePath string     `json:"profile_path"`
-	HasToken    bool       `json:"has_token"`
-	HasAvatar   bool       `json:"has_avatar"`
+	ProfilePath  string        `json:"profile_path"`
+	HasToken     bool          `json:"has_token"`
+	HasColabAuth bool          `json:"has_colab_auth"`
+	HasAvatar    bool          `json:"has_avatar"`
 	HasPassword bool       `json:"has_password"`
 	HasTotp     bool          `json:"has_totp"`
 	HasPending   bool          `json:"has_pending_password"` // 有生成了但还没确认的新密码
@@ -78,13 +87,14 @@ func daysBetween(from, to string) int {
 
 func (a *App) view(acc Account, now string) AccountView {
 	v := AccountView{
-		Account:     acc,
-		LoginDays:   daysBetween(acc.LoginDate, now),
-		ProfilePath: a.profilePath(acc),
-		HasToken:    acc.RefreshToken != "",
+		Account:      acc,
+		LoginDays:    daysBetween(acc.LoginDate, now),
+		ProfilePath:  a.profilePath(acc),
+		HasToken:     acc.RefreshToken != "",
+		HasColabAuth: acc.ColabRefreshToken != "",
 	}
 	// 只写字段绝不回传给界面（创建时 acc 里还带着明文）。
-	v.RefreshToken, v.Password, v.TotpSecret = "", "", ""
+	v.RefreshToken, v.ColabRefreshToken, v.Password, v.TotpSecret = "", "", "", ""
 	v.ClearPassword, v.ClearTotp = false, false
 	v.HasPassword = acc.Password != ""
 	v.HasTotp = acc.TotpSecret != ""
@@ -185,6 +195,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/clients", a.listClients)
 	mux.HandleFunc("POST /api/accounts/{id}/switch", a.switchAccount)
 	a.registerSandboxRoutes(mux)
+	a.registerColabRoutes(mux)
 	mux.HandleFunc("POST /api/proxy/probe", a.probeProxy)
 	mux.HandleFunc("GET /api/events", a.listEvents)
 	mux.HandleFunc("DELETE /api/events", a.clearEvents)
@@ -193,6 +204,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/ui-prefs", a.getUIPrefs)
 	mux.HandleFunc("PUT /api/ui-prefs", a.putUIPrefs)
 	mux.HandleFunc("POST /api/ui/show-main", a.showMainWindow)
+	mux.HandleFunc("POST /api/ui/show-colab", a.showColabWindow)
 	mux.HandleFunc("POST /api/system/full-disk-access", a.openFullDiskAccess)
 	mux.HandleFunc("POST /api/system/reveal-app", a.revealApp)
 	mux.HandleFunc("GET /api/app", a.appInfo)
@@ -283,7 +295,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeErr(w http.ResponseWriter, err error) {
 	status := http.StatusBadRequest
 	switch {
-	case errors.Is(err, ErrNotFound):
+	case errors.Is(err, ErrNotFound), errors.Is(err, errColabBookmarkNotFound), errors.Is(err, errColabSessionNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, ErrDuplicate):
 		status = http.StatusConflict
@@ -404,6 +416,7 @@ func (a *App) updateAccount(w http.ResponseWriter, r *http.Request) {
 func (a *App) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r)
 	if err == nil {
+		a.cleanupAccountColabSession(id)
 		err = a.store.DeleteAccount(id)
 	}
 	if err != nil {
@@ -454,6 +467,9 @@ func (a *App) batchAccounts(w http.ResponseWriter, r *http.Request) {
 			affected, err = a.store.BatchSetProxy(ids, normProxy)
 		}
 	case "delete":
+		for _, id := range ids {
+			a.cleanupAccountColabSession(id)
+		}
 		affected, err = a.store.BatchDeleteAccounts(ids)
 	default:
 		writeErr(w, errors.New("不支持的批量操作类型"))
@@ -687,6 +703,10 @@ func (a *App) oauthCallback(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
+	if p.kind == authKindColab {
+		a.finishColabOAuthCallback(w, ctx, g, acc, st, q.Get("code"), p.colabAutoStart)
+		return
+	}
 	tok, err := g.exchangeCode(ctx, q.Get("code"), a.redirectURI())
 	if err != nil {
 		renderCallback(w, false, "授权失败", err.Error())

@@ -1,6 +1,9 @@
 import type {
   Account, AccountEvent, AccountInput, AppInfo, BatchRequest, BatchResponse, ChromeProfile, ClientStatus, ClientTarget,
-  CloneSandboxResult, ImportItem, ImportResult, OpenTarget, PerksPatch, ProxyProbeResult, RestoreResult, RtExportResponse,
+  CloneSandboxResult, ColabBookmark, ColabBookmarkInput, ColabNotebookExportRequest, ColabNotebookExportResponse,
+  ColabOpenRequest, ColabRunCellRequest, ColabSaveCellsRequest, ColabSessionStartRequest, ColabSessionStartResponse,
+  ColabSessionView, ImportItem, ImportResult,
+  OpenTarget, PerksPatch, ProxyProbeResult, RestoreResult, RtExportResponse,
   SandboxCacheCleanResult, SandboxLaunchResult, SandboxSlot, SandboxSlotCreateResult, SandboxSlotSwitchResult,
   ServiceCheckResponse, Settings, SettingsResponse,
   ShareConflictMode, ShareExportRequest, ShareExportResponse, SharePreviewResponse, SwitchResult, TotpResponse, UIPrefs,
@@ -134,6 +137,33 @@ export const api = {
     request<SandboxSlotCreateResult>("POST", `/api/sandboxes/${id}/sync-main`, { restart }),
   deleteSandbox: (id: number) => request<{ ok: boolean }>("DELETE", `/api/sandboxes/${id}`),
   cleanSandboxCache: () => request<SandboxCacheCleanResult>("POST", "/api/sandboxes/clean-cache"),
+  listColabBookmarks: () => request<ColabBookmark[]>("GET", "/api/colab/bookmarks"),
+  createColabBookmark: (req: ColabBookmarkInput) => request<ColabBookmark>("POST", "/api/colab/bookmarks", req),
+  updateColabBookmark: (id: number, req: ColabBookmarkInput) => request<ColabBookmark>("PUT", `/api/colab/bookmarks/${id}`, req),
+  deleteColabBookmark: (id: number) => request<{ ok: boolean }>("DELETE", `/api/colab/bookmarks/${id}`),
+  openAccountColab: (id: number, req: ColabOpenRequest = {}) =>
+    request<{ url: string; warning?: string }>("POST", `/api/accounts/${id}/colab/open`, req),
+  refreshAccountColab: (id: number) => request<Account>("POST", `/api/accounts/${id}/colab/refresh`),
+  authorizeAccountColab: (id: number) => request<{ warning?: string }>("POST", `/api/accounts/${id}/colab/authorize`),
+  exportColabNotebook: (req: ColabNotebookExportRequest) =>
+    request<ColabNotebookExportResponse>("POST", "/api/colab/notebook/export", req),
+  listColabSessions: () => request<ColabSessionView[]>("GET", "/api/colab/sessions"),
+  startColabSession: (req: ColabSessionStartRequest) =>
+    request<ColabSessionStartResponse>("POST", "/api/colab/sessions/start", req),
+  saveColabCells: (accountId: number, req: ColabSaveCellsRequest) =>
+    request<ColabSessionView>("PUT", `/api/colab/sessions/${accountId}/cells`, req),
+  runColabCell: (accountId: number, req: ColabRunCellRequest) =>
+    request<ColabSessionStartResponse>("POST", `/api/colab/sessions/${accountId}/run-cell`, req),
+  interruptColabSession: (accountId: number) =>
+    request<ColabSessionView>("POST", `/api/colab/sessions/${accountId}/interrupt`),
+  stopColabSession: (accountId: number, keepRuntime = false) =>
+    request<ColabSessionView>("POST", `/api/colab/sessions/${accountId}/stop`, { keep_runtime: keepRuntime }),
+  execColabSession: (accountId: number, code: string) =>
+    request<ColabSessionView>("POST", `/api/colab/sessions/${accountId}/exec`, { code }),
+  openColabSessionBrowser: (accountId: number) =>
+    request<{ url: string; warning?: string }>("POST", `/api/colab/sessions/${accountId}/open-browser`),
+  deleteColabSession: (accountId: number) =>
+    request<{ ok: boolean }>("DELETE", `/api/colab/sessions/${accountId}`),
   probeProxy: (req: { proxy?: string; account_id?: number }) => request<ProxyProbeResult>("POST", "/api/proxy/probe", req),
   listEvents: (accountId?: number, limit?: number, signal?: AbortSignal) => {
     const params = new URLSearchParams();
@@ -147,6 +177,9 @@ export const api = {
   restoreFingerprint: (target: ClientTarget) => request<{ warning: string }>("POST", `/api/clients/${target}/restore-fingerprint`),
   uiPrefs: () => request<UIPrefs>("GET", "/api/ui-prefs"),
   saveUiPrefs: (p: UIPrefs) => request<UIPrefs>("PUT", "/api/ui-prefs", p),
+  showMain: () => request<void>("POST", "/api/ui/show-main"),
+  showColabWindow: (accountId?: number) =>
+    request<{ native: boolean }>("POST", "/api/ui/show-colab", accountId ? { account_id: accountId } : {}),
   openFullDiskAccess: () => request<void>("POST", "/api/system/full-disk-access"),
   revealApp: () => request<void>("POST", "/api/system/reveal-app"),
 };

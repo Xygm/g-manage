@@ -1,6 +1,6 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import {
-  AlertTriangle, AppWindow, Copy, CopyPlus, Crown, Download, ExternalLink, FileUp, GitBranch, Keyboard, KeyRound, ListChecks,
+  AlertTriangle, AppWindow, Copy, CopyPlus, Cpu, Crown, Download, ExternalLink, FileCode2, FileUp, GitBranch, Keyboard, KeyRound, ListChecks,
   ListPlus, Lock, Monitor, Moon, Plus, RefreshCw, Search, Settings2, Share2, SkipForward, Sparkles, Sun, Terminal, Users,
   type LucideIcon,
 } from "lucide-react";
@@ -8,10 +8,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   accountById, app, canIdeSandbox, canSwitch, canWslSandbox, cleanIdleSandboxCache, CLIENTS, copyPassword, copyTotp,
-  createSandboxSlot, familyTopology, launchSandboxSlot, lockVault, openShareExport, openTarget,
-  openWslSandbox, refreshAll, refreshPerksAll, refreshPerksOne, resetListViewAuto, runExportRtJson, select, selectAllDisplayed,
+  createSandboxSlot, familyTopology, launchSandboxSlot, lockVault, openAccountColab, openColabWorkspace, openShareExport, openTarget,
+  openWslSandbox, refreshAll, refreshColabOne, refreshPerksAll, refreshPerksOne, resetListViewAuto, runExportRtJson, select, selectAllDisplayed,
   switchNext, switchSandboxSlotAccount, toggleFamilyTree, visibleAccounts,
 } from "../lib/app";
+import { isColabA100Ready } from "../lib/colab";
 import { fuzzyScore } from "../lib/format";
 import {
   accountNeedsAuth, hasFamilyAttention, hasOpenFamilySeats, hasUrgentBilling, healthLabel, healthOf, isExternalFamilyMember,
@@ -49,6 +50,7 @@ function buildBaseCommands(accounts: readonly Account[]): Cmd[] {
     { id: "refresh", icon: RefreshCw, label: "刷新所有额度", keywords: "quota 额度 刷新", kbd: modLabel("⇧R"), run: refreshAll },
     { id: "select-all", icon: ListChecks, label: "全选 / 取消全选当前列表", keywords: "batch select all 全选 批量 勾选", kbd: modLabel("A"), run: selectAllDisplayed },
     ...(canIdeSandbox() ? [{ id: "clean-sb-cache", icon: Sparkles, label: "清理闲置 IDE 沙盒运行缓存", keywords: "sandbox cache clean 沙盒 缓存 清理 释放空间", run: () => void cleanIdleSandboxCache() }] : []),
+    { id: "colab-studio", icon: FileCode2, label: "打开 Colab A100 多单元格独立工作台", keywords: "colab a100 gpu notebook 工作台 多单元格 ipynb 独立窗口", kbd: modLabel("B"), run: () => void openColabWorkspace() },
     { id: "shortcuts", icon: Keyboard, label: "查看快捷键全览", keywords: "shortcuts keys help 快捷键 帮助 键位 ?", kbd: "?", run: () => app.set({ sheet: { kind: "shortcuts" } }) },
     { id: "settings", icon: Settings2, label: "打开设置", keywords: "settings 设置 代理", kbd: modLabel(","), run: () => app.set({ sheet: { kind: "settings" } }) },
   ];
@@ -115,12 +117,16 @@ function buildSelectedAccountCommands(sel: Account, sandboxes: readonly SandboxS
     }
   }
   if (!sel.chrome_profile) {
-    cmds.push({ id: "sync-perks-one", icon: RefreshCw, label: `同步 ${sel.email} 的权益与家庭组归属`, keywords: "perks flow colab family 家庭组 主号 同步 刷新 积分", run: () => refreshPerksOne(sel) });
+    cmds.push(
+      { id: "sync-perks-one", icon: RefreshCw, label: `同步 ${sel.email} 的权益与家庭组归属`, keywords: "perks flow colab family 家庭组 主号 同步 刷新 积分", run: () => refreshPerksOne(sel) },
+      { id: "refresh-colab-one", icon: Cpu, label: `极速刷新 ${sel.email} 的 Colab 计算单元`, keywords: "colab cu a100 gpu 算力 刷新 余额", run: () => void refreshColabOne(sel) },
+    );
   }
   cmds.push(
     { id: "open-sub", icon: ExternalLink, label: `打开 ${sel.email} 的订阅管理`, keywords: "subscription google one 订阅 退订 自动续费", run: () => openTarget(sel, "subscriptions") },
     { id: "open-flow", icon: ExternalLink, label: `打开 ${sel.email} 的 Flow`, keywords: "flow veo 视频 积分", run: () => openTarget(sel, "flow") },
-    { id: "open-colab", icon: ExternalLink, label: `打开 ${sel.email} 的 Colab`, keywords: "colab cu 计算单元 算力", run: () => openTarget(sel, "colab") },
+    { id: "open-colab-studio-one", icon: FileCode2, label: `在独立窗口打开 ${sel.email} 的 Colab 工作台`, keywords: "colab a100 gpu notebook 工作台 多单元格 ipynb 独立窗口", kbd: modLabel("B"), run: () => void openColabWorkspace(sel.id) },
+    { id: "open-colab", icon: Cpu, label: `干净打开 ${sel.email} 的 Colab`, keywords: "colab a100 gpu cu 计算单元 算力", run: () => void openAccountColab(sel, {}) },
     { id: "open-benefits", icon: ExternalLink, label: `打开 ${sel.email} 的 API 赠金领取页`, keywords: "benefits api 赠金 10 40 100 cloud", run: () => openTarget(sel, "benefits") },
   );
   return cmds;
@@ -146,6 +152,15 @@ function buildFilterAndClientCommands(
   }
   if (accounts.some((x) => isExternalFamilyMember(x, topo))) {
     cmds.push({ id: "f-fam-ext", icon: Users, label: "只看外部家庭组的号（主号不在本库）", keywords: "筛选 外部 家庭组 外组 非本库 external family", run: () => app.set({ filter: "all", scope: "family_external", tag: "", query: "" }) });
+  }
+  if (accounts.some((x) => isColabA100Ready(x))) {
+    cmds.push({
+      id: "f-colab-a100",
+      icon: Cpu,
+      label: "只看可开 Colab A100 的号（按 CU 排序）",
+      keywords: "筛选 colab a100 gpu cu 算力",
+      run: () => app.set({ filter: "all", scope: "colab_a100", tag: "", query: "", sort: "colab", sortDesc: true }),
+    });
   }
   cmds.push({
     id: "toggle-fam-tree",

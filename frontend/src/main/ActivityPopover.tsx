@@ -29,6 +29,7 @@ type ActivityFilter = typeof FILTER_ALL | typeof FILTER_SWITCH | typeof FILTER_A
 const KIND_LABELS: Record<string, string> = {
   switch: "切号",
   sandbox: "沙盒",
+  colab: "Colab",
   alert: "告警",
   auth: "授权",
   perks: "权益",

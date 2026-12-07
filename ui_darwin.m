@@ -7,14 +7,18 @@
 #import <WebKit/WebKit.h>
 #include "_cgo_export.h"
 
-enum { kMain = 0, kMini = 1 };
+enum { kMain = 0, kMini = 1, kColab = 2 };
 static const CGFloat kMainW = 1320, kMainH = 820, kMainMinW = 720, kMainMinH = 520;
+static const CGFloat kColabW = 1120, kColabH = 800;
 static const CGFloat kMiniW = 400, kMiniH = 486;
 static NSString *const kFrameName = @"gamMain";
+static NSString *const kColabFrameName = @"gamColab";
 static NSString *const kAppName = @"谷歌账号管理";
 
 static void showMain(void);
 static void closeMain(void);
+static void showColab(long long accountID);
+static void closeColab(void);
 static void showMini(void);
 static void hideMini(void);
 static void toggleMini(void);
@@ -52,6 +56,8 @@ static int gModal;                  // 正在显示网页触发的弹框：期�
 static BOOL gCloseAfterFullScreen;  // 全屏时点关闭：先退出全屏再收起
 static NSWindow *gMain;
 static WKWebView *gMainView;
+static NSWindow *gColab;
+static WKWebView *gColabView;
 static GamPanel *gMini;
 static WKWebView *gMiniView;
 static NSStatusItem *gStatus;
@@ -86,7 +92,7 @@ static BOOL isLocalURL(NSURL *u) {
 	return [host isEqualToString:own] || [host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] || [host isEqualToString:@"::1"];
 }
 
-static WKWebView *makeWebView(int tag, NSRect frame) {
+static WKWebView *makeWebViewWithPage(int tag, NSRect frame, NSString *page) {
 	WKUserContentController *ucc = [WKUserContentController new];
 	GamScriptHandler *h = [GamScriptHandler new];
 	h.tag = tag;
@@ -106,9 +112,13 @@ static WKWebView *makeWebView(int tag, NSRect frame) {
 	v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 	v.navigationDelegate = gCtl;
 	v.UIDelegate = gCtl;
-	NSString *page = [gPageURL stringByAppendingString:tag == kMini ? @"mini.html?shell=mac" : @"?shell=mac"];
 	[v loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:page]]];
 	return v;
+}
+
+static WKWebView *makeWebView(int tag, NSRect frame) {
+	NSString *page = [gPageURL stringByAppendingString:tag == kMini ? @"mini.html?shell=mac" : @"?shell=mac"];
+	return makeWebViewWithPage(tag, frame, page);
 }
 
 static void releaseWebView(WKWebView *v) {
@@ -187,6 +197,73 @@ static void closeMain(void) {
 		return;
 	}
 	dispatch_async(dispatch_get_main_queue(), ^{ destroyMain(); }); // 不在 windowShouldClose 回调里直接关
+}
+
+// ---------- Colab 多单元格独立工作台窗口 ----------
+
+static void createColab(long long accountID) {
+	NSRect vis = (NSScreen.mainScreen ?: NSScreen.screens.firstObject).visibleFrame;
+	CGFloat w = MIN(kColabW, vis.size.width), h = MIN(kColabH, vis.size.height);
+	NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+	                          NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
+	NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h) styleMask:style backing:NSBackingStoreBuffered defer:NO];
+	win.releasedWhenClosed = NO;
+	win.title = @"Colab A100 工作台 — 谷歌账号管理";
+	win.titlebarAppearsTransparent = YES;
+	win.titleVisibility = NSWindowTitleHidden;
+	win.backgroundColor = NSColor.windowBackgroundColor;
+	win.contentMinSize = NSMakeSize(MIN(kMainMinW, w), MIN(kMainMinH, h));
+	win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+	win.tabbingMode = NSWindowTabbingModeDisallowed;
+	[win center];
+	[win setFrameUsingName:kColabFrameName];
+	[win setFrameAutosaveName:kColabFrameName];
+
+	NSString *suffix = accountID > 0
+	    ? [NSString stringWithFormat:@"?shell=mac&view=colab&account=%lld", accountID]
+	    : @"?shell=mac&view=colab";
+	WKWebView *v = makeWebViewWithPage(kColab, win.contentView.bounds, [gPageURL stringByAppendingString:suffix]);
+	win.contentView = v;
+	win.initialFirstResponder = v;
+	win.delegate = gCtl;
+	gColab = win;
+	gColabView = v;
+}
+
+static void destroyColab(void) {
+	NSWindow *w = gColab;
+	WKWebView *v = gColabView;
+	gColab = nil;
+	gColabView = nil;
+	if (!w) return;
+	[w saveFrameUsingName:kColabFrameName];
+	[w setFrameAutosaveName:@""];
+	w.delegate = nil;
+	releaseWebView(v);
+	[w orderOut:nil];
+	[w close];
+}
+
+static void showColab(long long accountID) {
+	if (!gColab) {
+		createColab(accountID);
+	} else if (accountID > 0 && gColabView) {
+		NSString *js = [NSString stringWithFormat:@"window.gamColabSelect && window.gamColabSelect(%lld)", accountID];
+		[gColabView evaluateJavaScript:js completionHandler:nil];
+	}
+	if (gColab.miniaturized) [gColab deminiaturize:nil];
+	activateApp();
+	[gColab makeKeyAndOrderFront:nil];
+	[gColab orderFrontRegardless];
+}
+
+static void closeColab(void) {
+	if (!gColab) return;
+	if (!gLightweight) {
+		[gColab orderOut:nil];
+		return;
+	}
+	dispatch_async(dispatch_get_main_queue(), ^{ destroyColab(); });
 }
 
 // ---------- 菜单栏小窗 ----------
@@ -411,6 +488,7 @@ static void buildStatusItem(void) {
 
 	gStatusMenu = [NSMenu new];
 	addItem(gStatusMenu, @"打开主控制台", @selector(openMain:), @"").target = gCtl;
+	addItem(gStatusMenu, @"Colab A100 工作台", @selector(openColab:), @"").target = gCtl;
 	addItem(gStatusMenu, @"额度小窗", @selector(openMini:), @"").target = gCtl;
 	[gStatusMenu addItem:NSMenuItem.separatorItem];
 	addItem(gStatusMenu, @"退出", @selector(terminate:), @"").target = NSApp;
@@ -478,12 +556,14 @@ static NSAlert *newAlert(NSString *msg) {
 }
 
 - (void)openMain:(id)sender { hideMini(); showMain(); }
+- (void)openColab:(id)sender { hideMini(); showColab(0); }
 - (void)openMini:(id)sender { showMini(); }
 
 // NSWindowDelegate
 
 - (BOOL)windowShouldClose:(NSWindow *)w {
 	if (w == gMain) closeMain();
+	else if (w == gColab) closeColab();
 	else if (w == gMini) hideMini();
 	return NO;
 }
@@ -596,6 +676,12 @@ void gamShowMainAsync(void) {
 	});
 }
 
+void gamShowColabAsync(long long accountID) {
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (gRunning) showColab(accountID);
+	});
+}
+
 void gamApplyPrefsAsync(void) {
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (gRunning) applyPrefs();
@@ -609,7 +695,7 @@ void gamQuit(void) { [NSApp terminate:nil]; }
 // gamDragWindow：网页顶栏按下鼠标时发来 window:drag，交给系统拖动窗口。
 // 消息是异步到达的，当前事件不一定还是那次按下，就按鼠标当前位置补一个按下事件。
 void gamDragWindow(int tag) {
-	NSWindow *w = tag == kMini ? gMini : gMain;
+	NSWindow *w = tag == kMini ? gMini : (tag == kColab ? gColab : gMain);
 	if (!w || (NSEvent.pressedMouseButtons & 1) == 0) return; // 已经松开了
 	NSEvent *e = NSApp.currentEvent;
 	if (e.type != NSEventTypeLeftMouseDown || e.window != w) {
@@ -628,8 +714,8 @@ void gamDragWindow(int tag) {
 
 // gamZoomWindow：双击网页顶栏，按系统设置「连按窗口标题栏以」缩放或最小化。
 void gamZoomWindow(int tag) {
-	NSWindow *w = gMain;
-	if (tag != kMain || !w) return;
+	NSWindow *w = tag == kColab ? gColab : (tag == kMain ? gMain : nil);
+	if (!w) return;
 	NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
 	NSString *act = [d stringForKey:@"AppleActionOnDoubleClick"];
 	if ([act isEqualToString:@"None"]) return;

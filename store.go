@@ -34,8 +34,9 @@ type Account struct {
 	CreatedAt      int64    `json:"created_at"`
 
 	// 只写：提交时非空才覆盖，返回给界面前清空。
-	RefreshToken string `json:"refresh_token,omitempty"`
-	Password     string `json:"password,omitempty"`    // 账号密码，明文保存
+	RefreshToken      string `json:"refresh_token,omitempty"`
+	ColabRefreshToken string `json:"colab_refresh_token,omitempty"`
+	Password          string `json:"password,omitempty"`    // 账号密码，明文保存
 	TotpSecret   string `json:"totp_secret,omitempty"` // 2FA 密钥（规范化的 Base32），明文保存
 	// 提交时为 true 表示清除已保存的密码 / 2FA 密钥（同时填了新值则以新值为准）。
 	ClearPassword bool `json:"clear_password,omitempty"`
@@ -136,6 +137,7 @@ func (a *Account) normalize() error {
 	a.ProfileDir = strings.TrimSpace(a.ProfileDir)
 	a.ChromeProfile = strings.TrimSpace(a.ChromeProfile)
 	a.RefreshToken = strings.TrimSpace(a.RefreshToken)
+	a.ColabRefreshToken = strings.TrimSpace(a.ColabRefreshToken)
 
 	if at := strings.IndexByte(a.Email, '@'); at <= 0 || at == len(a.Email)-1 {
 		return errors.New("邮箱格式不对")
@@ -277,6 +279,29 @@ CREATE TABLE IF NOT EXISTS sandbox_slots (
 	last_sync_at INTEGER NOT NULL DEFAULT 0,
 	updated_at   INTEGER NOT NULL DEFAULT 0,
 	created_at   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS colab_bookmarks (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	name       TEXT    NOT NULL,
+	url        TEXT    NOT NULL,
+	gpu        TEXT    NOT NULL DEFAULT 'A100',
+	high_ram   INTEGER NOT NULL DEFAULT 1,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS colab_sessions (
+	id             INTEGER PRIMARY KEY AUTOINCREMENT,
+	account_id     INTEGER NOT NULL UNIQUE,
+	name           TEXT    NOT NULL DEFAULT '',
+	gpu            TEXT    NOT NULL DEFAULT 'A100',
+	high_ram       INTEGER NOT NULL DEFAULT 1,
+	mount_drive    INTEGER NOT NULL DEFAULT 1,
+	checkpoint_dir TEXT    NOT NULL DEFAULT 'colab_checkpoints',
+	startup_code   TEXT    NOT NULL DEFAULT '',
+	cells_json     TEXT    NOT NULL DEFAULT '',
+	auto_resume    INTEGER NOT NULL DEFAULT 1,
+	created_at     INTEGER NOT NULL,
+	updated_at     INTEGER NOT NULL
 );`
 
 func OpenStore(path string) (*Store, error) {
@@ -306,11 +331,16 @@ func OpenStore(path string) (*Store, error) {
 		{"service_checked_at", `INTEGER NOT NULL DEFAULT 0`},
 		{"perks_json", `TEXT NOT NULL DEFAULT ''`},
 		{"perks_at", `INTEGER NOT NULL DEFAULT 0`},
+		{"colab_refresh_token", `TEXT NOT NULL DEFAULT ''`},
 	} {
 		if err := addColumnIfMissing(db, "accounts", c.name, c.def); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("升级数据库：%w", err)
 		}
+	}
+	if err := addColumnIfMissing(db, "colab_sessions", "cells_json", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("升级数据库：%w", err)
 	}
 	return &Store{db: db}, nil
 }
@@ -339,14 +369,14 @@ func addColumnIfMissing(db *sql.DB, table, column, def string) error {
 }
 
 const accountCols = `id, email, note, tags, login_date, risk_days, pwd_changed_date, proxy, profile_dir, chrome_profile, created_at,
-	refresh_token, quota_json, quota_error, quota_at, password, totp_secret, pending_password, previous_password, device_profile, switched_at,
+	refresh_token, colab_refresh_token, quota_json, quota_error, quota_at, password, totp_secret, pending_password, previous_password, device_profile, switched_at,
 	service_disabled, service_error_id, appeal_at, service_checked_at, perks_json, perks_at`
 
 func scanAccount(row interface{ Scan(...any) error }) (Account, error) {
 	var a Account
 	var tagsRaw string
 	err := row.Scan(&a.ID, &a.Email, &a.Note, &tagsRaw, &a.LoginDate, &a.RiskDays, &a.PwdChangedDate, &a.Proxy, &a.ProfileDir, &a.ChromeProfile, &a.CreatedAt,
-		&a.RefreshToken, &a.QuotaJSON, &a.QuotaError, &a.QuotaAt, &a.Password, &a.TotpSecret, &a.PendingPassword, &a.PreviousPassword, &a.DeviceProfile, &a.SwitchedAt,
+		&a.RefreshToken, &a.ColabRefreshToken, &a.QuotaJSON, &a.QuotaError, &a.QuotaAt, &a.Password, &a.TotpSecret, &a.PendingPassword, &a.PreviousPassword, &a.DeviceProfile, &a.SwitchedAt,
 		&a.ServiceDisabled, &a.ServiceErrorID, &a.AppealAt, &a.ServiceCheckedAt, &a.PerksJSON, &a.PerksAt)
 	a.Tags = decodeTags(tagsRaw)
 	return a, err
@@ -387,10 +417,10 @@ func (s *Store) CreateAccount(a *Account) error {
 	if a.CreatedAt == 0 {
 		a.CreatedAt = time.Now().Unix()
 	}
-	res, err := s.db.Exec(`INSERT INTO accounts (email, note, tags, login_date, risk_days, pwd_changed_date, proxy, profile_dir, chrome_profile, created_at, refresh_token,
+	res, err := s.db.Exec(`INSERT INTO accounts (email, note, tags, login_date, risk_days, pwd_changed_date, proxy, profile_dir, chrome_profile, created_at, refresh_token, colab_refresh_token,
 		quota_json, quota_at, password, totp_secret, pending_password, previous_password, device_profile, perks_json, perks_at, service_disabled, service_error_id, appeal_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.Email, a.Note, encodeTags(a.Tags), a.LoginDate, a.RiskDays, a.PwdChangedDate, a.Proxy, a.ProfileDir, a.ChromeProfile, a.CreatedAt, a.RefreshToken,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.Email, a.Note, encodeTags(a.Tags), a.LoginDate, a.RiskDays, a.PwdChangedDate, a.Proxy, a.ProfileDir, a.ChromeProfile, a.CreatedAt, a.RefreshToken, a.ColabRefreshToken,
 		a.QuotaJSON, a.QuotaAt, a.Password, a.TotpSecret, a.PendingPassword, a.PreviousPassword, a.DeviceProfile, a.PerksJSON, a.PerksAt, a.ServiceDisabled, a.ServiceErrorID, a.AppealAt)
 	if isUniqueErr(err) {
 		return ErrDuplicate
@@ -412,11 +442,11 @@ func (s *Store) UpdateImported(a Account) error {
 	}
 	defer tx.Rollback()
 	if err := affectedOne(tx.Exec(`UPDATE accounts SET note = ?, tags = ?, login_date = ?, risk_days = ?, pwd_changed_date = ?, proxy = ?,
-		refresh_token = ?, quota_json = ?, quota_error = ?, quota_at = ?, password = ?, totp_secret = ?,
+		refresh_token = ?, colab_refresh_token = ?, quota_json = ?, quota_error = ?, quota_at = ?, password = ?, totp_secret = ?,
 		pending_password = ?, previous_password = ?, device_profile = ?, perks_json = ?, perks_at = ?,
 		service_disabled = ?, service_error_id = ?, appeal_at = ? WHERE id = ?`,
 		a.Note, encodeTags(a.Tags), a.LoginDate, a.RiskDays, a.PwdChangedDate, a.Proxy,
-		a.RefreshToken, a.QuotaJSON, a.QuotaError, a.QuotaAt, a.Password, a.TotpSecret,
+		a.RefreshToken, a.ColabRefreshToken, a.QuotaJSON, a.QuotaError, a.QuotaAt, a.Password, a.TotpSecret,
 		a.PendingPassword, a.PreviousPassword, a.DeviceProfile, a.PerksJSON, a.PerksAt,
 		a.ServiceDisabled, a.ServiceErrorID, a.AppealAt, a.ID)); err != nil {
 		return err
@@ -446,10 +476,10 @@ func (s *Store) UpsertShareAccount(incoming Account, matchID int64, merge func(c
 		if incoming.CreatedAt == 0 {
 			incoming.CreatedAt = time.Now().Unix()
 		}
-		res, err := tx.Exec(`INSERT INTO accounts (email, note, tags, login_date, risk_days, pwd_changed_date, proxy, profile_dir, chrome_profile, created_at, refresh_token,
+		res, err := tx.Exec(`INSERT INTO accounts (email, note, tags, login_date, risk_days, pwd_changed_date, proxy, profile_dir, chrome_profile, created_at, refresh_token, colab_refresh_token,
 			quota_json, quota_at, password, totp_secret, pending_password, previous_password, device_profile, perks_json, perks_at, service_disabled, service_error_id, appeal_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			incoming.Email, incoming.Note, encodeTags(incoming.Tags), incoming.LoginDate, incoming.RiskDays, incoming.PwdChangedDate, incoming.Proxy, incoming.ProfileDir, incoming.ChromeProfile, incoming.CreatedAt, incoming.RefreshToken,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			incoming.Email, incoming.Note, encodeTags(incoming.Tags), incoming.LoginDate, incoming.RiskDays, incoming.PwdChangedDate, incoming.Proxy, incoming.ProfileDir, incoming.ChromeProfile, incoming.CreatedAt, incoming.RefreshToken, incoming.ColabRefreshToken,
 			incoming.QuotaJSON, incoming.QuotaAt, incoming.Password, incoming.TotpSecret, incoming.PendingPassword, incoming.PreviousPassword, incoming.DeviceProfile, incoming.PerksJSON, incoming.PerksAt, incoming.ServiceDisabled, incoming.ServiceErrorID, incoming.AppealAt)
 		if isUniqueErr(err) {
 			return "", Account{}, ErrDuplicate
@@ -474,11 +504,11 @@ func (s *Store) UpsertShareAccount(incoming Account, matchID int64, merge func(c
 		return importUnchanged, cur, nil
 	}
 	if err := affectedOne(tx.Exec(`UPDATE accounts SET note = ?, tags = ?, login_date = ?, risk_days = ?, pwd_changed_date = ?, proxy = ?,
-		refresh_token = ?, quota_json = ?, quota_error = ?, quota_at = ?, password = ?, totp_secret = ?,
+		refresh_token = ?, colab_refresh_token = ?, quota_json = ?, quota_error = ?, quota_at = ?, password = ?, totp_secret = ?,
 		pending_password = ?, previous_password = ?, device_profile = ?, perks_json = ?, perks_at = ?,
 		service_disabled = ?, service_error_id = ?, appeal_at = ? WHERE id = ?`,
 		cur.Note, encodeTags(cur.Tags), cur.LoginDate, cur.RiskDays, cur.PwdChangedDate, cur.Proxy,
-		cur.RefreshToken, cur.QuotaJSON, cur.QuotaError, cur.QuotaAt, cur.Password, cur.TotpSecret,
+		cur.RefreshToken, cur.ColabRefreshToken, cur.QuotaJSON, cur.QuotaError, cur.QuotaAt, cur.Password, cur.TotpSecret,
 		cur.PendingPassword, cur.PreviousPassword, cur.DeviceProfile, cur.PerksJSON, cur.PerksAt,
 		cur.ServiceDisabled, cur.ServiceErrorID, cur.AppealAt, cur.ID)); err != nil {
 		return "", Account{}, err
@@ -496,10 +526,12 @@ func (s *Store) UpdateAccount(a Account) error {
 	setTotp := a.TotpSecret != "" || a.ClearTotp
 	res, err := s.db.Exec(`UPDATE accounts SET email = ?, note = ?, login_date = ?, risk_days = ?, pwd_changed_date = ?, proxy = ?, profile_dir = ?, chrome_profile = ?,
 		refresh_token = CASE WHEN ? = '' THEN refresh_token ELSE ? END,
+		colab_refresh_token = CASE WHEN ? = '' THEN colab_refresh_token ELSE ? END,
 		password = CASE WHEN ? THEN ? ELSE password END,
 		totp_secret = CASE WHEN ? THEN ? ELSE totp_secret END
 		WHERE id = ?`,
-		a.Email, a.Note, a.LoginDate, a.RiskDays, a.PwdChangedDate, a.Proxy, a.ProfileDir, a.ChromeProfile, a.RefreshToken, a.RefreshToken,
+		a.Email, a.Note, a.LoginDate, a.RiskDays, a.PwdChangedDate, a.Proxy, a.ProfileDir, a.ChromeProfile,
+		a.RefreshToken, a.RefreshToken, a.ColabRefreshToken, a.ColabRefreshToken,
 		setPassword, a.Password, setTotp, a.TotpSecret, a.ID)
 	if isUniqueErr(err) {
 		return ErrDuplicate
@@ -513,6 +545,10 @@ func (s *Store) SetTags(id int64, tags []string) error {
 
 func (s *Store) SetRefreshToken(id int64, token string) error {
 	return affectedOne(s.db.Exec(`UPDATE accounts SET refresh_token = ? WHERE id = ?`, token, id))
+}
+
+func (s *Store) SetColabRefreshToken(id int64, token string) error {
+	return affectedOne(s.db.Exec(`UPDATE accounts SET colab_refresh_token = ? WHERE id = ?`, token, id))
 }
 
 func (s *Store) SetPendingPassword(id int64, pw string) error {

@@ -1,7 +1,8 @@
 import { AnimatePresence, motion } from "motion/react";
-import { AlertTriangle, ArrowDownUp, Check, GitBranch, Search, SlidersHorizontal, Sparkles, Tag, Users, X } from "lucide-react";
+import { AlertTriangle, ArrowDownUp, Check, Cpu, GitBranch, Search, SlidersHorizontal, Sparkles, Tag, Users, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { app, familyTopology, resetListViewAuto, select, setListView, toggleFamilyTree, toggleListCol, visibleAccounts } from "../lib/app";
+import { isColabA100Ready } from "../lib/colab";
 import { countColumnData, desiredColumns, LIST_COLUMNS } from "../lib/columns";
 import {
   accountNeedsAuth, accountNeedsPassword, hasFamilyAttention, hasUrgentBilling, healthOf, isExternalFamilyMember, openFamilySeatsOf, tierGroupOf,
@@ -14,12 +15,31 @@ import { TagChip, tagHue } from "../ui/display";
 import { Segmented, Switch, type SegItem } from "../ui/form";
 import { Menu, Popover } from "../ui/overlay";
 
-export function Toolbar() {
-  const counts = useStore(
+interface ToolbarCounts {
+  all: number;
+  disabled: number;
+  password: number;
+  auth: number;
+  risk: number;
+  changed: number;
+  billing: number;
+  colabA100: number;
+  familyOpen: number;
+  familySeats: number;
+  familyDue: number;
+  familyExternal: number;
+  hasFamilyAny: number;
+  ultra: number;
+  pro: number;
+  free: number;
+}
+
+function useToolbarCounts(): ToolbarCounts {
+  return useStore(
     app,
     (s) => {
-      const c = {
-        all: 0, disabled: 0, password: 0, auth: 0, risk: 0, changed: 0, billing: 0,
+      const c: ToolbarCounts = {
+        all: 0, disabled: 0, password: 0, auth: 0, risk: 0, changed: 0, billing: 0, colabA100: 0,
         familyOpen: 0, familySeats: 0, familyDue: 0, familyExternal: 0, hasFamilyAny: 0,
         ultra: 0, pro: 0, free: 0,
       };
@@ -33,6 +53,7 @@ export function Toolbar() {
         if (h === "risk") c.risk++;
         if (h === "changed") c.changed++;
         if (hasUrgentBilling(a)) c.billing++;
+        if (isColabA100Ready(a)) c.colabA100++;
         const openSeats = openFamilySeatsOf(a);
         if (openSeats > 0) {
           c.familyOpen++;
@@ -48,6 +69,71 @@ export function Toolbar() {
     },
     shallowEqual,
   );
+}
+
+function ToolbarScopeBadges({ counts, scope }: { counts: ToolbarCounts; scope: Scope }) {
+  return (
+    <AnimatePresence initial={false}>
+      {(counts.billing > 0 || scope === "billing") && (
+        <motion.button
+          key="billing-scope"
+          type="button"
+          initial={{ opacity: 0, scale: 0.9 }}
+          animate={{ opacity: 1, scale: 1, transition: spring.snap }}
+          exit={{ opacity: 0, scale: 0.9, transition: fade.out }}
+          title="5 天内即将自动扣费或已过扣费日待核实的号"
+          onClick={() => app.set({ scope: scope === "billing" ? "all" : "billing" })}
+          className={cx(
+            "inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors duration-[120ms]",
+            scope === "billing" ? "bg-danger-dot text-white shadow-thumb" : "bg-danger-soft text-danger hover:brightness-95",
+          )}
+        >
+          <AlertTriangle size={12} strokeWidth={2.2} />
+          <span className="tnum">{counts.billing} 待退订</span>
+        </motion.button>
+      )}
+      {(counts.familyDue > 0 || scope === "family_due") && (
+        <motion.button
+          key="family-due-scope"
+          type="button"
+          initial={{ opacity: 0, scale: 0.9 }}
+          animate={{ opacity: 1, scale: 1, transition: spring.snap }}
+          exit={{ opacity: 0, scale: 0.9, transition: fade.out }}
+          title="家庭组有拼车席位 3 天内到期/已超期，或漏开 Google One 家庭共享"
+          onClick={() => app.set({ scope: scope === "family_due" ? "all" : "family_due" })}
+          className={cx(
+            "inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors duration-[120ms]",
+            scope === "family_due" ? "bg-warn-dot text-white shadow-thumb" : "bg-warn-soft text-warn hover:brightness-95",
+          )}
+        >
+          <Users size={12} strokeWidth={2.2} />
+          <span className="tnum">{counts.familyDue} 车位待办</span>
+        </motion.button>
+      )}
+      {scope === "colab_a100" && (
+        <motion.button
+          key="colab-a100-scope"
+          type="button"
+          initial={{ opacity: 0, scale: 0.9 }}
+          animate={{ opacity: 1, scale: 1, transition: spring.snap }}
+          exit={{ opacity: 0, scale: 0.9, transition: fade.out }}
+          title="当前仅显示具备 Colab A100 资格且有 CU 余量的账号，点击退出筛选"
+          onClick={() => app.set({ scope: "all" })}
+          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-ok-dot px-2.5 text-xs font-medium text-white shadow-thumb transition-colors duration-[120ms] hover:brightness-95"
+        >
+          <Cpu size={12} strokeWidth={2.2} />
+          <span className="tnum">{counts.colabA100} 可开 A100</span>
+          <X size={11} strokeWidth={2.4} />
+        </motion.button>
+      )}
+    </AnimatePresence>
+  );
+}
+
+const SPECIAL_SCOPES = new Set<Scope>(["billing", "family_open", "family_due", "family_external", "colab_a100"]);
+
+export function Toolbar() {
+  const counts = useToolbarCounts();
   const filter = useStore(app, (s) => s.filter);
   const scope = useStore(app, (s) => s.scope);
   const segWrap = useRef<HTMLDivElement>(null);
@@ -77,7 +163,6 @@ export function Toolbar() {
     { value: "risk", label: "风控中", count: counts.risk, title: "还在风控期内的号" },
     { value: "changed", label: "已改密", count: counts.changed },
   ];
-  // 订阅档位快速筛选：只列出有号的档位（正在看的那档即使清零也保留，方便点回「全部」）。
   const tierItems: SegItem<Scope>[] = [
     { value: "all", label: "全部档位" },
     ...(["ultra", "pro", "free"] as TierGroup[])
@@ -94,50 +179,13 @@ export function Toolbar() {
         <Segmented id="filter" items={items} value={filter} onChange={(f) => app.set({ filter: f })} />
       </div>
       <div className="flex min-w-[220px] flex-1 items-center justify-end gap-1.5 sm:flex-initial">
-        <AnimatePresence initial={false}>
-          {(counts.billing > 0 || scope === "billing") && (
-            <motion.button
-              key="billing-scope"
-              type="button"
-              initial={{ opacity: 0, scale: 0.9 }}
-              animate={{ opacity: 1, scale: 1, transition: spring.snap }}
-              exit={{ opacity: 0, scale: 0.9, transition: fade.out }}
-              title="5 天内即将自动扣费或已过扣费日待核实的号"
-              onClick={() => app.set({ scope: scope === "billing" ? "all" : "billing" })}
-              className={cx(
-                "inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors duration-[120ms]",
-                scope === "billing" ? "bg-danger-dot text-white shadow-thumb" : "bg-danger-soft text-danger hover:brightness-95",
-              )}
-            >
-              <AlertTriangle size={12} strokeWidth={2.2} />
-              <span className="tnum">{counts.billing} 待退订</span>
-            </motion.button>
-          )}
-          {(counts.familyDue > 0 || scope === "family_due") && (
-            <motion.button
-              key="family-due-scope"
-              type="button"
-              initial={{ opacity: 0, scale: 0.9 }}
-              animate={{ opacity: 1, scale: 1, transition: spring.snap }}
-              exit={{ opacity: 0, scale: 0.9, transition: fade.out }}
-              title="家庭组有拼车席位 3 天内到期/已超期，或漏开 Google One 家庭共享"
-              onClick={() => app.set({ scope: scope === "family_due" ? "all" : "family_due" })}
-              className={cx(
-                "inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors duration-[120ms]",
-                scope === "family_due" ? "bg-warn-dot text-white shadow-thumb" : "bg-warn-soft text-warn hover:brightness-95",
-              )}
-            >
-              <Users size={12} strokeWidth={2.2} />
-              <span className="tnum">{counts.familyDue} 车位待办</span>
-            </motion.button>
-          )}
-        </AnimatePresence>
+        <ToolbarScopeBadges counts={counts} scope={scope} />
         {tierItems.length > 1 && (
           <Segmented
             id="tier"
             size="sm"
             items={tierItems}
-            value={scope === "billing" || scope === "family_open" || scope === "family_due" || scope === "family_external" ? "all" : scope}
+            value={SPECIAL_SCOPES.has(scope) ? "all" : scope}
             onChange={(v) => app.set({ scope: v })}
           />
         )}

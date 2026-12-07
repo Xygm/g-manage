@@ -8,6 +8,7 @@ package main
 import (
 	"log"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -79,6 +80,7 @@ const (
 	wmShowMain       = wmApp + 2
 	wmApplyPrefs     = wmApp + 3
 	wmRecoverWebView = wmApp + 4
+	wmShowColab      = wmApp + 5
 	waInactive       = 0
 	hwndTopmost      = ^uintptr(0)     // -1
 	hwndNoTopmost    = ^uintptr(0) - 1 // -2
@@ -100,9 +102,10 @@ const (
 	mfString       = 0x0000
 	mfSeparator    = 0x0800
 
-	trayMenuShowMain = 1
-	trayMenuShowMini = 2
-	trayMenuQuit     = 3
+	trayMenuShowMain  = 1
+	trayMenuShowMini  = 2
+	trayMenuQuit      = 3
+	trayMenuShowColab = 4
 
 	smCxScreen = 0
 	smCyScreen = 1
@@ -123,9 +126,10 @@ const (
 	captionColorLight           = 0x00F4F2F2 // COLORREF BGR = #F2F2F4（与页面浅色 --tray 一致）
 	captionColorDark            = 0x000D0B0B // COLORREF BGR = #0B0B0D（与页面深色 --tray 一致）
 
-	mainWidth, mainHeight = 1320, 820
-	miniWidth, miniHeight = 400, 486
-	trayIconID            = 1
+	mainWidth, mainHeight   = 1320, 820
+	miniWidth, miniHeight   = 400, 486
+	colabWidth, colabHeight = 1120, 800
+	trayIconID              = 1
 	miniDebounceWindow    = 400 * time.Millisecond
 )
 
@@ -183,24 +187,32 @@ type notifyIconData struct {
 	BalloonIcon     uintptr
 }
 
+type winKind int
+
+const (
+	winMain  winKind = 0
+	winMini  winKind = 1
+	winColab winKind = 2
+)
+
 type webWindow struct {
 	hwnd uintptr
 	view *webViewHost
-	mini bool
+	kind winKind
 }
 
 // uiState 只在界面线程上读写；trayHwnd 供其它线程 PostMessage。
 var ui struct {
-	pageURL, dataDir string
-	loadPrefs        func() UIPrefs
-	prefs            UIPrefs
-	instance         windows.Handle
-	icon, iconBig    uintptr // 程序图标：小尺寸给托盘和标题栏，大尺寸给 Alt+Tab 和任务栏
-	main, mini       *webWindow
-	windows          map[uintptr]*webWindow
-	trayOK           bool
-	taskbarCreated   uintptr
-	miniHiddenAt     time.Time
+	pageURL, dataDir  string
+	loadPrefs         func() UIPrefs
+	prefs             UIPrefs
+	instance          windows.Handle
+	icon, iconBig     uintptr // 程序图标：小尺寸给托盘和标题栏，大尺寸给 Alt+Tab 和任务栏
+	main, mini, colab *webWindow
+	windows           map[uintptr]*webWindow
+	trayOK            bool
+	taskbarCreated    uintptr
+	miniHiddenAt      time.Time
 	// creating 为 true 表示正在创建 WebView2：创建期间 Embed 会在内部跑消息循环，这时再收到托盘点击
 	// 会重入、嵌套再创建一个（本机见过连点托盘后堆出 9 个空小窗、一个都没显示出来）。
 	creating bool
@@ -323,6 +335,10 @@ func runUI(pageURL, dataDir string, loadPrefs func() UIPrefs) {
 }
 
 func shutdownWindows() {
+	if ui.colab != nil {
+		destroyWebWindow(ui.colab)
+		ui.colab = nil
+	}
 	if ui.mini != nil {
 		destroyWebWindow(ui.mini)
 		ui.mini = nil
@@ -348,8 +364,9 @@ func destroyWebWindow(w *webWindow) {
 	}
 }
 
-func recoverWebWindow(mini bool) {
-	if mini {
+func recoverWebWindow(kind winKind) {
+	switch kind {
+	case winMini:
 		if ui.mini == nil {
 			return
 		}
@@ -360,17 +377,28 @@ func recoverWebWindow(mini bool) {
 			log.Printf("小窗 WebView2 已自动重建")
 			showMini()
 		}
-		return
-	}
-	if ui.main == nil {
-		return
-	}
-	wasVisible := isVisible(ui.main.hwnd)
-	destroyWebWindow(ui.main)
-	ui.main = nil
-	if wasVisible {
-		log.Printf("主控制台 WebView2 已自动重建")
-		_ = showMain()
+	case winColab:
+		if ui.colab == nil {
+			return
+		}
+		wasVisible := isVisible(ui.colab.hwnd)
+		destroyWebWindow(ui.colab)
+		ui.colab = nil
+		if wasVisible {
+			log.Printf("Colab 工作台 WebView2 已自动重建")
+			showColab(0)
+		}
+	default:
+		if ui.main == nil {
+			return
+		}
+		wasVisible := isVisible(ui.main.hwnd)
+		destroyWebWindow(ui.main)
+		ui.main = nil
+		if wasVisible {
+			log.Printf("主控制台 WebView2 已自动重建")
+			_ = showMain()
+		}
 	}
 }
 
@@ -384,16 +412,19 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		w.view.NotifyParentWindowPositionChanged()
 	case msg == wmActivate && w != nil:
 		if wp&0xffff == waInactive {
-			if w.mini && !ui.prefs.MiniPinned {
+			if w.kind == winMini && !ui.prefs.MiniPinned {
 				hideMini()
 			}
 		} else if w.view != nil {
 			w.view.Focus()
 		}
 	case msg == wmClose && w != nil:
-		if w.mini {
+		switch w.kind {
+		case winMini:
 			hideMini()
-		} else {
+		case winColab:
+			closeColab()
+		default:
 			closeMain()
 		}
 		return 0
@@ -413,6 +444,9 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 	case msg == wmShowMain:
 		showMain()
 		return 0
+	case msg == wmShowColab:
+		showColab(int64(wp))
+		return 0
 	case msg == wmApplyPrefs:
 		ui.prefs = ui.loadPrefs()
 		if ui.mini != nil && isVisible(ui.mini.hwnd) {
@@ -420,7 +454,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		}
 		return 0
 	case msg == wmRecoverWebView:
-		recoverWebWindow(wp != 0)
+		recoverWebWindow(winKind(wp))
 		return 0
 	case msg == ui.taskbarCreated && msg != 0:
 		ui.trayOK = addTrayIcon()
@@ -431,14 +465,17 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 }
 
 // createWebWindow 创建窗口并记录耗时：创建卡住时日志里能看到只有开始没有结束。
-func createWebWindow(mini bool) *webWindow {
+func createWebWindow(kind winKind, accountID int64) *webWindow {
 	name := "主控制台"
-	if mini {
+	switch kind {
+	case winMini:
 		name = "小窗"
+	case winColab:
+		name = "Colab 工作台"
 	}
 	start := time.Now()
 	log.Printf("开始创建%s", name)
-	w := newWebWindow(mini, name)
+	w := newWebWindow(kind, name, accountID)
 	if w == nil {
 		log.Printf("创建%s失败", name)
 	} else {
@@ -447,33 +484,37 @@ func createWebWindow(mini bool) *webWindow {
 	return w
 }
 
-func newWebWindow(mini bool, label string) *webWindow {
-	var hwnd uintptr
-	if mini {
-		hwnd = createWin32Window(wsExToolWindow, "gamMini", "谷歌账号管理", wsPopup|wsClipChildren, 0, 0, miniWidth, miniHeight)
+func createTopLevelHWND(kind winKind) uintptr {
+	if kind == winMini {
+		hwnd := createWin32Window(wsExToolWindow, "gamMini", "谷歌账号管理", wsPopup|wsClipChildren, 0, 0, miniWidth, miniHeight)
 		if hwnd != 0 {
-			// Windows 11 圆角（旧系统忽略）。
 			corner := uint32(dwmwcRound)
 			_, _, _ = pDwmSetWindowAttribute.Call(hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&corner)), 4)
 		}
-	} else {
-		swRaw, _, _ := pGetSystemMetrics.Call(smCxScreen)
-		shRaw, _, _ := pGetSystemMetrics.Call(smCyScreen)
-		sw, sh := int(swRaw), int(shRaw)
-		w, h := min(mainWidth, sw), min(mainHeight, sh-40)
-		hwnd = createWin32Window(
-			0, "gamMain", "谷歌账号管理",
-			wsOverlappedWindow|wsClipChildren,
-			uintptr((sw-w)/2), uintptr(max(0, (sh-h)/2-20)), uintptr(w), uintptr(h),
-		)
+		return hwnd
 	}
+	swRaw, _, _ := pGetSystemMetrics.Call(smCxScreen)
+	shRaw, _, _ := pGetSystemMetrics.Call(smCyScreen)
+	sw, sh := int(swRaw), int(shRaw)
+	wantW, wantH, title, offset := mainWidth, mainHeight, "谷歌账号管理", 0
+	if kind == winColab {
+		wantW, wantH, title, offset = colabWidth, colabHeight, "Colab A100 工作台 — 谷歌账号管理", 32
+	}
+	w, h := min(wantW, sw), min(wantH, sh-40)
+	x := max(0, min(sw-w, (sw-w)/2+offset))
+	y := max(0, min(sh-h, (sh-h)/2-20+offset))
+	return createWin32Window(0, "gamMain", title, wsOverlappedWindow|wsClipChildren, uintptr(x), uintptr(y), uintptr(w), uintptr(h))
+}
+
+func newWebWindow(kind winKind, label string, accountID int64) *webWindow {
+	hwnd := createTopLevelHWND(kind)
 	if hwnd == 0 {
 		return nil
 	}
-	applyWindowTheme(hwnd, mini, ui.dark)
-	ww := &webWindow{hwnd: hwnd, mini: mini}
+	applyWindowTheme(hwnd, kind == winMini, ui.dark)
+	ww := &webWindow{hwnd: hwnd, kind: kind}
 	ui.windows[hwnd] = ww
-	if !mini {
+	if kind != winMini {
 		_, _, _ = pShowWindow.Call(hwnd, swShow)
 	}
 
@@ -481,7 +522,7 @@ func newWebWindow(mini bool, label string) *webWindow {
 		ui.dataDir,
 		label,
 		func(m string) { onWebMessage(ww, m) },
-		func() { postRecoverWebView(mini) },
+		func() { postRecoverWebView(kind) },
 	)
 	if !view.Embed(hwnd) {
 		delete(ui.windows, hwnd)
@@ -492,23 +533,25 @@ func newWebWindow(mini bool, label string) *webWindow {
 	view.Resize()
 	view.Init("window.gamShell='win'")
 	page := ui.pageURL + "?shell=win"
-	if mini {
+	switch kind {
+	case winMini:
 		page = ui.pageURL + "mini.html?shell=win"
+	case winColab:
+		page = ui.pageURL + "?shell=win&view=colab"
+		if accountID > 0 {
+			page += "&account=" + strconv.FormatInt(accountID, 10)
+		}
 	}
 	view.Navigate(page)
 	return ww
 }
 
-func postRecoverWebView(mini bool) {
+func postRecoverWebView(kind winKind) {
 	h := trayHwnd.Load()
 	if h == 0 {
 		return
 	}
-	var wp uintptr
-	if mini {
-		wp = 1
-	}
-	_, _, _ = pPostMessageW.Call(h, wmRecoverWebView, wp, 0)
+	_, _, _ = pPostMessageW.Call(h, wmRecoverWebView, uintptr(kind), 0)
 }
 
 // applyWindowTheme 把页面当前浅色/深色同步给 Windows 10/11 标题栏与边框（旧版系统自动忽略不支持的属性）。
@@ -534,7 +577,7 @@ func onWebMessage(w *webWindow, m string) {
 	case m == "mini:hide":
 		hideMini()
 	case m == "main:show":
-		if w.mini {
+		if w.kind == winMini {
 			hideMini()
 		}
 		showMain()
@@ -547,6 +590,9 @@ func onWebMessage(w *webWindow, m string) {
 		}
 		if ui.mini != nil {
 			applyWindowTheme(ui.mini.hwnd, true, ui.dark)
+		}
+		if ui.colab != nil {
+			applyWindowTheme(ui.colab.hwnd, false, ui.dark)
 		}
 	default:
 		// window:drag / window:zoom / clip: / theme: 仅 macOS 外壳用到，忽略
@@ -572,7 +618,7 @@ func showMain() bool {
 			return true
 		}
 		ui.creating = true
-		ui.main = createWebWindow(false)
+		ui.main = createWebWindow(winMain, 0)
 		ui.creating = false
 		if ui.main == nil {
 			return false
@@ -588,6 +634,46 @@ func showMain() bool {
 	}
 	_, _, _ = pSetForegroundWindow.Call(ui.main.hwnd)
 	return true
+}
+
+func showColab(accountID int64) {
+	if ui.colab == nil {
+		if ui.creating {
+			return
+		}
+		ui.creating = true
+		ui.colab = createWebWindow(winColab, accountID)
+		ui.creating = false
+		if ui.colab == nil {
+			return
+		}
+	} else {
+		iconic, _, _ := pIsIconic.Call(ui.colab.hwnd)
+		if iconic != 0 {
+			_, _, _ = pShowWindow.Call(ui.colab.hwnd, swRestore)
+		} else {
+			_, _, _ = pShowWindow.Call(ui.colab.hwnd, swShow)
+		}
+		ui.colab.view.Show()
+		if accountID > 0 {
+			ui.colab.view.Eval("window.gamColabSelect && window.gamColabSelect(" + strconv.FormatInt(accountID, 10) + ")")
+		}
+	}
+	_, _, _ = pSetForegroundWindow.Call(ui.colab.hwnd)
+}
+
+func closeColab() {
+	c := ui.colab
+	if c == nil {
+		return
+	}
+	if !ui.prefs.Lightweight {
+		c.view.Hide()
+		_, _, _ = pShowWindow.Call(c.hwnd, swHide)
+		return
+	}
+	ui.colab = nil
+	destroyWebWindow(c)
 }
 
 // closeMain：有托盘时关窗只是收到托盘；轻量模式下连 WebView2 一起销毁释放内存，下次打开重新创建。
@@ -628,7 +714,7 @@ func showMini() {
 			return
 		}
 		ui.creating = true
-		ui.mini = createWebWindow(true)
+		ui.mini = createWebWindow(winMini, 0)
 		ui.creating = false
 		if ui.mini == nil {
 			return
@@ -684,6 +770,7 @@ func showTrayMenu(hwnd uintptr) {
 		_, _, _ = pDestroyMenu.Call(menu)
 	}()
 	appendMenuString(menu, trayMenuShowMain, "打开主控制台")
+	appendMenuString(menu, trayMenuShowColab, "Colab A100 工作台")
 	appendMenuString(menu, trayMenuShowMini, "额度小窗")
 	_, _, _ = pAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	appendMenuString(menu, trayMenuQuit, "退出")
@@ -695,6 +782,8 @@ func showTrayMenu(hwnd uintptr) {
 	switch cmd {
 	case trayMenuShowMain:
 		showMain()
+	case trayMenuShowColab:
+		showColab(0)
 	case trayMenuShowMini:
 		showMini()
 	case trayMenuQuit:
@@ -756,6 +845,15 @@ func uiShowMain() {
 	if h := trayHwnd.Load(); h != 0 {
 		_, _, _ = pPostMessageW.Call(h, wmShowMain, 0, 0)
 	}
+}
+
+// uiShowColab 可在任意线程调用：让界面线程弹出或置顶 Colab 多单元格独立工作台窗口。
+func uiShowColab(accountID int64) bool {
+	if h := trayHwnd.Load(); h != 0 {
+		_, _, _ = pPostMessageW.Call(h, wmShowColab, uintptr(accountID), 0)
+		return true
+	}
+	return false
 }
 
 // uiApplyPrefs 可在任意线程调用：小窗偏好改了，让界面线程重新读取并生效。

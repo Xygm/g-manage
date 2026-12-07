@@ -1,17 +1,18 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import {
-  AlertTriangle, AppWindow, ArrowUpRight, Check, ChevronDown, Clock, Copy, CopyPlus, Crown, ExternalLink, Eye, EyeOff, Globe, KeyRound, Lock, Mail,
+  AlertTriangle, AppWindow, ArrowUpRight, Check, ChevronDown, Clock, Copy, CopyPlus, Crown, ExternalLink, Eye, EyeOff, FileCode2, Globe, KeyRound, Lock, Mail,
   MoreHorizontal, Pencil, Plus, RefreshCw, Share2, Shield, ShieldCheck, Shuffle, Terminal, Trash2, UserPlus, Users, X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   appealAccount, app, authorize, cancelAwaitAuth, cancelPasswordChange, canIdeSandbox, canSwitch, canWslSandbox, checkAccountService,
   CLIENTS, clientRestartsOnSwitch, clientsOf, confirmPasswordChange, copyPassword, copyPlain, copyTotp, createSandboxSlot, deleteWithUndo,
-  detachOneChrome, familyGroupIdsOf, familyTopology, inputOf, jumpToAccount, launchSandboxSlot, markChanged, openIdeSandbox,
-  openShareExport, openTarget, openUrl, openWslSandbox, patchPerks, refreshOne, refreshPerksOne, regeneratePassword, reveal,
-  revealTotpSecret, runExportRtJson, saveAccount, setTagColor, setTags, startPasswordChange, switchClient, switchSandboxSlotAccount,
-  unlock, visibleAccounts,
+  detachOneChrome, familyGroupIdsOf, familyTopology, inputOf, isColabSessionActive, jumpToAccount, launchSandboxSlot, markChanged,
+  openAccountColab, openColabSessionBrowser, openColabWorkspace, openIdeSandbox, openShareExport, openTarget, openUrl, openWslSandbox,
+  patchPerks, refreshColabOne, refreshOne, refreshPerksOne, regeneratePassword, reveal, revealTotpSecret, runExportRtJson, saveAccount,
+  setTagColor, setTags, startPasswordChange, switchClient, switchSandboxSlotAccount, unlock, visibleAccounts,
 } from "../lib/app";
+import { formatColabRuntimeEst, hasColabGPU } from "../lib/colab";
 import {
   apiCreditAmountLabel, calendarDaysUntil, canonicalGmail, currentMonthStr, effectiveRegion, effectiveTier, familyCooldownOf,
   fmtCountdown, fmtTime, fromNow, humanQuotaError, isPaidTier, isUltraTier, pct, REGION_CHOICES, regionLabel, sameGoogleEmail,
@@ -23,7 +24,7 @@ import { useNow } from "../lib/hooks";
 import { useStore, shallowEqual } from "../lib/store";
 import { fade, shake, spring, swap } from "../lib/motion";
 import { errText } from "../lib/toast";
-import type { Account, ClientStatus, FamilyRosterMember, FamilySeat, SandboxSlot } from "../lib/types";
+import type { Account, ClientStatus, ColabBookmark, FamilyRosterMember, FamilySeat, SandboxSlot } from "../lib/types";
 import { Button, CopyButton, IconButton, Tooltip, cx, useFlash } from "../ui/button";
 import { Avatar, MiniRing, Pill, QuotaBar, TAG_HUES, TagChip, TierBadge, TotpDigits, TotpRing, tagHue } from "../ui/display";
 import { Collapse } from "../ui/form";
@@ -361,6 +362,33 @@ function buildMoreMenuItems(
   ];
 }
 
+function AccountColabActionButton({ a }: { a: Account }) {
+  const managed = useStore(app, (s) => s.colabSessions.find((x) => x.account_id === a.id));
+  const active = isColabSessionActive(managed);
+  const running = managed?.status === "running" || managed?.status === "executing";
+  if (active) {
+    return (
+      <Tooltip label="该号云端 Colab 实例托管中，点击在独立窗口打开多单元格工作台" kbd={modLabel("B")}>
+        <Button
+          variant={running ? "secondary" : "warn"}
+          onClick={() => void openColabWorkspace(a.id)}
+          className={cx(running && "!bg-ok-soft !text-ok hover:!brightness-95")}
+        >
+          <span className={cx("size-1.5 rounded-full breathe", running ? "bg-ok-dot" : "bg-warn-dot")} />
+          <span>Colab {managed?.gpu || "A100"} 工作台</span>
+        </Button>
+      </Tooltip>
+    );
+  }
+  return (
+    <Tooltip label="在独立窗口打开该号 Colab A100 多单元格工作台" kbd={modLabel("B")}>
+      <Button variant="soft" icon={FileCode2} onClick={() => void openColabWorkspace(a.id)}>
+        Colab 工作台
+      </Button>
+    </Tooltip>
+  );
+}
+
 function ActionsRow({ a }: { a: Account }) {
   const needAuth = accountNeedsAuth(a);
   const awaiting = useStore(app, (s) => s.awaitingAuth.includes(a.id));
@@ -394,6 +422,7 @@ function ActionsRow({ a }: { a: Account }) {
       <Button icon={Mail} onClick={() => openTarget(a, "mail")}>
         Gmail
       </Button>
+      <AccountColabActionButton a={a} />
       {switchable && a.has_token && !needAuth && <SwitchButton a={a} />}
       {!switchable && ideSandbox && a.has_token && !needAuth && (
         <Tooltip label="不关闭现有窗口，用这个号的独立沙盒与独立指纹打开新 IDE 窗口">
@@ -1180,13 +1209,291 @@ const TIER_CHOICES: { value: string; label: string; hint?: string }[] = [
   { value: "FREE", label: "Free 免费档" },
 ];
 
+function PerksTierMenu({ a, tier }: { a: Account; tier: string }) {
+  const [tierOpen, setTierOpen] = useState(false);
+  const tierBtnRef = useRef<HTMLButtonElement>(null);
+  const p = a.perks;
+  return (
+    <>
+      <button
+        ref={tierBtnRef}
+        type="button"
+        onClick={() => setTierOpen((v) => !v)}
+        className={cx(
+          "inline-flex h-5 items-center gap-1 rounded-full px-2 text-xs font-medium transition-colors duration-[120ms] hover:brightness-95",
+          isUltraTier(tier) ? "bg-violet-soft text-violet" : tier === "PRO" ? "bg-accent-soft text-accent" : "bg-fill text-ink-2",
+        )}
+      >
+        <span>{tier ? tierLabel(tier) : "设档位"}</span>
+        <ChevronDown size={11} strokeWidth={2.2} />
+      </button>
+      <Popover open={tierOpen} onClose={() => setTierOpen(false)} anchor={tierBtnRef}>
+        <Menu
+          onClose={() => setTierOpen(false)}
+          items={TIER_CHOICES.map((c) => ({
+            label: c.label,
+            hint: c.hint,
+            checked: (p?.tier_override || "") === c.value,
+            onSelect: () =>
+              patchPerks(a, { tier_override: c.value }, {
+                okMsg: c.value ? `已设为 ${tierLabel(c.value)}` : "已恢复跟随授权识别",
+                undoPatch: { tier_override: p?.tier_override || "" },
+              }),
+          }))}
+        />
+      </Popover>
+    </>
+  );
+}
+
+function BillingPerksBlock({ a, bill, daysLeft }: { a: Account; bill: ReturnType<typeof billingAlertOf>; daysLeft: number | null }) {
+  const p = a.perks;
+  const prevState = p?.billing_state || "";
+  return (
+    <div className="rounded-[8px] bg-surface-2 p-2.5 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {bill ? (
+          <Pill tone={bill.tone} dot title={bill.hint}>{bill.text}</Pill>
+        ) : p?.billing_state === "auto_renew" ? (
+          <Pill tone="warn" dot>自动续费中</Pill>
+        ) : p?.billing_state === "cancelled" ? (
+          <Pill tone="ok" dot>已关续费</Pill>
+        ) : p?.billing_state === "expired" ? (
+          <Pill tone="neutral">已到期</Pill>
+        ) : (
+          <Pill tone="neutral">续费状态未记</Pill>
+        )}
+        <span className="flex-1" />
+        {p?.billing_state === "auto_renew" ? (
+          <Button size="xs" variant="secondary" icon={Check} onClick={() => patchPerks(a, { billing_state: "cancelled" }, { okMsg: "已记为已关自动续费", undoPatch: { billing_state: prevState }, flash: true })}>
+            标为已关续费
+          </Button>
+        ) : p?.billing_state === "cancelled" ? (
+          <Button size="xs" variant="ghost" onClick={() => patchPerks(a, { billing_state: "auto_renew" }, { okMsg: "已改为自动续费中", undoPatch: { billing_state: prevState } })}>
+            改为自动续费
+          </Button>
+        ) : (
+          <>
+            <Button size="xs" variant="ghost" onClick={() => patchPerks(a, { billing_state: "auto_renew" }, { okMsg: "已记为自动续费中", undoPatch: { billing_state: prevState } })}>
+              自动续费
+            </Button>
+            <Button size="xs" variant="secondary" icon={Check} onClick={() => patchPerks(a, { billing_state: "cancelled" }, { okMsg: "已记为已关续费", undoPatch: { billing_state: prevState }, flash: true })}>
+              已关续费
+            </Button>
+          </>
+        )}
+        <IconButton icon={ExternalLink} size="xs" label="在浏览器打开 Google 订阅管理" onClick={() => openTarget(a, "subscriptions")} />
+      </div>
+      <div className="mt-2 flex items-center gap-2 text-xs">
+        <span className="shrink-0 text-ink-3">{p?.billing_state === "auto_renew" ? "扣费日" : "到期日"}</span>
+        <PerksDateInput
+          value={p?.renewal_date || ""}
+          onCommit={(next) => patchPerks(a, { renewal_date: next }, { okMsg: next ? `账期日已记为 ${next}` : "已清空账期日", undoPatch: { renewal_date: p?.renewal_date || "" } })}
+        />
+        <span className="flex-1" />
+        {daysLeft !== null && (
+          <span className={cx("shrink-0 tnum", bill?.urgent ? "font-medium text-danger" : daysLeft <= 5 && daysLeft >= 0 ? "text-warn" : "text-ink-3")}>
+            {daysLeft === 0 ? "今天" : daysLeft > 0 ? `${daysLeft} 天后` : `已过 ${-daysLeft} 天`}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function colabTileSubText(a: Account, managedActive: boolean, managedStatus?: string, managedGpu?: string): string {
+  const p = a.perks;
+  if (managedActive && managedGpu) {
+    const running = managedStatus === "running" || managedStatus === "executing";
+    return `${managedGpu} 托管${running ? "运行中" : "蹲卡/续卡中"}`;
+  }
+  const activeCount = p?.colab_active_runtimes ?? 0;
+  if (activeCount > 0) return `${activeCount} 实例运行中${p?.colab_burn_rate ? ` · -${p.colab_burn_rate}/h` : ""}`;
+  if (hasColabGPU(a, "A100") && p?.colab_cu) {
+    const est = formatColabRuntimeEst(p.colab_cu, "A100");
+    return `A100 ${est}${p.colab_gpus?.length ? ` · ${p.colab_gpus.slice(0, 2).join("/")}` : ""}`;
+  }
+  if (p?.colab_note_date) return `${p.colab_note_date} 过期`;
+  if (p?.colab_gpus?.length) return `可用 ${p.colab_gpus.slice(0, 3).join(" · ")}`;
+  if (p?.colab_observed_at) return `自 ${p.colab_observed_at.slice(5)} 记录`;
+  return "单笔 90 天内有效";
+}
+
+function buildColabTileOpenItems(
+  a: Account,
+  bookmarks: readonly ColabBookmark[],
+  attachUrl?: string,
+  gpu?: string,
+): (MenuItem | "sep")[] {
+  const items: (MenuItem | "sep")[] = [
+    ...(attachUrl ? [{ icon: ExternalLink, label: `浏览器接管运行中 ${gpu || "GPU"}`, onSelect: () => void openColabSessionBrowser(a.id) }] : []),
+    { icon: ExternalLink, label: "干净打开 Colab 首页", onSelect: () => void openAccountColab(a, {}) },
+    { icon: Plus, label: "新建空白 Notebook", onSelect: () => void openAccountColab(a, { create_new: true }) },
+  ];
+  if (bookmarks.length > 0) {
+    items.push(
+      "sep",
+      ...bookmarks.map((bm) => ({
+        icon: ExternalLink,
+        label: bm.name,
+        hint: bm.gpu,
+        onSelect: () => void openAccountColab(a, { bookmark_id: bm.id }, bm.name),
+      })),
+    );
+  }
+  return items;
+}
+
+function ColabPerksTile({ a }: { a: Account }) {
+  const p = a.perks;
+  const bookmarks = useStore(app, (s) => s.colabBookmarks);
+  const managed = useStore(app, (s) => s.colabSessions.find((x) => x.account_id === a.id));
+  const refreshingColab = useStore(app, (s) => s.refreshingColabIds.includes(a.id));
+  const [menuOpen, setMenuOpen] = useState(false);
+  const openBtnRef = useRef<HTMLButtonElement>(null);
+
+  const hasA100 = hasColabGPU(a, "A100");
+  const activeCount = p?.colab_active_runtimes ?? 0;
+  const managedActive = isColabSessionActive(managed);
+  const subText = colabTileSubText(a, managedActive, managed?.status, managed?.gpu);
+  const openItems = buildColabTileOpenItems(a, bookmarks, managed?.attach_url, managed?.gpu);
+  const hasMenu = bookmarks.length > 0 || Boolean(managed?.attach_url);
+
+  return (
+    <div className="flex min-w-0 flex-col rounded-[8px] bg-surface-2 px-2.5 py-2 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
+      <div className="flex items-center justify-between gap-1">
+        <span className="inline-flex min-w-0 items-center gap-1">
+          <span className="truncate text-xs font-medium text-ink-2">Colab</span>
+          {hasA100 && <span className="shrink-0 rounded-[4px] bg-ok-soft px-1 font-mono text-2xs font-medium text-ok">A100</span>}
+        </span>
+        <span className="-mr-1 -my-0.5 inline-flex shrink-0 items-center">
+          <Tooltip label="在独立窗口打开该号 Colab 多单元格工作台" kbd={modLabel("B")}>
+            <button
+              type="button"
+              onClick={() => void openColabWorkspace(a.id)}
+              className={cx(
+                "mr-0.5 inline-flex h-5 items-center gap-1 rounded-[5px] px-1.5 text-2xs font-medium transition-colors duration-[120ms]",
+                managedActive
+                  ? "bg-ok-soft text-ok hover:brightness-95"
+                  : "bg-accent-soft text-accent hover:bg-[color-mix(in_srgb,var(--accent)_18%,transparent)]",
+              )}
+            >
+              <FileCode2 size={11} strokeWidth={2.1} />
+              <span>工作台</span>
+            </button>
+          </Tooltip>
+          {(a.has_colab_auth || !a.chrome_profile) && (
+            <IconButton
+              icon={RefreshCw}
+              size="xs"
+              busy={refreshingColab}
+              label={a.has_colab_auth ? "0.3 秒极速刷新该号 Colab 剩余 CU" : "极速只读刷新该号 Colab 剩余 CU（需先关闭该号独立浏览器）"}
+              onClick={() => void refreshColabOne(a)}
+            />
+          )}
+          <IconButton
+            ref={openBtnRef}
+            icon={ExternalLink}
+            size="xs"
+            label={hasMenu ? "选择 Colab 书签或接管实例" : "用这个号的独立浏览器干净打开 Colab"}
+            onClick={() => (hasMenu ? setMenuOpen((v) => !v) : void openAccountColab(a, {}))}
+          />
+          <Popover open={menuOpen} onClose={() => setMenuOpen(false)} anchor={openBtnRef} placement="bottom-end">
+            <Menu onClose={() => setMenuOpen(false)} items={openItems} />
+          </Popover>
+        </span>
+      </div>
+      <InlineMetricEditor
+        value={p?.colab_cu}
+        unit="CU"
+        ariaLabel="Colab 剩余计算单元"
+        onCommit={(v) => patchPerks(a, v === null ? { clear_colab_cu: true } : { colab_cu: v })}
+      />
+      <p className={cx("mt-0.5 truncate text-2xs tnum", activeCount > 0 || managedActive ? "font-medium text-ok" : "text-ink-3")}>{subText}</p>
+    </div>
+  );
+}
+
+function ApiCreditPerksRow({ a, tier, curMonth, claimedMonth, claimedNow }: { a: Account; tier: string; curMonth: string; claimedMonth: string; claimedNow: boolean }) {
+  const p = a.perks;
+  const apiAmt = p?.api_credit_total ? `$${p.api_credit_total}/月` : apiCreditAmountLabel(tier);
+  return (
+    <div className="mt-1.5 flex flex-col gap-0.5">
+      <div className="flex h-8 items-center gap-1.5 rounded-[7px] px-1.5 transition-colors duration-[120ms] hover:bg-fill/45">
+        <span className="shrink-0 text-xs font-medium text-ink-2">API 赠金</span>
+        <span className="truncate text-2xs text-ink-3">{apiAmt}</span>
+        <span className="flex-1" />
+        {claimedNow ? (
+          <Tooltip label={p?.api_credit_balance !== undefined ? `本月已激活 · 剩余可用 $${p.api_credit_balance.toFixed(2)}` : `已记录 ${curMonth} 激活`}>
+            <span className="shrink-0 text-xs font-medium tnum text-ok">
+              {p?.api_credit_balance !== undefined ? `剩 $${p.api_credit_balance.toFixed(2).replace(/\.00$/, "")}` : "本月已领"}
+            </span>
+          </Tooltip>
+        ) : claimedMonth ? (
+          <Tooltip label={`上次记录领取：${claimedMonth}，本月可领新一期`}>
+            <span className="shrink-0 text-xs text-warn">本月待领</span>
+          </Tooltip>
+        ) : (
+          <span className="shrink-0 text-xs text-ink-3">本月待领</span>
+        )}
+        <Button
+          size="xs"
+          variant={claimedNow ? "ghost" : "soft"}
+          onClick={() =>
+            patchPerks(
+              a,
+              { api_credit_claimed_month: claimedNow ? "" : curMonth },
+              { okMsg: claimedNow ? "已撤回本月赠金记录" : `已记为 ${curMonth} 赠金已激活`, undoPatch: { api_credit_claimed_month: claimedMonth }, flash: !claimedNow },
+            )
+          }
+        >
+          {claimedNow ? "撤回" : "记已领"}
+        </Button>
+        <IconButton icon={ExternalLink} size="xs" label="在这个号的浏览器打开开发者赠金页" onClick={() => openTarget(a, "benefits")} />
+      </div>
+    </div>
+  );
+}
+
+function PerksWebAlert({ a }: { a: Account }) {
+  const p = a.perks;
+  const show = p?.web_status === "needs_login" || p?.web_status === "account_mismatch";
+  return (
+    <Collapse open={show}>
+      {show && (
+        <div className="mb-2 flex items-start gap-2 rounded-[7px] bg-warn-soft px-2.5 py-2 text-xs text-warn">
+          <AlertTriangle size={13} strokeWidth={2.2} className="mt-px shrink-0" />
+          <div className="min-w-0 flex-1">
+            <p>{p.web_error || "这个号的独立浏览器尚未登录 Google"}</p>
+            <button type="button" onClick={() => openTarget(a, "browser")} className="mt-0.5 font-semibold underline-offset-2 hover:underline">
+              打开这个号的浏览器去登录 →
+            </button>
+          </div>
+        </div>
+      )}
+    </Collapse>
+  );
+}
+
+function FlowPerksTile({ a }: { a: Account }) {
+  const p = a.perks;
+  return (
+    <div className="flex min-w-0 flex-col rounded-[8px] bg-surface-2 px-2.5 py-2 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
+      <div className="flex items-center justify-between gap-1">
+        <span className="truncate text-xs font-medium text-ink-2">Flow 积分</span>
+        <IconButton icon={ExternalLink} size="xs" label="在这个号的浏览器打开 Flow" onClick={() => openTarget(a, "flow")} className="-mr-1 -my-0.5" />
+      </div>
+      <InlineMetricEditor value={p?.flow_credits} integer ariaLabel="Flow 剩余积分" onCommit={(v) => patchPerks(a, v === null ? { clear_flow_credits: true } : { flow_credits: v })} />
+      <p className="mt-0.5 truncate text-2xs text-ink-3">{p?.flow_next_grant_at ? `${p.flow_next_grant_at} 到账` : "月度刷新 · 不滚存"}</p>
+    </div>
+  );
+}
+
 function PerksCard({ a }: { a: Account }) {
   const now = useNow(60_000);
   const syncing = useStore(app, (s) => s.syncingPerksIds.includes(a.id) || (s.syncingAllPerks && !a.chrome_profile));
   const topo = useStore(app, familyTopology);
   const [expanded, setExpanded] = useState(false);
-  const [tierOpen, setTierOpen] = useState(false);
-  const tierBtnRef = useRef<HTMLButtonElement>(null);
 
   const tier = effectiveTier(a);
   const p = a.perks;
@@ -1198,7 +1505,6 @@ function PerksCard({ a }: { a: Account }) {
   const daysLeft = calendarDaysUntil(p?.renewal_date, now);
   const curMonth = currentMonthStr(now);
   const claimedMonth = p?.api_credit_claimed_month || "";
-  const claimedNow = claimedMonth === curMonth;
 
   if (!hasPerks && !expanded) {
     return (
@@ -1206,29 +1512,15 @@ function PerksCard({ a }: { a: Account }) {
         <div className="flex items-center gap-1.5">
           <Crown size={13} strokeWidth={1.9} className="shrink-0 text-ink-3" />
           <span className="min-w-0 flex-1 truncate text-xs font-medium text-ink-3">会员与家庭组</span>
-          {!a.chrome_profile && (
-            <Button size="xs" variant="ghost" icon={RefreshCw} busy={syncing} onClick={() => refreshPerksOne(a)}>
-              自动读取
-            </Button>
-          )}
-          <Button
-            size="xs"
-            variant="ghost"
-            onClick={() => patchPerks(a, { tier_override: "PRO" }, { okMsg: "已标为 Pro 会员", undoPatch: { tier_override: "" }, flash: true })}
-          >
-            标 Pro
-          </Button>
-          <Button size="xs" variant="ghost" onClick={() => setExpanded(true)}>
-            家庭组 / 展开
-          </Button>
+          {!a.chrome_profile && <Button size="xs" variant="ghost" icon={RefreshCw} busy={syncing} onClick={() => refreshPerksOne(a)}>自动读取</Button>}
+          <Button size="xs" variant="ghost" onClick={() => patchPerks(a, { tier_override: "PRO" }, { okMsg: "已标为 Pro 会员", undoPatch: { tier_override: "" }, flash: true })}>标 Pro</Button>
+          <Button size="xs" variant="ghost" onClick={() => setExpanded(true)}>家庭组 / 展开</Button>
         </div>
       </Card>
     );
   }
 
-  const prevState = p?.billing_state || "";
   const syncLabel = syncing ? "正在读取网页权益…" : a.perks_at > 0 ? `${fromNow(a.perks_at, now)}同步` : "";
-  const apiAmt = p?.api_credit_total ? `$${p.api_credit_total}/月` : apiCreditAmountLabel(tier);
   const cardTone = bill?.urgent ? bill.tone : famAlert?.tone === "danger" ? "danger" : undefined;
   const memberFirst = Boolean((p?.family_role === "member" || linkedMgr) && !p?.billing_state && !p?.renewal_date);
 
@@ -1243,234 +1535,27 @@ function PerksCard({ a }: { a: Account }) {
               </Tooltip>
             )}
             <RegionPicker a={a} />
-            <button
-              ref={tierBtnRef}
-              type="button"
-              onClick={() => setTierOpen((v) => !v)}
-              className={cx(
-                "inline-flex h-5 items-center gap-1 rounded-full px-2 text-xs font-medium transition-colors duration-[120ms] hover:brightness-95",
-                isUltraTier(tier) ? "bg-violet-soft text-violet" : tier === "PRO" ? "bg-accent-soft text-accent" : "bg-fill text-ink-2",
-              )}
-            >
-              <span>{tier ? tierLabel(tier) : "设档位"}</span>
-              <ChevronDown size={11} strokeWidth={2.2} />
-            </button>
-            <Popover open={tierOpen} onClose={() => setTierOpen(false)} anchor={tierBtnRef}>
-              <Menu
-                onClose={() => setTierOpen(false)}
-                items={TIER_CHOICES.map((c) => ({
-                  label: c.label,
-                  hint: c.hint,
-                  checked: (p?.tier_override || "") === c.value,
-                  onSelect: () =>
-                    patchPerks(a, { tier_override: c.value }, {
-                      okMsg: c.value ? `已设为 ${tierLabel(c.value)}` : "已恢复跟随授权识别",
-                      undoPatch: { tier_override: p?.tier_override || "" },
-                    }),
-                }))}
-              />
-            </Popover>
+            <PerksTierMenu a={a} tier={tier} />
             {!a.chrome_profile && (
-              <IconButton
-                icon={RefreshCw}
-                size="xs"
-                busy={syncing}
-                label="后台同步 Flow 积分、Colab CU 与订阅账期（要先关掉这个号的浏览器）"
-                onClick={() => refreshPerksOne(a)}
-              />
+              <IconButton icon={RefreshCw} size="xs" busy={syncing} label="后台同步 Flow 积分、Colab CU 与订阅账期（要先关掉这个号的浏览器）" onClick={() => refreshPerksOne(a)} />
             )}
           </>
         }
       >
         会员与附赠权益
       </CardTitle>
-
-      <Collapse open={p?.web_status === "needs_login" || p?.web_status === "account_mismatch"}>
-        {(p?.web_status === "needs_login" || p?.web_status === "account_mismatch") && (
-          <div className="mb-2 flex items-start gap-2 rounded-[7px] bg-warn-soft px-2.5 py-2 text-xs text-warn">
-            <AlertTriangle size={13} strokeWidth={2.2} className="mt-px shrink-0" />
-            <div className="min-w-0 flex-1">
-              <p>{p.web_error || "这个号的独立浏览器尚未登录 Google"}</p>
-              <button type="button" onClick={() => openTarget(a, "browser")} className="mt-0.5 font-semibold underline-offset-2 hover:underline">
-                打开这个号的浏览器去登录 →
-              </button>
-            </div>
-          </div>
-        )}
-      </Collapse>
-
+      <PerksWebAlert a={a} />
       {memberFirst && <FamilySection a={a} now={now} linkedMgr={linkedMgr} linkedChildren={linkedChildren} top />}
-
-      {/* 1. 账期与自动续费防反撸 */}
-      <div className="rounded-[8px] bg-surface-2 p-2.5 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {bill ? (
-            <Pill tone={bill.tone} dot title={bill.hint}>
-              {bill.text}
-            </Pill>
-          ) : p?.billing_state === "auto_renew" ? (
-            <Pill tone="warn" dot>
-              自动续费中
-            </Pill>
-          ) : p?.billing_state === "cancelled" ? (
-            <Pill tone="ok" dot>
-              已关续费
-            </Pill>
-          ) : p?.billing_state === "expired" ? (
-            <Pill tone="neutral">已到期</Pill>
-          ) : (
-            <Pill tone="neutral">续费状态未记</Pill>
-          )}
-          <span className="flex-1" />
-          {p?.billing_state === "auto_renew" ? (
-            <Button
-              size="xs"
-              variant="secondary"
-              icon={Check}
-              onClick={() =>
-                patchPerks(a, { billing_state: "cancelled" }, { okMsg: "已记为已关自动续费", undoPatch: { billing_state: prevState }, flash: true })
-              }
-            >
-              标为已关续费
-            </Button>
-          ) : p?.billing_state === "cancelled" ? (
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() => patchPerks(a, { billing_state: "auto_renew" }, { okMsg: "已改为自动续费中", undoPatch: { billing_state: prevState } })}
-            >
-              改为自动续费
-            </Button>
-          ) : (
-            <>
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() => patchPerks(a, { billing_state: "auto_renew" }, { okMsg: "已记为自动续费中", undoPatch: { billing_state: prevState } })}
-              >
-                自动续费
-              </Button>
-              <Button
-                size="xs"
-                variant="secondary"
-                icon={Check}
-                onClick={() =>
-                  patchPerks(a, { billing_state: "cancelled" }, { okMsg: "已记为已关续费", undoPatch: { billing_state: prevState }, flash: true })
-                }
-              >
-                已关续费
-              </Button>
-            </>
-          )}
-          <IconButton icon={ExternalLink} size="xs" label="在浏览器打开 Google 订阅管理" onClick={() => openTarget(a, "subscriptions")} />
-        </div>
-
-        <div className="mt-2 flex items-center gap-2 text-xs">
-          <span className="shrink-0 text-ink-3">{p?.billing_state === "auto_renew" ? "扣费日" : "到期日"}</span>
-          <PerksDateInput
-            value={p?.renewal_date || ""}
-            onCommit={(next) =>
-              patchPerks(a, { renewal_date: next }, {
-                okMsg: next ? `账期日已记为 ${next}` : "已清空账期日",
-                undoPatch: { renewal_date: p?.renewal_date || "" },
-              })
-            }
-          />
-          <span className="flex-1" />
-          {daysLeft !== null && (
-            <span className={cx("shrink-0 tnum", bill?.urgent ? "font-medium text-danger" : daysLeft <= 5 && daysLeft >= 0 ? "text-warn" : "text-ink-3")}>
-              {daysLeft === 0 ? "今天" : daysLeft > 0 ? `${daysLeft} 天后` : `已过 ${-daysLeft} 天`}
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* 2. 双格算力与积分磁贴（严格适配 344px 卡片净宽，不换行） */}
+      <BillingPerksBlock a={a} bill={bill} daysLeft={daysLeft} />
       <div className="mt-1.5 grid grid-cols-2 gap-1.5">
-        <div className="flex min-w-0 flex-col rounded-[8px] bg-surface-2 px-2.5 py-2 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
-          <div className="flex items-center justify-between gap-1">
-            <span className="truncate text-xs font-medium text-ink-2">Flow 积分</span>
-            <IconButton icon={ExternalLink} size="xs" label="在这个号的浏览器打开 Flow" onClick={() => openTarget(a, "flow")} className="-mr-1 -my-0.5" />
-          </div>
-          <InlineMetricEditor
-            value={p?.flow_credits}
-            integer
-            ariaLabel="Flow 剩余积分"
-            onCommit={(v) => patchPerks(a, v === null ? { clear_flow_credits: true } : { flow_credits: v })}
-          />
-          <p className="mt-0.5 truncate text-2xs text-ink-3">
-            {p?.flow_next_grant_at ? `${p.flow_next_grant_at} 到账` : "月度刷新 · 不滚存"}
-          </p>
-        </div>
-
-        <div className="flex min-w-0 flex-col rounded-[8px] bg-surface-2 px-2.5 py-2 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
-          <div className="flex items-center justify-between gap-1">
-            <span className="truncate text-xs font-medium text-ink-2">Colab</span>
-            <IconButton icon={ExternalLink} size="xs" label="在这个号的浏览器打开 Colab" onClick={() => openTarget(a, "colab")} className="-mr-1 -my-0.5" />
-          </div>
-          <InlineMetricEditor
-            value={p?.colab_cu}
-            unit="CU"
-            ariaLabel="Colab 剩余计算单元"
-            onCommit={(v) => patchPerks(a, v === null ? { clear_colab_cu: true } : { colab_cu: v })}
-          />
-          <p className="mt-0.5 truncate text-2xs text-ink-3">
-            {p?.colab_note_date
-              ? `${p.colab_note_date} 过期`
-              : p?.colab_gpus?.length
-                ? `可用 ${p.colab_gpus.slice(0, 3).join(" · ")}`
-                : p?.colab_observed_at
-                  ? `自 ${p.colab_observed_at.slice(5)} 记录`
-                  : "单笔 90 天内有效"}
-          </p>
-        </div>
+        <FlowPerksTile a={a} />
+        <ColabPerksTile a={a} />
       </div>
-
-      {/* 3. 低频权益：API 月度赠金 + 家庭组席位 + Google One */}
-      <div className="mt-1.5 flex flex-col gap-0.5">
-        <div className="flex h-8 items-center gap-1.5 rounded-[7px] px-1.5 transition-colors duration-[120ms] hover:bg-fill/45">
-          <span className="shrink-0 text-xs font-medium text-ink-2">API 赠金</span>
-          <span className="truncate text-2xs text-ink-3">{apiAmt}</span>
-          <span className="flex-1" />
-          {claimedNow ? (
-            <Tooltip label={p?.api_credit_balance !== undefined ? `本月已激活 · 剩余可用 $${p.api_credit_balance.toFixed(2)}` : `已记录 ${curMonth} 激活`}>
-              <span className="shrink-0 text-xs font-medium tnum text-ok">
-                {p?.api_credit_balance !== undefined ? `剩 $${p.api_credit_balance.toFixed(2).replace(/\.00$/, "")}` : "本月已领"}
-              </span>
-            </Tooltip>
-          ) : claimedMonth ? (
-            <Tooltip label={`上次记录领取：${claimedMonth}，本月可领新一期`}>
-              <span className="shrink-0 text-xs text-warn">本月待领</span>
-            </Tooltip>
-          ) : (
-            <span className="shrink-0 text-xs text-ink-3">本月待领</span>
-          )}
-          <Button
-            size="xs"
-            variant={claimedNow ? "ghost" : "soft"}
-            onClick={() =>
-              patchPerks(
-                a,
-                { api_credit_claimed_month: claimedNow ? "" : curMonth },
-                {
-                  okMsg: claimedNow ? "已撤回本月赠金记录" : `已记为 ${curMonth} 赠金已激活`,
-                  undoPatch: { api_credit_claimed_month: claimedMonth },
-                  flash: !claimedNow,
-                },
-              )
-            }
-          >
-            {claimedNow ? "撤回" : "记已领"}
-          </Button>
-            <IconButton icon={ExternalLink} size="xs" label="在这个号的浏览器打开开发者赠金页" onClick={() => openTarget(a, "benefits")} />
-          </div>
-        </div>
-
-        {/* 4. 家庭组完整实战工作台：5 席位拼车收租、车头子号双向认亲互跳、12 个月冷却与共享核查 */}
-        {!memberFirst && <FamilySection a={a} now={now} linkedMgr={linkedMgr} linkedChildren={linkedChildren} />}
-      </Card>
-    );
-  }
+      <ApiCreditPerksRow a={a} tier={tier} curMonth={curMonth} claimedMonth={claimedMonth} claimedNow={claimedMonth === curMonth} />
+      {!memberFirst && <FamilySection a={a} now={now} linkedMgr={linkedMgr} linkedChildren={linkedChildren} />}
+    </Card>
+  );
+}
 
 function PerksDateInput({ value, onCommit }: { value: string; onCommit: (next: string) => void }) {
   const [editing, setEditing] = useState(false);

@@ -6,6 +6,7 @@ declare global {
     webkit?: { messageHandlers?: { gam?: { postMessage: (m: string) => void } } };
     gamShell?: string;
     gamMini?: { onShow: () => void; onHide: () => void };
+    gamColabSelect?: (accountId: number) => void;
   }
 }
 

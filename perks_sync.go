@@ -111,29 +111,61 @@ func parseFlowBatchExecute(raw string) (credits int, nextGrant string, ok bool) 
 	return 0, "", false
 }
 
-// parseColabCCUInfo 解析 https://colab.research.google.com/tun/m/ccu-info?authuser=0 返回体。
+type colabCCUDetail struct {
+	CU             float64
+	BurnRate       *float64
+	ActiveRuntimes *int
+	GPUs           []string
+}
+
+const maxParsedColabGPUs = 6
+
+// parseColabCCUDetail 解析 https://colab.research.google.com/tun/m/ccu-info?authuser=0 返回体。
 // 真实样本：)]}'\n[1000,0,0,["H100","G4","A100","L4","T4"],null,null,["V6E1","V5E1"]]
-func parseColabCCUInfo(raw string) (cu float64, gpus []string, ok bool) {
+func parseColabCCUDetail(raw string) (colabCCUDetail, bool) {
 	s := stripXSSI(raw)
 	var arr []json.RawMessage
 	if json.Unmarshal([]byte(s), &arr) != nil || len(arr) == 0 {
-		return 0, nil, false
+		return colabCCUDetail{}, false
 	}
+	var cu float64
 	if json.Unmarshal(arr[0], &cu) != nil || cu < 0 || math.IsNaN(cu) || math.IsInf(cu, 0) {
-		return 0, nil, false
+		return colabCCUDetail{}, false
 	}
-	cu = math.Round(cu*100) / 100
+	out := colabCCUDetail{CU: math.Round(cu*100) / 100}
+	if len(arr) > 1 {
+		var rate float64
+		if json.Unmarshal(arr[1], &rate) == nil && rate >= 0 && !math.IsNaN(rate) && !math.IsInf(rate, 0) {
+			rounded := math.Round(rate*100) / 100
+			out.BurnRate = &rounded
+		}
+	}
+	if len(arr) > 2 {
+		var active int
+		if json.Unmarshal(arr[2], &active) == nil && active >= 0 {
+			out.ActiveRuntimes = &active
+		}
+	}
 	if len(arr) > 3 {
 		var list []string
 		if json.Unmarshal(arr[3], &list) == nil {
 			for _, g := range list {
-				if g = strings.TrimSpace(g); g != "" && len(gpus) < 6 {
-					gpus = append(gpus, g)
+				if g = strings.TrimSpace(g); g != "" && len(out.GPUs) < maxParsedColabGPUs {
+					out.GPUs = append(out.GPUs, g)
 				}
 			}
 		}
 	}
-	return cu, gpus, true
+	return out, true
+}
+
+// parseColabCCUInfo 兼容旧调用方，仅返回剩余计算单元与可用高端 GPU 列表。
+func parseColabCCUInfo(raw string) (cu float64, gpus []string, ok bool) {
+	d, ok := parseColabCCUDetail(raw)
+	if !ok {
+		return 0, nil, false
+	}
+	return d.CU, d.GPUs, true
 }
 
 // parseSubscriptionsText 从 myaccount.google.com/subscriptions?hl=en 页面文本解析续费态与日期。
@@ -1527,16 +1559,37 @@ func fetchFlowViaSameOriginRPC(ctx context.Context, cli *cdpClient, sessionID st
 	return parseFlowBatchExecute(raw)
 }
 
-func fetchColabViaSameOrigin(ctx context.Context, cli *cdpClient, sessionID string) (float64, []string, bool) {
+func fetchColabDetailViaSameOrigin(ctx context.Context, cli *cdpClient, sessionID string) (colabCCUDetail, bool) {
 	js := `(async () => {
 		const r = await fetch("/tun/m/ccu-info?authuser=0", { headers: { "X-Goog-Colab-Token": "1" } });
 		return r.ok ? await r.text() : "";
 	})()`
 	raw, err := evalString(ctx, cli, sessionID, js, true)
 	if err != nil || raw == "" {
+		return colabCCUDetail{}, false
+	}
+	return parseColabCCUDetail(raw)
+}
+
+func fetchColabViaSameOrigin(ctx context.Context, cli *cdpClient, sessionID string) (float64, []string, bool) {
+	d, ok := fetchColabDetailViaSameOrigin(ctx, cli, sessionID)
+	if !ok {
 		return 0, nil, false
 	}
-	return parseColabCCUInfo(raw)
+	return d.CU, d.GPUs, true
+}
+
+func applyColabDetailToPerks(p *AccountPerks, d colabCCUDetail, now time.Time) {
+	cu := d.CU
+	p.ColabCU = &cu
+	p.ColabBurnRate = d.BurnRate
+	p.ColabActiveRuntimes = d.ActiveRuntimes
+	p.ColabGPUs = d.GPUs
+	if cu > 0 && p.ColabObservedAt == "" {
+		p.ColabObservedAt = now.Format(dateLayout)
+	} else if cu == 0 {
+		p.ColabObservedAt = ""
+	}
 }
 
 func verifyPageAccount(accEmail, pageEmail string) (mismatch bool) {
@@ -1577,119 +1630,137 @@ func observeWebTier(stored, seen string) string {
 	return seen
 }
 
+type perksCollectState struct {
+	gotAny         bool
+	needsLogin     bool
+	mismatch       bool
+	billingAuth    string
+	webTier        string
+	flowCredits    *int
+	flowGrantAt    string
+	colabDetail    *colabCCUDetail
+	apiTotal       int
+	apiBalance     *float64
+	apiMonth       string
+	billState      string
+	billDate       string
+	billSource     string
+	inferredReg    string
+	oneShared      *bool
+	famRole        string
+	famMembers     int
+	famPending     int
+	famSeats       []FamilySeat
+	famRoster      []FamilyRosterMember
+	famManager     string
+	famManagerName string
+}
+
 // collectAllPerksOnSession 在单个后台标签页内串行访问目标页采集全部 5 项权益。
 func collectAllPerksOnSession(ctx context.Context, cli *cdpClient, sessionID string, acc Account) (func(*AccountPerks) (bool, error), error) {
 	_ = cli.call(ctx, sessionID, "Page.enable", nil, nil)
 	_ = cli.call(ctx, sessionID, "Network.enable", map[string]any{"maxPostDataSize": 4096}, nil)
 	applyCleanUA(ctx, cli, sessionID)
 
-	var (
-		gotAny       bool
-		needsLogin   bool
-		mismatch     bool
-		billingAuth  string
-		webTier      string
-		flowCredits  *int
-		flowGrantAt  string
-		colabCU      *float64
-		colabGPUs    []string
-		apiTotal     int
-		apiBalance   *float64
-		apiMonth     string
-		billState    string
-		billDate     string
-		billSource   string
-		inferredReg  string
-		oneShared    *bool
-		famRole        string
-		famMembers     int
-		famPending     int
-		famSeats       []FamilySeat
-		famRoster      []FamilyRosterMember
-		famManager     string
-		famManagerName string
-	)
-
 	now := time.Now()
-
-	// 1. Flow 积分与下次发放时间（https://flow.google.com/）
-	flowBodies := navigateAndSettle(ctx, cli, sessionID, "https://flow.google.com/", 3200*time.Millisecond, func(u string) bool {
-		return strings.Contains(u, "batchexecute") && strings.Contains(u, "nzlxg")
-	})
-	if snap, err := inspectDOM(ctx, cli, sessionID); err == nil {
-		if isSignInURL(snap.URL) || strings.Contains(strings.ToLower(snap.Text), "sign in with google") {
-			needsLogin = true
-		} else if verifyPageAccount(acc.Email, snap.Email) {
-			mismatch = true
-		} else {
-			webTier = mergeWebTier(webTier, snap.Tier)
-			for _, b := range flowBodies {
-				if c, next, ok := parseFlowBatchExecute(b); ok {
-					flowCredits = &c
-					flowGrantAt = next
-					gotAny = true
-					break
-				}
-			}
-			if flowCredits == nil {
-				if c, next, ok := fetchFlowViaSameOriginRPC(ctx, cli, sessionID); ok {
-					flowCredits = &c
-					flowGrantAt = next
-					gotAny = true
-				}
-			}
-		}
-	}
-	if mismatch {
+	st := &perksCollectState{}
+	st.collectFlowStage(ctx, cli, sessionID, acc)
+	if st.mismatch {
 		return func(p *AccountPerks) (bool, error) {
 			p.WebStatus = "account_mismatch"
 			p.WebError = "独立浏览器当前登录的账号与该条目邮箱不一致"
 			return false, nil
 		}, nil
 	}
+	st.collectColabStage(ctx, cli, sessionID, acc)
+	st.collectBenefitsStage(ctx, cli, sessionID, acc, now)
+	st.collectBillingAndOneStage(ctx, cli, sessionID, acc)
+	st.collectFamilyStage(ctx, cli, sessionID, acc)
+	st.collectOneSharingStage(ctx, cli, sessionID, acc)
+	return st.buildPerksMergeFn(now), nil
+}
 
-	// 2. Colab 计算单元（https://colab.research.google.com/signup?hl=en）
+func (st *perksCollectState) collectFlowStage(ctx context.Context, cli *cdpClient, sessionID string, acc Account) {
+	flowBodies := navigateAndSettle(ctx, cli, sessionID, "https://flow.google.com/", 3200*time.Millisecond, func(u string) bool {
+		return strings.Contains(u, "batchexecute") && strings.Contains(u, "nzlxg")
+	})
+	snap, err := inspectDOM(ctx, cli, sessionID)
+	if err != nil {
+		return
+	}
+	if isSignInURL(snap.URL) || strings.Contains(strings.ToLower(snap.Text), "sign in with google") {
+		st.needsLogin = true
+		return
+	}
+	if verifyPageAccount(acc.Email, snap.Email) {
+		st.mismatch = true
+		return
+	}
+	st.webTier = mergeWebTier(st.webTier, snap.Tier)
+	for _, b := range flowBodies {
+		if c, next, ok := parseFlowBatchExecute(b); ok {
+			st.flowCredits = &c
+			st.flowGrantAt = next
+			st.gotAny = true
+			return
+		}
+	}
+	if c, next, ok := fetchFlowViaSameOriginRPC(ctx, cli, sessionID); ok {
+		st.flowCredits = &c
+		st.flowGrantAt = next
+		st.gotAny = true
+	}
+}
+
+func (st *perksCollectState) collectColabStage(ctx context.Context, cli *cdpClient, sessionID string, acc Account) {
 	_ = navigateAndSettle(ctx, cli, sessionID, "https://colab.research.google.com/signup?hl=en", 1200*time.Millisecond, nil)
-	if snap, err := inspectDOM(ctx, cli, sessionID); err == nil && !isSignInURL(snap.URL) {
-		if verifyPageAccount(acc.Email, snap.Email) {
-			mismatch = true
-		} else if cu, gpus, ok := fetchColabViaSameOrigin(ctx, cli, sessionID); ok {
-			colabCU = &cu
-			colabGPUs = gpus
-			gotAny = true
-		}
+	snap, err := inspectDOM(ctx, cli, sessionID)
+	if err != nil || isSignInURL(snap.URL) {
+		return
 	}
+	if verifyPageAccount(acc.Email, snap.Email) {
+		st.mismatch = true
+		return
+	}
+	if d, ok := fetchColabDetailViaSameOrigin(ctx, cli, sessionID); ok {
+		st.colabDetail = &d
+		st.gotAny = true
+	}
+}
 
-	// 3. Developer Program 月度美金赠金与 Ultra 5x/20x 档位校准（https://me.developers.google.com/benefits?hl=en）
+func (st *perksCollectState) collectBenefitsStage(ctx context.Context, cli *cdpClient, sessionID string, acc Account, now time.Time) {
 	_ = navigateAndSettle(ctx, cli, sessionID, "https://me.developers.google.com/benefits?hl=en", 2500*time.Millisecond, nil)
-	if snap, err := inspectDOM(ctx, cli, sessionID); err == nil && !isSignInURL(snap.URL) && !verifyPageAccount(acc.Email, snap.Email) {
-		tot, bal, month, tier := parseDeveloperBenefitsText(snap.Text, now)
-		if tot > 0 {
-			apiTotal = tot
-			gotAny = true
-		}
-		if bal != nil {
-			apiBalance = bal
-		}
-		if month != "" {
-			apiMonth = month
-		}
-		webTier = mergeWebTier(webTier, tier)
+	snap, err := inspectDOM(ctx, cli, sessionID)
+	if err != nil || isSignInURL(snap.URL) || verifyPageAccount(acc.Email, snap.Email) {
+		return
 	}
+	tot, bal, month, tier := parseDeveloperBenefitsText(snap.Text, now)
+	if tot > 0 {
+		st.apiTotal = tot
+		st.gotAny = true
+	}
+	if bal != nil {
+		st.apiBalance = bal
+	}
+	if month != "" {
+		st.apiMonth = month
+	}
+	st.webTier = mergeWebTier(st.webTier, tier)
+}
 
-	// 4. Google 订阅续费日 + Google One 渠道补充
+func (st *perksCollectState) collectBillingAndOneStage(ctx context.Context, cli *cdpClient, sessionID string, acc Account) {
 	_ = navigateAndSettle(ctx, cli, sessionID, "https://myaccount.google.com/subscriptions?hl=en", 2000*time.Millisecond, nil)
 	if snap, err := inspectDOM(ctx, cli, sessionID); err == nil {
 		if isSignInURL(snap.URL) {
 			if strings.Contains(snap.URL, "challenge") || strings.Contains(snap.URL, "reauth") {
-				billingAuth = "needs_reauth"
+				st.billingAuth = "needs_reauth"
 			} else {
-				needsLogin = true
+				st.needsLogin = true
 			}
 		} else if !verifyPageAccount(acc.Email, snap.Email) {
-			if st, ymd, ok := parseSubscriptionsText(snap.Text); ok {
-				billState, billDate = st, ymd
-				gotAny = true
+			if bs, ymd, ok := parseSubscriptionsText(snap.Text); ok {
+				st.billState, st.billDate = bs, ymd
+				st.gotAny = true
 			}
 		}
 	}
@@ -1699,256 +1770,273 @@ func collectAllPerksOnSession(ctx context.Context, cli *cdpClient, sessionID str
 	})
 	if snap, err := inspectDOM(ctx, cli, sessionID); err == nil && !isSignInURL(snap.URL) && !verifyPageAccount(acc.Email, snap.Email) {
 		t, src := parseOnePlansText(snap.Text, strings.Join(oneBodies, "\n"))
-		webTier = mergeWebTier(webTier, t)
+		st.webTier = mergeWebTier(st.webTier, t)
 		if src != "" {
-			billSource = src
+			st.billSource = src
 		}
 		if reg := inferRegionFromPlansText(snap.Text); reg != "" {
-			inferredReg = reg
+			st.inferredReg = reg
 		}
 		if t != "" {
-			gotAny = true
+			st.gotAny = true
 		}
 	}
+}
 
-	// 5. 家庭组席位、所属主号与全组人员真实邮箱深抓（https://myaccount.google.com/family/details?hl=en）
+func (st *perksCollectState) collectFamilyStage(ctx context.Context, cli *cdpClient, sessionID string, acc Account) {
 	_ = navigateAndSettle(ctx, cli, sessionID, "https://myaccount.google.com/family/details?hl=en", 1800*time.Millisecond, nil)
-	if snap, err := inspectDOM(ctx, cli, sessionID); err == nil && !isSignInURL(snap.URL) && !verifyPageAccount(acc.Email, snap.Email) {
-		role, mem, pend, tier := parseFamilyDetailsText(snap.Text)
-		webTier = mergeWebTier(webTier, tier)
-		if role != "" {
-			var cards []rawFamilyCard
-			if role != "none" {
-				// 语言无关的页面链接信号：存在删除/邀请链接必为 manager，存在退出链接必为 member
-				if linkSig, lerr := evalString(ctx, cli, sessionID, `(() => {
+	snap, err := inspectDOM(ctx, cli, sessionID)
+	if err != nil || isSignInURL(snap.URL) || verifyPageAccount(acc.Email, snap.Email) {
+		return
+	}
+	role, mem, pend, tier := parseFamilyDetailsText(snap.Text)
+	st.webTier = mergeWebTier(st.webTier, tier)
+	if role == "" {
+		return
+	}
+	var cards []rawFamilyCard
+	if role != "none" {
+		role, cards = inspectFamilyCardsOnPage(ctx, cli, sessionID, acc.Email, role)
+	}
+	st.famRole, st.famMembers, st.famPending = role, mem, pend
+	st.gotAny = true
+	if role == "none" {
+		return
+	}
+	seats, roster, mgrEmail, mgrName := parseFamilyDetailsRoster(snap.Text, cards, acc.Email, role)
+	st.famRoster = roster
+	if len(cards) > 0 {
+		joinedCnt, invCnt := 0, 0
+		for _, r := range roster {
+			if r.Role == "invited" {
+				invCnt++
+			} else {
+				joinedCnt++
+			}
+		}
+		if joinedCnt > st.famMembers {
+			st.famMembers = min(6, joinedCnt)
+		}
+		if invCnt > st.famPending {
+			st.famPending = min(6-st.famMembers, invCnt)
+		}
+	}
+	if role == "manager" {
+		st.famSeats = seats
+	} else if role == "member" {
+		st.famManager = mgrEmail
+		st.famManagerName = mgrName
+	}
+}
+
+func inspectFamilyCardsOnPage(ctx context.Context, cli *cdpClient, sessionID, email, role string) (string, []rawFamilyCard) {
+	if linkSig, lerr := evalString(ctx, cli, sessionID, `(() => {
   if (document.querySelector('a[href*="/family/leave"]')) return "member";
   if (document.querySelector('a[href*="/family/delete"], a[href*="/family/invite"]')) return "manager";
   return "";
 })()`, false); lerr == nil && (linkSig == "manager" || linkSig == "member") {
-					role = linkSig
-				}
-				if rawCards, cerr := evalString(ctx, cli, sessionID, buildInspectFamilyCardsJS(acc.Email), true); cerr == nil && rawCards != "" {
-					_ = json.Unmarshal([]byte(rawCards), &cards)
-				}
-				// 卡片级校准：1) 本人匹配；2) 管理员卡片无详情子链而成员卡片有详情子链说明当前登录号正是管理员本人
-				decidedByCard := false
-				mgrNoHref := false
-				memberHasHref := false
-				for _, c := range cards {
-					if c.Status == "manager" && c.Href == "" && c.Email == "" {
-						mgrNoHref = true
-					}
-					if c.Status != "manager" && c.Href != "" {
-						memberHasHref = true
-					}
-					if c.IsSelf || (c.Email != "" && sameGoogleAccount(c.Email, acc.Email)) {
-						if c.Status == "manager" {
-							role = "manager"
-						} else {
-							role = "member"
-						}
-						decidedByCard = true
-						break
-					}
-					if c.Status == "manager" && c.Email != "" && !sameGoogleAccount(c.Email, acc.Email) {
-						role = "member"
-						decidedByCard = true
-						break
-					}
-				}
-				if !decidedByCard && mgrNoHref && memberHasHref {
-					role = "manager"
-				}
-				resolveMissingCardEmailsByNav(ctx, cli, sessionID, acc.Email, role, cards)
-				// 子页导航若识别出本人为 manager/member，再做一次终审校准
-				for _, c := range cards {
-					if c.IsSelf || (c.Email != "" && sameGoogleAccount(c.Email, acc.Email)) {
-						if c.Status == "manager" {
-							role = "manager"
-						} else {
-							role = "member"
-						}
-						break
-					}
-				}
+		role = linkSig
+	}
+	var cards []rawFamilyCard
+	if rawCards, cerr := evalString(ctx, cli, sessionID, buildInspectFamilyCardsJS(email), true); cerr == nil && rawCards != "" {
+		_ = json.Unmarshal([]byte(rawCards), &cards)
+	}
+	role = calibrateFamilyRoleByCards(cards, email, role)
+	resolveMissingCardEmailsByNav(ctx, cli, sessionID, email, role, cards)
+	for _, c := range cards {
+		if c.IsSelf || (c.Email != "" && sameGoogleAccount(c.Email, email)) {
+			if c.Status == "manager" {
+				return "manager", cards
 			}
-			famRole, famMembers, famPending = role, mem, pend
-			gotAny = true
-			if role != "none" {
-				seats, roster, mgrEmail, mgrName := parseFamilyDetailsRoster(snap.Text, cards, acc.Email, role)
-				famRoster = roster
-				if len(cards) > 0 {
-					joinedCnt, invCnt := 0, 0
-					for _, r := range roster {
-						if r.Role == "invited" {
-							invCnt++
-						} else {
-							joinedCnt++
-						}
-					}
-					if joinedCnt > famMembers {
-						famMembers = min(6, joinedCnt)
-					}
-					if invCnt > famPending {
-						famPending = min(6-famMembers, invCnt)
-					}
-				}
-				if role == "manager" {
-					famSeats = seats
-				} else if role == "member" {
-					famManager = mgrEmail
-					famManagerName = mgrName
-				}
-			}
+			return "member", cards
 		}
 	}
+	return role, cards
+}
 
-	// 6. 若该号是付费会员且担任家庭组家长，顺手核查 Google One「与家庭成员共享」开关是否漏开
-	if webTier != "" && famRole == "manager" {
-		_ = navigateAndSettle(ctx, cli, sessionID, "https://one.google.com/settings?hl=en", 1600*time.Millisecond, nil)
-		if snap, err := inspectDOM(ctx, cli, sessionID); err == nil && !isSignInURL(snap.URL) && !verifyPageAccount(acc.Email, snap.Email) {
-			domSw, _ := evalString(ctx, cli, sessionID, jsInspectOneSettings, false)
-			oneShared = parseOneFamilySharing(snap.Text, domSw)
+func calibrateFamilyRoleByCards(cards []rawFamilyCard, email, role string) string {
+	mgrNoHref, memberHasHref := false, false
+	for _, c := range cards {
+		if c.Status == "manager" && c.Href == "" && c.Email == "" {
+			mgrNoHref = true
+		}
+		if c.Status != "manager" && c.Href != "" {
+			memberHasHref = true
+		}
+		if c.IsSelf || (c.Email != "" && sameGoogleAccount(c.Email, email)) {
+			if c.Status == "manager" {
+				return "manager"
+			}
+			return "member"
+		}
+		if c.Status == "manager" && c.Email != "" && !sameGoogleAccount(c.Email, email) {
+			return "member"
 		}
 	}
+	if mgrNoHref && memberHasHref {
+		return "manager"
+	}
+	return role
+}
 
+func (st *perksCollectState) collectOneSharingStage(ctx context.Context, cli *cdpClient, sessionID string, acc Account) {
+	if st.webTier == "" || st.famRole != "manager" {
+		return
+	}
+	_ = navigateAndSettle(ctx, cli, sessionID, "https://one.google.com/settings?hl=en", 1600*time.Millisecond, nil)
+	snap, err := inspectDOM(ctx, cli, sessionID)
+	if err != nil || isSignInURL(snap.URL) || verifyPageAccount(acc.Email, snap.Email) {
+		return
+	}
+	domSw, _ := evalString(ctx, cli, sessionID, jsInspectOneSettings, false)
+	st.oneShared = parseOneFamilySharing(snap.Text, domSw)
+}
+
+func (st *perksCollectState) buildPerksMergeFn(now time.Time) func(*AccountPerks) (bool, error) {
 	return func(p *AccountPerks) (bool, error) {
-		if mismatch {
+		if st.mismatch {
 			p.WebStatus = "account_mismatch"
 			p.WebError = "独立浏览器当前登录的账号与该条目邮箱不一致"
 			return false, nil
 		}
-		if !gotAny && needsLogin {
+		if !st.gotAny && st.needsLogin {
 			p.WebStatus = "needs_login"
 			p.WebError = "该号独立浏览器尚未登录 Google，请先点「浏览器」完成登录"
 			return false, nil
 		}
-		p.WebTier = observeWebTier(p.WebTier, webTier)
-		if flowCredits != nil {
-			p.FlowCredits = flowCredits
+		p.WebTier = observeWebTier(p.WebTier, st.webTier)
+		if st.flowCredits != nil {
+			p.FlowCredits = st.flowCredits
 		}
-		if flowGrantAt != "" {
-			p.FlowNextGrantAt = flowGrantAt
+		if st.flowGrantAt != "" {
+			p.FlowNextGrantAt = st.flowGrantAt
 		}
-		if colabCU != nil {
-			p.ColabCU = colabCU
-			p.ColabGPUs = colabGPUs
-			if *colabCU > 0 && p.ColabObservedAt == "" {
-				p.ColabObservedAt = now.Format(dateLayout)
-			} else if *colabCU == 0 {
-				p.ColabObservedAt = ""
-			}
+		if st.colabDetail != nil {
+			applyColabDetailToPerks(p, *st.colabDetail, now)
 		}
-		if apiTotal > 0 {
-			p.APICreditTotal = apiTotal
+		if st.apiTotal > 0 {
+			p.APICreditTotal = st.apiTotal
 		}
-		if apiBalance != nil {
-			p.APICreditBalance = apiBalance
+		if st.apiBalance != nil {
+			p.APICreditBalance = st.apiBalance
 		}
-		if apiMonth != "" {
-			p.APICreditClaimedMonth = apiMonth
+		if st.apiMonth != "" {
+			p.APICreditClaimedMonth = st.apiMonth
 		}
-		if billSource != "" {
-			p.BillingSource = billSource
+		if st.billSource != "" {
+			p.BillingSource = st.billSource
 		}
-		// 尊重用户手动锁定的非空防反撸状态；但若某字段仍为空（如只点了「自动续费」没填日期），允许自动补齐空缺。
-		if billState != "" && (!p.BillingManual || p.BillingState == "") {
-			p.BillingState = billState
+		if st.billState != "" && (!p.BillingManual || p.BillingState == "") {
+			p.BillingState = st.billState
 		}
-		if billDate != "" && (!p.BillingManual || p.RenewalDate == "") {
-			p.RenewalDate = billDate
+		if st.billDate != "" && (!p.BillingManual || p.RenewalDate == "") {
+			p.RenewalDate = st.billDate
 		}
-		if inferredReg != "" && p.AccountRegion == "" {
-			p.AccountRegion = inferredReg
+		if st.inferredReg != "" && p.AccountRegion == "" {
+			p.AccountRegion = st.inferredReg
 		}
-		if oneShared != nil {
-			p.FamilyOneShared = oneShared
+		if st.oneShared != nil {
+			p.FamilyOneShared = st.oneShared
 		}
-		if famRole != "" {
-			prevRole := p.FamilyRole
-			p.FamilyRole = famRole
-			p.FamilyMembers = famMembers
-			p.FamilyPending = famPending
-			switch famRole {
-			case "manager":
-				p.FamilyManager = ""
-				p.FamilyManagerName = ""
-				p.FamilyRoster = famRoster
-				p.FamilySeats = mergeScrapedFamilySeats(p.FamilySeats, famSeats)
-				joined := 0
-				invited := 0
-				for _, s := range p.FamilySeats {
-					if s.Status == "invited" {
-						invited++
-					} else {
-						joined++
-					}
-				}
-				if 1+joined > p.FamilyMembers {
-					p.FamilyMembers = min(6, 1+joined)
-				}
-				if invited > p.FamilyPending {
-					p.FamilyPending = min(6-p.FamilyMembers, invited)
-				}
-			case "member":
-				p.FamilySeats = keepPinnedSeatsOnly(p.FamilySeats)
-				p.FamilyRoster = famRoster
-				if famManager != "" {
-					p.FamilyManager = famManager
-					p.FamilyManagerName = famManagerName
-				} else if famManagerName != "" {
-					// 若页面抓到了管理员姓名但 Google 对普通组员隐藏了管理员邮箱，清理曾因旧版串号误填的非管理员邮箱
-					for _, rm := range famRoster {
-						if rm.Role != "manager" && rm.Email != "" && p.FamilyManager != "" && sameGoogleAccount(rm.Email, p.FamilyManager) {
-							p.FamilyManager = ""
-							break
-						}
-					}
-					if p.FamilyManagerName != "" && !strings.EqualFold(p.FamilyManagerName, famManagerName) {
-						p.FamilyManager = ""
-					}
-					p.FamilyManagerName = famManagerName
-				}
-			case "none":
-				p.FamilyManager = ""
-				p.FamilyManagerName = ""
-				p.FamilyRoster = nil
-				p.FamilySeats = keepPinnedSeatsOnly(p.FamilySeats)
-				p.FamilyOneShared = nil
-				if (prevRole == "member" || prevRole == "manager") && p.FamilyLeftDate == "" {
-					p.FamilyLeftDate = now.Format(dateLayout)
-				}
-			}
-		}
-		p.BillingAuth = billingAuth
+		st.applyFamilyResult(p, now)
+		p.BillingAuth = st.billingAuth
 		p.WebStatus = "ok"
 		p.WebError = ""
-		return gotAny, nil
-	}, nil
+		return st.gotAny, nil
+	}
 }
 
-// syncAccountPerks 执行单个账号的自动权益同步：浏览器关着时拉起无头实例抓完优雅落盘退出。
-// 手动打开的浏览器不挂调试通道（Google 登录页会因此拒绝登录），所以开着窗口时不同步。
-func (a *App) syncAccountPerks(parentCtx context.Context, acc Account, st Settings) (Account, error) {
+func (st *perksCollectState) applyFamilyResult(p *AccountPerks, now time.Time) {
+	if st.famRole == "" {
+		return
+	}
+	prevRole := p.FamilyRole
+	p.FamilyRole = st.famRole
+	p.FamilyMembers = st.famMembers
+	p.FamilyPending = st.famPending
+	switch st.famRole {
+	case "manager":
+		p.FamilyManager = ""
+		p.FamilyManagerName = ""
+		p.FamilyRoster = st.famRoster
+		p.FamilySeats = mergeScrapedFamilySeats(p.FamilySeats, st.famSeats)
+		joined, invited := 0, 0
+		for _, s := range p.FamilySeats {
+			if s.Status == "invited" {
+				invited++
+			} else {
+				joined++
+			}
+		}
+		if 1+joined > p.FamilyMembers {
+			p.FamilyMembers = min(6, 1+joined)
+		}
+		if invited > p.FamilyPending {
+			p.FamilyPending = min(6-p.FamilyMembers, invited)
+		}
+	case "member":
+		p.FamilySeats = keepPinnedSeatsOnly(p.FamilySeats)
+		p.FamilyRoster = st.famRoster
+		if st.famManager != "" {
+			p.FamilyManager = st.famManager
+			p.FamilyManagerName = st.famManagerName
+		} else if st.famManagerName != "" {
+			for _, rm := range st.famRoster {
+				if rm.Role != "manager" && rm.Email != "" && p.FamilyManager != "" && sameGoogleAccount(rm.Email, p.FamilyManager) {
+					p.FamilyManager = ""
+					break
+				}
+			}
+			if p.FamilyManagerName != "" && !strings.EqualFold(p.FamilyManagerName, st.famManagerName) {
+				p.FamilyManager = ""
+			}
+			p.FamilyManagerName = st.famManagerName
+		}
+	case "none":
+		p.FamilyManager = ""
+		p.FamilyManagerName = ""
+		p.FamilyRoster = nil
+		p.FamilySeats = keepPinnedSeatsOnly(p.FamilySeats)
+		p.FamilyOneShared = nil
+		if (prevRole == "member" || prevRole == "manager") && p.FamilyLeftDate == "" {
+			p.FamilyLeftDate = now.Format(dateLayout)
+		}
+	}
+}
+
+const (
+	perksSyncTimeout       = 75 * time.Second
+	headlessCDPDialTimeout = 10 * time.Second
+)
+
+// runHeadlessCDPSession 为未打开的独立浏览器拉起临时无头只读会话，供全量权益同步与单号 Colab 快速刷新共用；
+// 会话结束后立即优雅退出并清掉 DevToolsActivePort，绝不附着已打开的可见用户浏览器。
+func (a *App) runHeadlessCDPSession(
+	parentCtx context.Context,
+	acc Account,
+	st Settings,
+	timeout time.Duration,
+	runningErr string,
+	work func(ctx context.Context, cli *cdpClient, sessionID string) error,
+) error {
 	if acc.ChromeProfile != "" {
-		return acc, errors.New("该账号仍关联日常 Chrome 资料，请先在下方资料卡点「改为自带」后再自动同步")
+		return errors.New("该账号仍关联日常 Chrome 资料，请先在下方资料卡点「改为自带」后再自动同步")
 	}
 	chrome, err := findChrome(st.ChromePath)
 	if err != nil {
-		return acc, err
+		return err
 	}
 	dir := filepath.Clean(a.profilePath(acc))
 	retireIdleBrowser(dir)
 	if chromeRunning(dir) {
-		return acc, errors.New("这个号的浏览器正开着，请先关掉该浏览器窗口再同步")
+		return errors.New(runningErr)
 	}
 
-	// 浏览器未开，启动受控无头实例，支持被用户点击「打开浏览器」随时抢占让路。
-	ctx, cancel := context.WithTimeout(parentCtx, 75*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	handle := &patrolHandle{cancel: cancel, done: make(chan struct{})}
 	if _, loaded := a.patrolJobs.LoadOrStore(dir, handle); loaded {
 		cancel()
-		return acc, errors.New("这个号的会员权益正在同步中")
+		return errors.New("这个号正在后台同步中，请稍候")
 	}
 	defer func() {
 		cancel()
@@ -1956,15 +2044,35 @@ func (a *App) syncAccountPerks(parentCtx context.Context, acc Account, st Settin
 		close(handle.done)
 	}()
 
+	cmd, err := a.startHeadlessChrome(chrome, dir, acc, st)
+	if err != nil {
+		return err
+	}
+	var cli *cdpClient
+	defer func() {
+		stopHeadlessChrome(cmd, cli, dir)
+	}()
+
+	cli, err = waitHeadlessCDP(ctx, dir)
+	if err != nil {
+		return err
+	}
+	sessionID, err := attachHeadlessPage(ctx, cli)
+	if err != nil {
+		return err
+	}
+	return work(ctx, cli, sessionID)
+}
+
+func (a *App) startHeadlessChrome(chrome, dir string, acc Account, st Settings) (*exec.Cmd, error) {
 	unlock := a.lockBrowser(acc)
+	defer unlock()
 	retireIdleBrowser(dir)
 	if chromeRunning(dir) {
-		unlock()
-		return acc, errors.New("这个号的浏览器刚被打开，请稍后再试")
+		return nil, errors.New("这个号的浏览器刚被打开，请稍后再试")
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		unlock()
-		return acc, err
+		return nil, err
 	}
 	_ = os.Remove(filepath.Join(dir, "DevToolsActivePort"))
 
@@ -1987,52 +2095,54 @@ func (a *App) syncAccountPerks(parentCtx context.Context, acc Account, st Settin
 
 	cmd := exec.Command(chrome, args...)
 	if err := cmd.Start(); err != nil {
-		unlock()
-		return acc, fmt.Errorf("启动后台 Chrome 失败：%w", err)
+		return nil, fmt.Errorf("启动后台 Chrome 失败：%w", err)
 	}
-	unlock() // 启动后立即释放目录锁，绝不在耗时网络采集期间阻塞其它操作
+	return cmd, nil
+}
 
-	var cli *cdpClient
-	defer func() {
-		if cli != nil {
-			closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = cli.call(closeCtx, "", "Browser.close", nil, nil)
-			closeCancel()
-			_ = cli.Close()
-		}
-		exited := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(exited)
-		}()
-		select {
-		case <-exited:
-		case <-time.After(3 * time.Second):
-			_ = cmd.Process.Kill()
-			<-exited
-		}
-		for deadline := time.Now().Add(2 * time.Second); chromeRunning(dir) && time.Now().Before(deadline); {
-			time.Sleep(120 * time.Millisecond)
-		}
+func stopHeadlessChrome(cmd *exec.Cmd, cli *cdpClient, dir string) {
+	if cli != nil {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = cli.call(closeCtx, "", "Browser.close", nil, nil)
+		closeCancel()
+		_ = cli.Close()
+	}
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
 	}()
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		_ = cmd.Process.Kill()
+		<-exited
+	}
+	for deadline := time.Now().Add(2 * time.Second); chromeRunning(dir) && time.Now().Before(deadline); {
+		time.Sleep(120 * time.Millisecond)
+	}
+	if !chromeRunning(dir) {
+		_ = os.Remove(filepath.Join(dir, "DevToolsActivePort"))
+	}
+}
 
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+func waitHeadlessCDP(ctx context.Context, dir string) (*cdpClient, error) {
+	for deadline := time.Now().Add(headlessCDPDialTimeout); time.Now().Before(deadline); {
 		if ctx.Err() != nil {
-			return acc, errors.New("已为打开浏览器让路，同步已取消")
+			return nil, errors.New("已为打开浏览器让路，同步已取消")
 		}
 		dctx, dcancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 		c, derr := dialCDPFromDir(dctx, dir)
 		dcancel()
 		if derr == nil {
-			cli = c
-			break
+			return c, nil
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	if cli == nil {
-		return acc, errors.New("等待浏览器调试通道就绪超时")
-	}
+	return nil, errors.New("等待浏览器调试通道就绪超时")
+}
 
+func attachHeadlessPage(ctx context.Context, cli *cdpClient) (string, error) {
 	var targets struct {
 		TargetInfos []struct {
 			TargetID string `json:"targetId"`
@@ -2040,7 +2150,7 @@ func (a *App) syncAccountPerks(parentCtx context.Context, acc Account, st Settin
 		} `json:"targetInfos"`
 	}
 	if err := cli.call(ctx, "", "Target.getTargets", nil, &targets); err != nil {
-		return acc, err
+		return "", err
 	}
 	var pageTargetID string
 	for _, ti := range targets.TargetInfos {
@@ -2054,23 +2164,39 @@ func (a *App) syncAccountPerks(parentCtx context.Context, acc Account, st Settin
 			TargetID string `json:"targetId"`
 		}
 		if err := cli.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"}, &created); err != nil {
-			return acc, err
+			return "", err
 		}
 		pageTargetID = created.TargetID
 	}
-
 	var attached struct {
 		SessionID string `json:"sessionId"`
 	}
 	if err := cli.call(ctx, "", "Target.attachToTarget", map[string]any{"targetId": pageTargetID, "flatten": true}, &attached); err != nil {
-		return acc, err
+		return "", err
 	}
+	return attached.SessionID, nil
+}
 
-	mergeFn, err := collectAllPerksOnSession(ctx, cli, attached.SessionID, acc)
+// syncAccountPerks 执行单个账号的自动权益同步：浏览器关着时拉起无头实例抓完优雅落盘退出。
+// 手动打开的浏览器不挂调试通道（Google 登录页会因此拒绝登录），所以开着窗口时不同步。
+func (a *App) syncAccountPerks(parentCtx context.Context, acc Account, st Settings) (Account, error) {
+	var mergeFn func(*AccountPerks) (bool, error)
+	err := a.runHeadlessCDPSession(
+		parentCtx, acc, st, perksSyncTimeout,
+		"这个号的浏览器正开着，请先关掉该浏览器窗口再同步",
+		func(ctx context.Context, cli *cdpClient, sessionID string) error {
+			fn, cerr := collectAllPerksOnSession(ctx, cli, sessionID, acc)
+			if cerr != nil {
+				if ctx.Err() != nil {
+					return errors.New("同步已取消或超时")
+				}
+				return cerr
+			}
+			mergeFn = fn
+			return nil
+		},
+	)
 	if err != nil {
-		if ctx.Err() != nil {
-			return acc, errors.New("同步已取消或超时")
-		}
 		return acc, err
 	}
 	saved, err := a.store.UpdatePerks(acc.ID, mergeFn)
