@@ -544,8 +544,8 @@ func (a *App) syncPasswordLater(id int64) {
 	}()
 }
 
-// launchFor 在账号自己的 Chrome 资料目录里打开 url。返回的 warning 非空表示密码没能写进浏览器，但浏览器已打开。
-func (a *App) launchFor(acc Account, url string) (warning string, err error) {
+// launchFor 在账号自己的 Chrome 资料目录里打开一个或多个 url。返回的 warning 非空表示密码没能写进浏览器，但浏览器已打开。
+func (a *App) launchFor(acc Account, urls ...string) (warning string, err error) {
 	// 若该资料目录正在后台跑无头权益刷新，先取消并等它释放锁，避免新打开的窗口连进无头实例变「幽灵窗口」。
 	a.preemptPatrol(acc)
 
@@ -572,7 +572,7 @@ func (a *App) launchFor(acc Account, url string) (warning string, err error) {
 			log.Printf("写入 %s 的浏览器身份签失败：%v", acc.Email, err)
 		}
 	}
-	if err := launchChrome(chrome, a.profilePath(acc), acc.ChromeProfile, proxyFor(acc, st), windowName, url); err != nil {
+	if err := launchChrome(chrome, a.profilePath(acc), acc.ChromeProfile, proxyFor(acc, st), windowName, urls...); err != nil {
 		return "", errors.New("启动 Chrome 失败：" + err.Error())
 	}
 	return warning, nil

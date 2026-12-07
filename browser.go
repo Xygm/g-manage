@@ -88,10 +88,19 @@ func profileDirName(email string) string {
 // 避免数十个独立 --user-data-dir 各自重复下载解压数十 MB 模型拖慢启动并拉高 CPU（不影响正常浏览、翻译与 Google 登录风控）。
 const chromeQuietFeatures = "OptimizationGuideModelDownloading,OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints"
 
-// launchChrome 在指定资料目录里打开 url。
+// launchChrome 在指定资料目录里打开一个或多个 url（传入多个链接时会在同一资料窗口内同时打开多个标签页）。
 // chromeProfile 非空表示用户日常 Chrome 里的某个个人资料（如 "Profile 11"）：这些资料共用一个
 // 浏览器进程，此时不传代理与窗口命名参数，避免影响日常浏览器。
-func launchChrome(chrome, userDataDir, chromeProfile, proxy, windowName, url string) error {
+func launchChrome(chrome, userDataDir, chromeProfile, proxy, windowName string, urls ...string) error {
+	var cleanURLs []string
+	for _, u := range urls {
+		if u = strings.TrimSpace(u); u != "" {
+			cleanURLs = append(cleanURLs, u)
+		}
+	}
+	if len(cleanURLs) == 0 {
+		return errors.New("缺少要打开的网址")
+	}
 	if err := os.MkdirAll(userDataDir, 0o755); err != nil {
 		return err
 	}
@@ -111,7 +120,7 @@ func launchChrome(chrome, userDataDir, chromeProfile, proxy, windowName, url str
 			args = append(args, "--proxy-server="+proxy)
 		}
 	}
-	args = append(args, url)
+	args = append(args, cleanURLs...)
 	cmd := exec.Command(chrome, args...)
 	if err := cmd.Start(); err != nil {
 		return err

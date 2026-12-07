@@ -16,7 +16,15 @@ import (
 	"time"
 )
 
-const antigravityAppealURL = "https://docs.google.com/forms/d/e/1FAIpQLScOJWibQ_-hYuVv63kJTgEqlgAaOwRLGFTbXm-QY1gz8U0CGA/viewform"
+const (
+	antigravityAppealPortalURL = "https://antigravity.google.com/appeal"
+	antigravityAppealFormURL   = "https://docs.google.com/forms/d/e/1FAIpQLScOJWibQ_-hYuVv63kJTgEqlgAaOwRLGFTbXm-QY1gz8U0CGA/viewform"
+)
+
+var antigravityAppealURLs = []string{
+	antigravityAppealPortalURL,
+	antigravityAppealFormURL,
+}
 
 var serviceErrorIDPattern = regexp.MustCompile(`(?i)Error ID:\s*([0-9a-f-]{8,})`)
 
@@ -70,7 +78,7 @@ func (a *App) writeServiceCheck(w http.ResponseWriter, status, message string) {
 	writeJSON(w, http.StatusOK, serviceCheckResponse{Accounts: views, Status: status, Message: message})
 }
 
-// appealAccount 永远用该账号自己的浏览器打开官方表单，避免申诉到当前登录的其他账号。
+// appealAccount 永远用该账号自己的浏览器同时打开官方申诉入口与申诉表单两个页面，避免串号申诉到其他账号。
 func (a *App) appealAccount(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r)
 	if err != nil {
@@ -82,7 +90,7 @@ func (a *App) appealAccount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	warning, err := a.launchFor(acc, antigravityAppealURL)
+	warning, err := a.launchFor(acc, antigravityAppealURLs...)
 	if err != nil {
 		writeErr(w, err)
 		return

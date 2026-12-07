@@ -837,7 +837,7 @@ export async function appealAccount(a: Account) {
   try {
     const r = await api.appeal(a.id);
     await reloadAccountsQuiet();
-    launched(r, `已在 ${a.email} 的浏览器中打开官方申诉页`);
+    launched(r, `已在 ${a.email} 的浏览器中打开两个官方申诉页面`);
   } catch (e) {
     toast.err(errText(e));
   }

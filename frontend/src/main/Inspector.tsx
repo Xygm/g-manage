@@ -580,7 +580,7 @@ function ServiceCard({ a }: { a: Account }) {
           </div>
         )}
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          <Tooltip label="在这个账号的独立浏览器中打开 Google 官方申诉表单">
+          <Tooltip label="在这个账号的独立浏览器中同时打开官方申诉页与申诉表单">
             <Button size="sm" variant="secondary" icon={ShieldCheck} onClick={() => appealAccount(a)} className="!text-danger">
               {appealed ? "再次打开申诉" : "去申诉"}
             </Button>

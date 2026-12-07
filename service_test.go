@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -261,5 +263,64 @@ func TestCheckAccountServiceGuardAndAutoRefreshFilter(t *testing.T) {
 		if d < 24*time.Minute || d > 36*time.Minute {
 			t.Fatalf("jitterDuration(%v) = %v, out of ±20%% bounds", base, d)
 		}
+	}
+}
+
+func TestAppealAccountOpensBothPagesInAccountBrowser(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub chrome test runs on unix")
+	}
+	tmp := t.TempDir()
+	argsOut := filepath.Join(tmp, "chrome-args.txt")
+	fakeChrome := filepath.Join(tmp, "fake-chrome.sh")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" + argsOut + "\"\n"
+	if err := os.WriteFile(fakeChrome, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := OpenStore(filepath.Join(tmp, "gam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.db.Close()
+
+	if err := store.SaveSettings(Settings{ChromePath: fakeChrome}); err != nil {
+		t.Fatal(err)
+	}
+	acc := Account{Email: "appeal-user@gmail.com", LoginDate: today(), RiskDays: 7, ServiceDisabled: true}
+	if err := acc.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateAccount(&acc); err != nil {
+		t.Fatal(err)
+	}
+
+	app := &App{store: store, dataDir: tmp, addr: "127.0.0.1:17800", pending: map[string]pendingAuth{}}
+	rec := doGamPost(t, app.routes(), fmt.Sprintf("/api/accounts/%d/appeal", acc.ID), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/accounts/%d/appeal failed %d: %s", acc.ID, rec.Code, rec.Body.String())
+	}
+
+	var raw []byte
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if b, err := os.ReadFile(argsOut); err == nil && len(b) > 0 {
+			raw = b
+			break
+		}
+	}
+	gotArgs := string(raw)
+	wantDirFlag := "--user-data-dir=" + app.profilePath(acc)
+	if !strings.Contains(gotArgs, wantDirFlag) {
+		t.Fatalf("expected account browser %q in args, got:\n%s", wantDirFlag, gotArgs)
+	}
+	if !strings.Contains(gotArgs, antigravityAppealPortalURL) || !strings.Contains(gotArgs, antigravityAppealFormURL) {
+		t.Fatalf("expected both appeal URLs in chrome args, got:\n%s", gotArgs)
+	}
+	updated, err := store.GetAccount(acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.AppealAt == 0 {
+		t.Fatal("expected AppealAt to be recorded")
 	}
 }
