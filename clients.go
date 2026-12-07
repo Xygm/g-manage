@@ -46,8 +46,10 @@ type switchResult struct {
 	Warning string       `json:"warning,omitempty"` // 账号已切好，但有附带步骤没成功
 }
 
+var credReadFn = credRead
+
 func readKeyring() (refreshToken, email string) {
-	raw, err := credRead(keyringTarget)
+	raw, err := credReadFn(keyringTarget)
 	if err != nil {
 		return "", ""
 	}
@@ -213,7 +215,7 @@ func (a *App) backupFingerprint(d desktopClient) error {
 	return os.WriteFile(path, raw, 0o600)
 }
 
-func (a *App) switchTo(ctx context.Context, acc Account, t clientTarget) (switchResult, error) {
+func (a *App) performSwitch(ctx context.Context, acc Account, t clientTarget) (switchResult, error) {
 	if !a.switchMu.TryLock() {
 		return switchResult{}, errSwitchBusy
 	}
@@ -265,6 +267,19 @@ func (a *App) switchTo(ctx context.Context, acc Account, t clientTarget) (switch
 	}
 	res.Warning = strings.Join(warnings, "；")
 	log.Printf("已把 %s 切换为 %s", t.longName(), acc.Email)
+	return res, nil
+}
+
+func (a *App) switchTo(ctx context.Context, acc Account, t clientTarget) (switchResult, error) {
+	res, err := a.performSwitch(ctx, acc, t)
+	if err != nil {
+		return res, err
+	}
+	detail := fmt.Sprintf("已将 %s 切换为 %s", t.longName(), acc.Email)
+	if res.Warning != "" {
+		detail += "（" + res.Warning + "）"
+	}
+	a.logEvent(acc.ID, acc.Email, eventSwitch, levelOK, fmt.Sprintf("切换 %s 账号", t.label()), detail)
 	return res, nil
 }
 
@@ -430,6 +445,15 @@ func nextCandidates(accs []Account, st Settings, now string, currentID int64) []
 		out[i] = c.acc
 	}
 	return out
+}
+
+// pickNextAccount 复用 nextCandidates 从账号池中选出排位最优的可用接力账号。
+func pickNextAccount(accs []Account, st Settings, now string, currentID int64) (Account, bool) {
+	cands := nextCandidates(accs, st, now, currentID)
+	if len(cands) == 0 {
+		return Account{}, false
+	}
+	return cands[0], true
 }
 
 // switchNext 挑下一个号并切换；挑中的号先实时查一次额度，不达标就换下一个候选（最多试 3 个）。

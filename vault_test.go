@@ -4,19 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 )
-
-func doGamReq(t *testing.T, h http.Handler, method, path string) *httptest.ResponseRecorder {
-	t.Helper()
-	req := httptest.NewRequest(method, "http://127.0.0.1:17800"+path, nil)
-	req.Host = "127.0.0.1:17800"
-	req.Header.Set("X-Requested-With", "gam")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec
-}
 
 func TestVaultSessionLifecycleAndRevealTotpSecret(t *testing.T) {
 	app, h := newShareTestApp(t)
@@ -44,7 +33,7 @@ func TestVaultSessionLifecycleAndRevealTotpSecret(t *testing.T) {
 	}
 
 	// 1. 刚启动默认未解锁，读取凭据返回 401
-	recSt := doGamReq(t, h, http.MethodGet, "/api/vault")
+	recSt := doGamReq(t, h, http.MethodGet, "/api/vault", nil)
 	if recSt.Code != http.StatusOK {
 		t.Fatalf("GET /api/vault code = %d", recSt.Code)
 	}

@@ -1,15 +1,16 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import {
-  AlertTriangle, AppWindow, ArrowUpRight, Check, ChevronDown, Clock, Copy, Crown, ExternalLink, Eye, EyeOff, Globe, KeyRound, Lock, Mail,
+  AlertTriangle, AppWindow, ArrowUpRight, Check, ChevronDown, Clock, Copy, CopyPlus, Crown, ExternalLink, Eye, EyeOff, Globe, KeyRound, Lock, Mail,
   MoreHorizontal, Pencil, Plus, RefreshCw, Share2, Shield, ShieldCheck, Shuffle, Terminal, Trash2, UserPlus, Users, X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   appealAccount, app, authorize, cancelAwaitAuth, cancelPasswordChange, canIdeSandbox, canSwitch, canWslSandbox, checkAccountService,
-  CLIENTS, clientRestartsOnSwitch, clientsOf, confirmPasswordChange, copyPassword, copyPlain, copyTotp, deleteWithUndo, detachOneChrome,
-  familyGroupIdsOf, familyTopology, inputOf, jumpToAccount, markChanged, openIdeSandbox, openShareExport, openTarget, openUrl, openWslSandbox, patchPerks,
-  refreshOne, refreshPerksOne, regeneratePassword, reveal, revealTotpSecret, runExportRtJson, saveAccount, setTagColor, setTags, startPasswordChange, switchClient, unlock,
-  visibleAccounts,
+  CLIENTS, clientRestartsOnSwitch, clientsOf, confirmPasswordChange, copyPassword, copyPlain, copyTotp, createSandboxSlot, deleteWithUndo,
+  detachOneChrome, familyGroupIdsOf, familyTopology, inputOf, jumpToAccount, launchSandboxSlot, markChanged, openIdeSandbox,
+  openShareExport, openTarget, openUrl, openWslSandbox, patchPerks, refreshOne, refreshPerksOne, regeneratePassword, reveal,
+  revealTotpSecret, runExportRtJson, saveAccount, setTagColor, setTags, startPasswordChange, switchClient, switchSandboxSlotAccount,
+  unlock, visibleAccounts,
 } from "../lib/app";
 import {
   apiCreditAmountLabel, calendarDaysUntil, canonicalGmail, currentMonthStr, effectiveRegion, effectiveTier, familyCooldownOf,
@@ -22,12 +23,14 @@ import { useNow } from "../lib/hooks";
 import { useStore, shallowEqual } from "../lib/store";
 import { fade, shake, spring, swap } from "../lib/motion";
 import { errText } from "../lib/toast";
-import type { Account, ClientStatus, FamilyRosterMember, FamilySeat } from "../lib/types";
+import type { Account, ClientStatus, FamilyRosterMember, FamilySeat, SandboxSlot } from "../lib/types";
 import { Button, CopyButton, IconButton, Tooltip, cx, useFlash } from "../ui/button";
 import { Avatar, MiniRing, Pill, QuotaBar, TAG_HUES, TagChip, TierBadge, TotpDigits, TotpRing, tagHue } from "../ui/display";
 import { Collapse } from "../ui/form";
 import { AutoHeight, Card, CardTitle } from "../ui/layout";
-import { ConfirmPop, Menu, Popover } from "../ui/overlay";
+import { ConfirmPop, Menu, Popover, type MenuItem } from "../ui/overlay";
+import { ProxyProbeButton } from "../ui/ProxyProbeButton";
+import { AccountActivityCard } from "./ActivityPopover";
 
 export function Inspector({ id, inDrawer }: { id: number; inDrawer?: boolean }) {
   const a = useStore(app, (s) => (s.hidden.includes(id) ? undefined : s.accounts.find((x) => x.id === id)));
@@ -54,6 +57,7 @@ export function Inspector({ id, inDrawer }: { id: number; inDrawer?: boolean }) 
         <QuotaCard a={a} />
         {!urgentBill && <PerksCard a={a} />}
         <DetailsCard a={a} />
+        <AccountActivityCard accountId={a.id} />
       </motion.div>
     </div>
   );
@@ -86,12 +90,19 @@ function InspectorHeader({ a, inDrawer }: { a: Account; inDrawer?: boolean }) {
               {CLIENTS[c.target].name} 正在用
             </span>
           ))}
-          {a.sandbox_ide && (
+          {a.sandbox_slots?.length ? (
+            a.sandbox_slots.map((slotName) => (
+              <span key={slotName} className="inline-flex h-5 items-center gap-1 rounded-full bg-ok-soft px-2 text-xs font-medium text-ok">
+                <span className="size-1.5 rounded-full bg-ok-dot" />
+                {slotName} 运行中
+              </span>
+            ))
+          ) : a.sandbox_ide ? (
             <span className="inline-flex h-5 items-center gap-1 rounded-full bg-ok-soft px-2 text-xs font-medium text-ok">
               <span className="size-1.5 rounded-full bg-ok-dot" />
               独立沙盒 IDE 运行中
             </span>
-          )}
+          ) : null}
           {a.sandbox_wsl && (
             <span className="inline-flex h-5 items-center gap-1 rounded-full bg-ok-soft px-2 text-xs font-medium text-ok">
               <span className="size-1.5 rounded-full bg-ok-dot" />
@@ -292,17 +303,84 @@ function HuePicker({ tag, inline, onDone }: { tag: string; inline?: boolean; onD
   );
 }
 
+function buildSandboxMenuItems(a: Account, slots: readonly SandboxSlot[]): (MenuItem | "sep")[] {
+  const slotItems: MenuItem[] = slots.map((s) => {
+    const same = s.account_id === a.id;
+    const prevShort = s.email ? s.email.split("@")[0] : "空闲";
+    return {
+      icon: AppWindow,
+      label: same ? `打开 ${s.name}` : `切到 ${s.name}`,
+      hint: same ? (s.running ? "运行中" : "已绑定") : s.running ? `${prevShort} · 切号共享对话` : `${prevShort} · 共享对话`,
+      onSelect: () => (same ? void launchSandboxSlot(s.id) : void switchSandboxSlotAccount(s.id, { accountId: a.id })),
+    };
+  });
+  return [
+    ...slotItems,
+    { icon: CopyPlus, label: "复制主端会话并新建沙盒", hint: "克隆接力", onSelect: () => void createSandboxSlot(a.id, true) },
+    { icon: AppWindow, label: "新建空白沙盒并打开", hint: "独立多开", onSelect: () => void createSandboxSlot(a.id, false) },
+  ];
+}
+
+function buildMoreMenuItems(
+  a: Account,
+  opts: { needAuth: boolean; ideSandbox: boolean; wslSandbox: boolean; slots: readonly SandboxSlot[]; familyIds: number[]; onProbeService: () => void },
+): (MenuItem | "sep")[] {
+  const { needAuth, ideSandbox, wslSandbox, slots, familyIds, onProbeService } = opts;
+  return [
+    { icon: Pencil, label: "编辑资料", kbd: modLabel("E"), onSelect: () => app.set({ sheet: { kind: "edit", id: a.id } }) },
+    ...(a.has_token && !needAuth && ideSandbox ? buildSandboxMenuItems(a, slots) : []),
+    ...(a.has_token && !needAuth && wslSandbox
+      ? [{ icon: Terminal, label: "沙盒多开 WSL CLI 终端", hint: "独立终端", onSelect: () => openWslSandbox(a) }]
+      : []),
+    { icon: Share2, label: "导出这个号的分享包…", onSelect: () => openShareExport([a.id]) },
+    { icon: Copy, label: "复制这个号的 RTjson", onSelect: () => void runExportRtJson([a.id]) },
+    ...(familyIds.length >= 2
+      ? [
+          {
+            icon: Users,
+            label: `导出所在家庭组整车（${familyIds.length} 个号）…`,
+            onSelect: () => openShareExport(familyIds),
+          },
+        ]
+      : []),
+    ...(a.has_token ? [{ icon: RefreshCw, label: "刷新额度", kbd: modLabel("R"), onSelect: () => refreshOne(a.id) }] : []),
+    ...(!a.chrome_profile ? [{ icon: Crown, label: "同步会员权益", onSelect: () => refreshPerksOne(a) }] : []),
+    ...(a.has_token && !needAuth
+      ? [
+          {
+            icon: ShieldCheck,
+            label: a.service_disabled ? "重新检测服务" : "检测服务可用性…",
+            onSelect: () => (a.service_disabled ? checkAccountService(a) : onProbeService()),
+          },
+        ]
+      : []),
+    ...(a.has_token && !needAuth ? [{ icon: Shield, label: "重新授权", onSelect: () => authorize(a) }] : []),
+    { icon: KeyRound, label: "打开 Google 改密页", onSelect: () => openTarget(a, "password") },
+    "sep",
+    { icon: Trash2, label: "移出这个号", kbd: modLabel("⌫"), danger: true, onSelect: () => deleteWithUndo(a) },
+  ];
+}
+
 function ActionsRow({ a }: { a: Account }) {
   const needAuth = accountNeedsAuth(a);
   const awaiting = useStore(app, (s) => s.awaitingAuth.includes(a.id));
   const switchable = useStore(app, () => canSwitch());
   const ideSandbox = useStore(app, () => canIdeSandbox());
   const wslSandbox = useStore(app, () => canWslSandbox());
-  const openingIde = useStore(app, (s) => s.openingSandbox?.id === a.id && s.openingSandbox.kind === "ide");
+  const slots = useStore(app, (s) => s.sandboxes);
+  const openingIde = useStore(app, (s) => s.openingSandbox?.id === a.id && (s.openingSandbox.kind === "ide" || s.openingSandbox.kind === "ide-clone"));
   const familyIds = useStore(app, (s) => familyGroupIdsOf(s, a.id), shallowEqual);
   const [more, setMore] = useState(false);
   const [confirmProbe, setConfirmProbe] = useState(false);
   const moreRef = useRef<HTMLButtonElement>(null);
+  const moreItems = buildMoreMenuItems(a, {
+    needAuth,
+    ideSandbox,
+    wslSandbox,
+    slots,
+    familyIds,
+    onProbeService: () => setConfirmProbe(true),
+  });
   return (
     <div className="relative mt-3 flex flex-wrap items-center gap-1.5">
       {needAuth && !awaiting && (
@@ -327,45 +405,7 @@ function ActionsRow({ a }: { a: Account }) {
       <div className="flex-1" />
       <IconButton ref={moreRef} icon={MoreHorizontal} label="更多操作" active={more} onClick={() => setMore((v) => !v)} />
       <Popover open={more} onClose={() => setMore(false)} anchor={moreRef}>
-        <Menu
-          onClose={() => setMore(false)}
-          items={[
-            { icon: Pencil, label: "编辑资料", kbd: modLabel("E"), onSelect: () => app.set({ sheet: { kind: "edit", id: a.id } }) },
-            ...(a.has_token && !needAuth && ideSandbox
-              ? [{ icon: AppWindow, label: "沙盒多开 IDE 窗口", hint: "免关窗", onSelect: () => openIdeSandbox(a) }]
-              : []),
-            ...(a.has_token && !needAuth && wslSandbox
-              ? [{ icon: Terminal, label: "沙盒多开 WSL CLI 终端", hint: "独立终端", onSelect: () => openWslSandbox(a) }]
-              : []),
-            { icon: Share2, label: "导出这个号的分享包…", onSelect: () => openShareExport([a.id]) },
-            { icon: Copy, label: "复制这个号的 RTjson", onSelect: () => void runExportRtJson([a.id]) },
-            ...(familyIds.length >= 2
-              ? [
-                  {
-                    icon: Users,
-                    label: `导出所在家庭组整车（${familyIds.length} 个号）…`,
-                    onSelect: () => openShareExport(familyIds),
-                  },
-                ]
-              : []),
-            ...(a.has_token ? [{ icon: RefreshCw, label: "刷新额度", kbd: modLabel("R"), onSelect: () => refreshOne(a.id) }] : []),
-            ...(!a.chrome_profile ? [{ icon: Crown, label: "同步会员权益", onSelect: () => refreshPerksOne(a) }] : []),
-            ...(a.has_token && !needAuth
-              ? [
-                  {
-                    icon: ShieldCheck,
-                    label: a.service_disabled ? "重新检测服务" : "检测服务可用性…",
-                    onSelect: () => (a.service_disabled ? checkAccountService(a) : setConfirmProbe(true)),
-                  },
-                ]
-              : []),
-            ...(a.has_token && !needAuth ? [{ icon: Shield, label: "重新授权", onSelect: () => authorize(a) }] : []),
-            { icon: KeyRound, label: "打开 Google 改密页", onSelect: () => openTarget(a, "password") },
-            "sep" as const,
-            // 删除已有 8 秒持久撤销条，与 ⌘⌫ 行为一致，不再重复弹窗打断。
-            { icon: Trash2, label: "移出这个号", kbd: modLabel("⌫"), danger: true, onSelect: () => deleteWithUndo(a) },
-          ]}
-        />
+        <Menu onClose={() => setMore(false)} items={moreItems} />
       </Popover>
       <ConfirmPop
         open={confirmProbe}
@@ -382,9 +422,35 @@ function ActionsRow({ a }: { a: Account }) {
   );
 }
 
+function buildSwitchMenuItems(
+  a: Account,
+  clients: readonly ClientStatus[],
+  slots: readonly SandboxSlot[],
+  ideSandbox: boolean,
+  wslSandbox: boolean,
+  onSelectClient: (c: ClientStatus) => void,
+): (MenuItem | "sep")[] {
+  const hasSandboxItems = ideSandbox || wslSandbox;
+  return [
+    ...clients.map((c) => ({
+      label: `切到 ${CLIENTS[c.target].name}`,
+      hint: c.account_id === a.id ? "正在用" : clientRestartsOnSwitch(c.target) && c.running ? "会重启" : undefined,
+      disabled: c.account_id === a.id,
+      onSelect: () => onSelectClient(c),
+    })),
+    ...(clients.length > 0 && hasSandboxItems ? ["sep" as const] : []),
+    ...(ideSandbox ? buildSandboxMenuItems(a, slots) : []),
+    ...(wslSandbox
+      ? [{ icon: Terminal, label: "沙盒多开 WSL CLI 终端", hint: "独立终端", onSelect: () => openWslSandbox(a) }]
+      : []),
+  ];
+}
+
 function SwitchButton({ a }: { a: Account }) {
   const clients = useStore(app, (s) => s.clients.filter((c) => c.installed), (x, y) => JSON.stringify(x) === JSON.stringify(y));
+  const slots = useStore(app, (s) => s.sandboxes);
   const switching = useStore(app, (s) => s.switching);
+  const busySlot = useStore(app, (s) => s.busySandboxSlotId !== null);
   const ideSandbox = useStore(app, () => canIdeSandbox());
   const wslSandbox = useStore(app, () => canWslSandbox());
   const openingSb = useStore(app, (s) => (s.openingSandbox?.id === a.id ? s.openingSandbox.kind : null));
@@ -399,14 +465,18 @@ function SwitchButton({ a }: { a: Account }) {
     if (clientRestartsOnSwitch(c.target) && c.running) setConfirm(c);
     else switchClient(a, c.target);
   };
-  const isBusy = !!switching || !!openingSb;
+  const isBusy = !!switching || !!openingSb || busySlot;
   const busyLabel = switching
     ? `正在切换 ${CLIENTS[switching].short}…`
-    : openingSb === "ide"
-      ? "正在启动沙盒 IDE…"
-      : openingSb === "wsl"
-        ? "正在启动沙盒终端…"
-        : null;
+    : openingSb === "ide-clone"
+      ? "正在复制会话并启动…"
+      : openingSb === "ide"
+        ? "正在新建沙盒…"
+        : busySlot
+          ? "正在切换沙盒账号…"
+          : openingSb === "wsl"
+            ? "正在启动沙盒终端…"
+            : null;
 
   if (clients.length === 1 && !hasSandboxItems) {
     const c = clients[0];
@@ -422,6 +492,7 @@ function SwitchButton({ a }: { a: Account }) {
       </>
     );
   }
+  const menuItems = buildSwitchMenuItems(a, clients, slots, ideSandbox, wslSandbox, go);
   return (
     <>
       <Button ref={ref} icon={Shuffle} busy={isBusy} onClick={() => setOpen((v) => !v)} aria-haspopup="menu" aria-expanded={open}>
@@ -433,24 +504,7 @@ function SwitchButton({ a }: { a: Account }) {
         )}
       </Button>
       <Popover open={open} onClose={() => setOpen(false)} anchor={ref} placement="bottom-start">
-        <Menu
-          onClose={() => setOpen(false)}
-          items={[
-            ...clients.map((c) => ({
-              label: `切到 ${CLIENTS[c.target].name}`,
-              hint: c.account_id === a.id ? "正在用" : clientRestartsOnSwitch(c.target) && c.running ? "会重启" : undefined,
-              disabled: c.account_id === a.id,
-              onSelect: () => go(c),
-            })),
-            ...(clients.length > 0 && hasSandboxItems ? ["sep" as const] : []),
-            ...(ideSandbox
-              ? [{ icon: AppWindow, label: "沙盒多开 IDE 窗口", hint: "免关窗", onSelect: () => openIdeSandbox(a) }]
-              : []),
-            ...(wslSandbox
-              ? [{ icon: Terminal, label: "沙盒多开 WSL CLI 终端", hint: "独立终端", onSelect: () => openWslSandbox(a) }]
-              : []),
-          ]}
-        />
+        <Menu onClose={() => setOpen(false)} items={menuItems} />
       </Popover>
       <SwitchConfirm c={confirm} a={a} anchor={ref} onClose={() => setConfirm(null)} />
     </>
@@ -2634,7 +2688,12 @@ function DetailsCard({ a }: { a: Account }) {
     ["首次登录", `${a.login_date}（${a.login_days} 天前）`],
     ["风控期", `${a.risk_days} 天`],
     ["改密日期", a.pwd_changed_date || "本次登录后还没改"],
-    ["代理", a.proxy || (defaultProxy ? `默认 · ${defaultProxy}` : "直连")],
+    ["代理", (
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="min-w-0 truncate">{a.proxy || (defaultProxy ? `默认 · ${defaultProxy}` : "直连")}</span>
+        <ProxyProbeButton accountId={a.id} />
+      </div>
+    )],
     [
       "浏览器",
       a.chrome_profile ? (
@@ -2669,7 +2728,7 @@ function DetailsCard({ a }: { a: Account }) {
         {rows.map(([k, v]) => (
           <div key={k} className="contents">
             <dt className="text-ink-3">{k}</dt>
-            <dd className="selectable min-w-0 truncate text-ink-2">{v}</dd>
+            <dd className={cx("selectable min-w-0 text-ink-2", k !== "代理" && "truncate")}>{v}</dd>
           </div>
         ))}
       </dl>

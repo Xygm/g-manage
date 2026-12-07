@@ -5,12 +5,15 @@ import {
   buildFamilyTopology, comparer, hasFamilyAttention, hasUrgentBilling, isExternalFamilyMember, matchesFilter, matchesScope,
   type FamilyTopology, type Filter, type Scope, type Sort,
 } from "./health";
-import { matchesQuery } from "./format";
+import {
+  effectiveRegion, effectiveTier, fmtCompactNum, fmtCountdown, matchesQuery, pct, poolOf, regionLabel, tierLabel,
+  type Pool,
+} from "./format";
 import { createStore } from "./store";
 import { errText, toast } from "./toast";
 import type {
-  Account, AccountInput, AppInfo, ClientStatus, ClientTarget, ImportItem, ListColId, OpenTarget, PerksPatch, Settings,
-  ShareConflictMode, ShareExportRequest,
+  Account, AccountInput, AppInfo, ClientStatus, ClientTarget, ImportItem, ListColId, OpenTarget, PerksPatch,
+  SandboxSlot, Settings, ShareConflictMode, ShareExportRequest,
 } from "./types";
 
 export type UnlockThen = "reveal" | "reveal_totp" | "copy" | "pwchange" | "pwresume";
@@ -28,6 +31,8 @@ export interface AppState {
   loaded: boolean;
   loadError: string;
   clients: ClientStatus[];
+  sandboxes: SandboxSlot[];
+  busySandboxSlotId: number | null;
   settings: Settings | null;
   dataDir: string;
   defaultUserData: string;
@@ -57,7 +62,7 @@ export interface AppState {
   checkingIds: number[];
   awaitingAuth: number[];
   switching: ClientTarget | null;
-  openingSandbox: { id: number; kind: "ide" | "wsl" } | null;
+  openingSandbox: { id: number; kind: "ide" | "ide-clone" | "wsl" } | null;
   flash: { id: number; at: number } | null; // 刚完成一件事的账号：浅绿闪一下
   unlockFor: { id: number; then: UnlockThen } | null;
   pwchange: { id: number; current: string; next: string } | null;
@@ -66,6 +71,7 @@ export interface AppState {
     | { kind: "add"; email?: string; note?: string }
     | { kind: "edit"; id: number }
     | { kind: "settings" }
+    | { kind: "shortcuts" }
     | { kind: "import" }
     | { kind: "bulk" }
     | { kind: "share_export"; initialIds?: number[] }
@@ -88,6 +94,8 @@ export const app = createStore<AppState>({
   loaded: false,
   loadError: "",
   clients: [],
+  sandboxes: [],
+  busySandboxSlotId: null,
   settings: null,
   dataDir: "",
   defaultUserData: "",
@@ -330,6 +338,7 @@ export async function loadAll() {
     }
     app.set(patch);
     if (info.capabilities.switch_clients) loadClients();
+    if (info.capabilities.ide_sandbox) loadSandboxes();
     loadTotp();
     startBackgroundSync();
   } catch (e) {
@@ -387,11 +396,23 @@ export function toggleSortBy(key: Sort) {
 
 export async function reloadAccounts() {
   try {
-    const [accounts] = await Promise.all([api.accounts(), canSwitch() ? loadClients() : Promise.resolve()]);
+    const [accounts] = await Promise.all([
+      api.accounts(),
+      canSwitch() ? loadClients() : Promise.resolve(),
+      canIdeSandbox() ? loadSandboxes() : Promise.resolve(),
+    ]);
     app.set({ accounts, loadError: "" });
     loadTotp();
   } catch (e) {
     toast.err(errText(e));
+  }
+}
+
+export async function loadSandboxes() {
+  try {
+    app.set({ sandboxes: await api.listSandboxes() });
+  } catch (e) {
+    console.warn("读取沙盒列表失败", e);
   }
 }
 
@@ -1135,12 +1156,19 @@ export function familyGroupIdsOf(s: AppState, accountId: number): number[] {
   return ids;
 }
 
+export const EVENTS_CHANGED_TOPIC = "gam-events-changed";
+
+export function notifyEventsChanged() {
+  window.dispatchEvent(new Event(EVENTS_CHANGED_TOPIC));
+}
+
 export async function switchClient(a: Account, target: ClientTarget) {
   if (app.get().switching) return;
   app.set({ switching: target });
   try {
     const r = await api.switchTo(a.id, target);
     await loadClients();
+    notifyEventsChanged();
     const name = CLIENTS[target].short;
     flashDone(a.id);
     if (r.warning) toast.err(`${name} 已切到 ${r.email}，但${r.warning}`);
@@ -1152,25 +1180,129 @@ export async function switchClient(a: Account, target: ClientTarget) {
   }
 }
 
-export async function openIdeSandbox(a: Account) {
-  if (app.get().openingSandbox) return;
-  app.set({ openingSandbox: { id: a.id, kind: "ide" } });
+function refreshSandboxStateLater() {
+  setTimeout(() => {
+    void loadSandboxes();
+    void reloadAccountsQuiet();
+  }, 900);
+}
+
+export async function createSandboxSlot(accountId: number, cloneFromMain: boolean, name?: string): Promise<SandboxSlot | null> {
+  if (app.get().openingSandbox || app.get().busySandboxSlotId !== null) return null;
+  app.set({ openingSandbox: { id: accountId, kind: cloneFromMain ? "ide-clone" : "ide" } });
   try {
-    const r = await api.openIdeSandbox(a.id);
-    flashDone(a.id);
-    setTimeout(() => void reloadAccountsQuiet(), 900);
-    if (r.warning) {
-      toast.err(`已启动 ${r.email} 的沙盒 IDE，但${r.warning}`);
-    } else if (r.already_running) {
-      toast.ok(`${r.email} 的独立沙盒 IDE 已在运行，已唤起到前台`);
+    const r = await api.createSandbox({ name, account_id: accountId, clone_from_main: cloneFromMain, open: true });
+    flashDone(accountId);
+    notifyEventsChanged();
+    await loadSandboxes();
+    refreshSandboxStateLater();
+    if (cloneFromMain) {
+      const counts = `克隆 ${r.cloned_conversations} 个对话、${r.cloned_brains} 个 brain`;
+      if (r.warning) toast.info(`已创建「${r.slot.name}」并启动（${counts}；提示：${r.warning}）`);
+      else toast.ok(`已${counts}并打开「${r.slot.name}」（后续可直接在沙盒内切号共享对话）`);
     } else {
-      toast.ok(`已为 ${r.email} 打开独立沙盒 IDE 窗口`);
+      toast.ok(`已新建「${r.slot.name}」并用 ${r.slot.email} 打开`);
     }
+    return r.slot;
   } catch (e) {
     toast.err(errText(e));
+    return null;
   } finally {
     app.set({ openingSandbox: null });
   }
+}
+
+export async function launchSandboxSlot(slotId: number) {
+  if (app.get().busySandboxSlotId !== null) return;
+  app.set({ busySandboxSlotId: slotId });
+  try {
+    const slot = await api.launchSandbox(slotId);
+    if (slot.account_id) flashDone(slot.account_id);
+    notifyEventsChanged();
+    await loadSandboxes();
+    refreshSandboxStateLater();
+    toast.ok(slot.running ? `已唤起「${slot.name}」窗口` : `已启动「${slot.name}」（${slot.email}）`);
+  } catch (e) {
+    toast.err(errText(e));
+  } finally {
+    app.set({ busySandboxSlotId: null });
+  }
+}
+
+export async function switchSandboxSlotAccount(slotId: number, opts: { accountId?: number; next?: boolean }) {
+  if (app.get().busySandboxSlotId !== null) return;
+  app.set({ busySandboxSlotId: slotId });
+  try {
+    const r = await api.switchSandbox(slotId, { account_id: opts.accountId, next: opts.next });
+    if (r.slot.account_id) flashDone(r.slot.account_id);
+    notifyEventsChanged();
+    await loadSandboxes();
+    refreshSandboxStateLater();
+    if (r.warning) toast.info(`「${r.slot.name}」已切为 ${r.slot.email}（保留全部对话），但${r.warning}`);
+    else toast.ok(`「${r.slot.name}」已切为 ${r.slot.email}（保留全部历史对话）`);
+  } catch (e) {
+    toast.err(errText(e));
+  } finally {
+    app.set({ busySandboxSlotId: null });
+  }
+}
+
+export async function syncSandboxSlotFromMain(slotId: number, restart: boolean) {
+  if (app.get().busySandboxSlotId !== null) return;
+  app.set({ busySandboxSlotId: slotId });
+  try {
+    const r = await api.syncSandboxMain(slotId, restart);
+    notifyEventsChanged();
+    await loadSandboxes();
+    refreshSandboxStateLater();
+    const counts = `同步 ${r.cloned_conversations} 个对话、${r.cloned_brains} 个 brain`;
+    if (r.warning) toast.info(`「${r.slot.name}」已${counts}（提示：${r.warning}）`);
+    else toast.ok(`「${r.slot.name}」已增量${counts}`);
+  } catch (e) {
+    toast.err(errText(e));
+  } finally {
+    app.set({ busySandboxSlotId: null });
+  }
+}
+
+export async function renameSandboxSlot(slotId: number, name: string): Promise<boolean> {
+  try {
+    await api.renameSandbox(slotId, name);
+    await loadSandboxes();
+    toast.ok(`沙盒已重命名为「${name.trim()}」`);
+    return true;
+  } catch (e) {
+    toast.err(errText(e));
+    return false;
+  }
+}
+
+export async function removeSandboxSlot(slotId: number) {
+  if (app.get().busySandboxSlotId !== null) return;
+  app.set({ busySandboxSlotId: slotId });
+  try {
+    await api.deleteSandbox(slotId);
+    notifyEventsChanged();
+    await Promise.all([loadSandboxes(), reloadAccountsQuiet()]);
+    toast.ok("已删除该沙盒并释放目录空间");
+  } catch (e) {
+    toast.err(errText(e));
+  } finally {
+    app.set({ busySandboxSlotId: null });
+  }
+}
+
+export async function openIdeSandbox(a: Account) {
+  const existing = app.get().sandboxes.find((s) => s.account_id === a.id);
+  if (existing) {
+    await launchSandboxSlot(existing.id);
+    return;
+  }
+  await createSandboxSlot(a.id, false);
+}
+
+export async function openIdeSandboxClone(a: Account) {
+  await createSandboxSlot(a.id, true);
 }
 
 export async function openWslSandbox(a: Account) {
@@ -1179,6 +1311,7 @@ export async function openWslSandbox(a: Account) {
   try {
     const r = await api.openWslSandbox(a.id);
     flashDone(a.id);
+    notifyEventsChanged();
     setTimeout(() => void reloadAccountsQuiet(), 1500);
     toast.ok(`已为 ${r.email} 打开独立沙盒 WSL agy 终端`);
   } catch (e) {
@@ -1335,12 +1468,81 @@ export async function batchRefreshSelectedPerks(ids: number[]) {
   }
 }
 
+function formatPoolSummary(a: Account, pool: Pool, label: string, nowMs: number): string {
+  const groups = a.quota?.groups;
+  if (!groups?.length) return `${label} —`;
+  let minFrac: number | null = null;
+  let soonestReset = "";
+  let soonestMs = Number.POSITIVE_INFINITY;
+  for (const g of groups) {
+    if (poolOf(g.display_name) !== pool) continue;
+    for (const b of g.buckets || []) {
+      minFrac = minFrac === null ? b.remaining_fraction : Math.min(minFrac, b.remaining_fraction);
+      if (b.reset_time) {
+        const ts = Date.parse(b.reset_time);
+        if (Number.isFinite(ts) && ts < soonestMs) {
+          soonestMs = ts;
+          soonestReset = b.reset_time;
+        }
+      }
+    }
+  }
+  if (minFrac === null) return `${label} —`;
+  const pctStr = `${pct(minFrac)}%`;
+  const resetStr = soonestReset ? fmtCountdown(soonestReset, nowMs) : "";
+  return resetStr ? `${label} ${pctStr}（${resetStr}重置）` : `${label} ${pctStr}`;
+}
+
+function formatAccountSummaryLine(a: Account, nowMs: number): string {
+  const tier = tierLabel(effectiveTier(a)) || "未识别";
+  const quotaText = a.service_disabled
+    ? "服务已停用"
+    : !a.has_token
+      ? "未授权"
+      : `${formatPoolSummary(a, "gemini", "Gemini", nowMs)} / ${formatPoolSummary(a, "claude", "Claude", nowMs)}`;
+  const extras: string[] = [];
+  if (a.perks?.flow_credits !== undefined) extras.push(`Flow ${fmtCompactNum(a.perks.flow_credits)}`);
+  if (a.perks?.colab_cu !== undefined) extras.push(`Colab ${fmtCompactNum(a.perks.colab_cu)} CU`);
+  const region = regionLabel(effectiveRegion(a));
+  if (region) extras.push(region);
+  const cols = [a.email, tier, quotaText];
+  if (extras.length) cols.push(extras.join(" · "));
+  return `- ${cols.join(" | ")}`;
+}
+
+/** 将当前多选账号汇总为脱敏 Markdown 摘要（绝不含密码、2FA、令牌与代理账密）并复制到剪贴板。 */
+export async function copySelectedSummary(): Promise<boolean> {
+  const s = app.get();
+  const checked = new Set(s.checkedIds);
+  const picked = displayRows(s)
+    .map((r) => r.a)
+    .filter((a) => checked.has(a.id));
+  if (!picked.length) {
+    toast.info("请先勾选需要复制摘要的账号");
+    return false;
+  }
+  const nowMs = Date.now();
+  const lines = [
+    `### 账号摘要（共 ${picked.length} 个 · 已脱敏）`,
+    ...picked.map((a) => formatAccountSummaryLine(a, nowMs)),
+  ];
+  try {
+    await copyText(lines.join("\n"));
+    toast.ok(`已复制 ${picked.length} 个账号的脱敏摘要`);
+    return true;
+  } catch (e) {
+    toast.err(`复制失败：${errText(e)}`);
+    return false;
+  }
+}
+
 export async function switchNext(target: ClientTarget) {
   if (app.get().switching) return;
   app.set({ switching: target });
   try {
     const r = await api.switchNext(target);
     await Promise.all([loadClients(), reloadAccountsQuiet()]);
+    notifyEventsChanged();
     const id = app.get().clients.find((c) => c.target === target)?.account_id;
     if (id) flashDone(id);
     const name = CLIENTS[target].short;

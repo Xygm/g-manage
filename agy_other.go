@@ -35,6 +35,22 @@ func startProcessDetached(exe string, args []string, env []string) error {
 	return nil
 }
 
+func readSingletonLockPID(userDataDir string) (int, bool) {
+	target, err := os.Readlink(filepath.Join(userDataDir, "SingletonLock"))
+	if err != nil {
+		return 0, false
+	}
+	idx := strings.LastIndexByte(target, '-')
+	if idx < 0 || idx == len(target)-1 {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(target[idx+1:])
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
 // electronSandboxRunning 检测指定 --user-data-dir 的 Electron / IDE 实例是否正在运行。
 func electronSandboxRunning(userDataDir string) bool {
 	sock := filepath.Join(userDataDir, "SingletonSocket")
@@ -42,16 +58,8 @@ func electronSandboxRunning(userDataDir string) bool {
 		_ = c.Close()
 		return true
 	}
-	target, err := os.Readlink(filepath.Join(userDataDir, "SingletonLock"))
-	if err != nil {
-		return false
-	}
-	idx := strings.LastIndexByte(target, '-')
-	if idx < 0 || idx == len(target)-1 {
-		return false
-	}
-	pid, err := strconv.Atoi(target[idx+1:])
-	if err != nil || pid <= 0 {
+	pid, ok := readSingletonLockPID(userDataDir)
+	if !ok {
 		return false
 	}
 	if err := syscall.Kill(pid, 0); err != nil {
@@ -63,6 +71,23 @@ func electronSandboxRunning(userDataDir string) bool {
 	}
 	low := strings.ToLower(strings.TrimSpace(string(out)))
 	return strings.Contains(low, "antigravity") || strings.Contains(low, "electron")
+}
+
+// stopSandboxDirProcessesPlatform 在 macOS / Unix 下优雅通知指定沙盒进程退出（绝不使用 SIGKILL）。
+func stopSandboxDirProcessesPlatform(userDataDir string) error {
+	pid, ok := readSingletonLockPID(userDataDir)
+	if !ok {
+		return nil
+	}
+	_ = syscall.Kill(pid, syscall.SIGTERM)
+	deadline := time.Now().Add(closeTimeout[targetIDE])
+	for time.Now().Before(deadline) {
+		if !electronSandboxRunning(userDataDir) {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return nil
 }
 
 func linkDirIfMissing(src, dst string) {

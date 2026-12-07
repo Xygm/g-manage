@@ -343,6 +343,7 @@ func (c *cdpClient) readLoop() {
 		_ = c.Close()
 		close(c.done)
 	}()
+	defer notePanic("CDP 读取循环")
 	for {
 		raw, err := c.ws.readMessage()
 		if err != nil {
