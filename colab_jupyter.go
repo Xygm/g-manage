@@ -511,8 +511,8 @@ func executeColabJupyterRich(
 	stopCancel := context.AfterFunc(ctx, func() { _ = ws.Close() })
 	defer stopCancel()
 
-	donePing := startColabWSPinger(ctx, ws)
-	defer close(donePing)
+	stopPing := startColabWSPinger(ctx, ws)
+	defer stopPing()
 
 	reqBytes, err := marshalJupyterExecuteReq(msgID, sessID, code)
 	if err != nil {
@@ -524,9 +524,11 @@ func executeColabJupyterRich(
 	return readJupyterExecutionLoop(ctx, ws, msgID, cb)
 }
 
-func startColabWSPinger(ctx context.Context, ws *wsConn) chan struct{} {
+func startColabWSPinger(ctx context.Context, ws *wsConn) func() {
 	done := make(chan struct{})
+	exited := make(chan struct{})
 	go func() {
+		defer close(exited)
 		ticker := time.NewTicker(colabWSPingInterval)
 		defer ticker.Stop()
 		for {
@@ -542,7 +544,10 @@ func startColabWSPinger(ctx context.Context, ws *wsConn) chan struct{} {
 			}
 		}
 	}()
-	return done
+	return func() {
+		close(done)
+		<-exited
+	}
 }
 
 func marshalJupyterExecuteReq(msgID, sessID, code string) ([]byte, error) {

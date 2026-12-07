@@ -326,13 +326,23 @@ func (m *colabRuntimeManager) snapshotLocked(s *colabLiveSession) ColabSessionVi
 	}
 }
 
+func (m *colabRuntimeManager) liveConfig(s *colabLiveSession) ColabSessionConfig {
+	m.mu.Lock()
+	cfg := s.cfg
+	if len(cfg.Cells) > 0 {
+		cellsCopy := make([]ColabCellSpec, len(cfg.Cells))
+		copy(cellsCopy, cfg.Cells)
+		cfg.Cells = cellsCopy
+	}
+	m.mu.Unlock()
+	return cfg
+}
+
 func (m *colabRuntimeManager) viewFor(acc Account, cfg ColabSessionConfig) ColabSessionView {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if s, ok := m.sessions[acc.ID]; ok {
 		s.email = acc.Email
-		s.cfg = cfg
-		s.cells = mergeCellSpecsIntoViews(s.cells, cfg.Cells)
 		return m.snapshotLocked(s)
 	}
 	return ColabSessionView{
@@ -578,6 +588,7 @@ func (m *colabRuntimeManager) getAttachURL(accountID int64) (string, error) {
 /* ───────── 后台状态机主循环 ───────── */
 
 type colabLoopSessionState struct {
+	mu           sync.Mutex
 	acc          Account
 	proxyRaw     string
 	g            *googleClient
@@ -618,7 +629,7 @@ func (m *colabRuntimeManager) runSessionLoop(ctx context.Context, live *colabLiv
 			m.failSession(live, err)
 			return
 		}
-		if !live.cfg.AutoResume {
+		if !m.liveConfig(live).AutoResume {
 			m.failSession(live, errors.New("云端 GPU 实例已断开（未开启断线自动重连续跑）"))
 			return
 		}
@@ -629,7 +640,8 @@ func (m *colabRuntimeManager) runSessionLoop(ctx context.Context, live *colabLiv
 }
 
 func (m *colabRuntimeManager) acquireAndPrepareRuntime(ctx context.Context, live *colabLiveSession) (*colabLoopSessionState, bool, error) {
-	acc, st, g, accessToken, err := m.prepareAccountAuth(ctx, live.cfg.AccountID)
+	cfg := m.liveConfig(live)
+	acc, st, g, accessToken, err := m.prepareAccountAuth(ctx, cfg.AccountID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -647,8 +659,8 @@ func (m *colabRuntimeManager) acquireAndPrepareRuntime(ctx context.Context, live
 	if err != nil {
 		return nil, false, err
 	}
-	m.setStatus(live, colabStatusStarting, fmt.Sprintf("正在请求 %s%s...", live.cfg.GPU, map[bool]string{true: " 高内存", false: ""}[live.cfg.HighRAM]))
-	asgn, err := cli.assignRuntime(ctx, accessToken, nbh, live.cfg.GPU, live.cfg.HighRAM)
+	m.setStatus(live, colabStatusStarting, fmt.Sprintf("正在请求 %s%s...", cfg.GPU, map[bool]string{true: " 高内存", false: ""}[cfg.HighRAM]))
+	asgn, err := cli.assignRuntime(ctx, accessToken, nbh, cfg.GPU, cfg.HighRAM)
 	if err != nil {
 		if errors.Is(err, errColabOutOfStock) {
 			return nil, true, err
@@ -662,7 +674,7 @@ func (m *colabRuntimeManager) acquireAndPrepareRuntime(ctx context.Context, live
 	}
 	attachURL := buildColabDirectAttachURL(cli.baseURL, asgn.Endpoint)
 	m.recordAssignedRuntime(live, asgn, kernelID, attachURL)
-	m.app.logEvent(acc.ID, acc.Email, eventColab, levelOK, fmt.Sprintf("已自动分配 %s 实例", live.cfg.GPU), asgn.Endpoint)
+	m.app.logEvent(acc.ID, acc.Email, eventColab, levelOK, fmt.Sprintf("已自动分配 %s 实例", cfg.GPU), asgn.Endpoint)
 	return &colabLoopSessionState{
 		acc: acc, proxyRaw: proxyFor(acc, st), g: g, cli: cli,
 		accessToken: accessToken, tokenFetched: time.Now(),
@@ -776,11 +788,12 @@ func (m *colabRuntimeManager) driveAssignedRuntime(ctx context.Context, live *co
 		}
 		m.appendLog(live, "启动脚本返回异常："+err.Error()+"（实例仍保持运行，可通过在线指令排查或一键释放）")
 	}
-	m.setStatus(live, colabStatusRunning, fmt.Sprintf("%s 运行中（心跳保活与 CU 监控已开启）", live.cfg.GPU))
+	m.setStatus(live, colabStatusRunning, fmt.Sprintf("%s 运行中（心跳保活与 CU 监控已开启）", m.liveConfig(live).GPU))
 	return m.runIdleHeartbeatLoop(ctx, live, st)
 }
 
 func (m *colabRuntimeManager) runInitialPipeline(ctx context.Context, live *colabLiveSession, st *colabLoopSessionState) error {
+	cfg := m.liveConfig(live)
 	// 1. 实测 nvidia-smi 硬件卡型
 	var gpuLines []string
 	if err := m.execWithHeartbeat(ctx, live, st, colabGPUProbeCmd, func(line string) {
@@ -795,11 +808,14 @@ func (m *colabRuntimeManager) runInitialPipeline(ctx context.Context, live *cola
 		m.mu.Unlock()
 	}
 	// 2. 可选 Google Drive 断点续训助手
-	if live.cfg.MountDrive {
-		if err := st.cli.propagateDriveCredentials(ctx, st.accessToken, st.assignment.Endpoint); err != nil {
+	if cfg.MountDrive {
+		st.mu.Lock()
+		tok, ep := st.accessToken, st.assignment.Endpoint
+		st.mu.Unlock()
+		if err := st.cli.propagateDriveCredentials(ctx, tok, ep); err != nil {
 			m.appendLog(live, "提示：无头云盘凭据同步未生效，如需挂载 Drive 可点「浏览器接管」授权一次")
 		}
-		if err := m.execWithHeartbeat(ctx, live, st, buildManagedDrivePrelude(live.cfg.CheckpointDir), func(line string) {
+		if err := m.execWithHeartbeat(ctx, live, st, buildManagedDrivePrelude(cfg.CheckpointDir), func(line string) {
 			m.appendLog(live, line)
 		}); err != nil && errors.Is(err, errColabKernelDisconnected) {
 			return err
@@ -810,12 +826,14 @@ func (m *colabRuntimeManager) runInitialPipeline(ctx context.Context, live *cola
 	onlyID := live.initialCellID
 	live.initialCellID = ""
 	hasCells := len(live.cells) > 0
+	startupCode := live.cfg.StartupCode
+	gpu := live.cfg.GPU
 	m.mu.Unlock()
 	if hasCells {
 		return m.runCellSequence(ctx, live, st, onlyID)
 	}
-	if code := strings.TrimSpace(live.cfg.StartupCode); code != "" {
-		m.setStatus(live, colabStatusExecuting, fmt.Sprintf("%s 正在执行启动/续训脚本...", live.cfg.GPU))
+	if code := strings.TrimSpace(startupCode); code != "" {
+		m.setStatus(live, colabStatusExecuting, fmt.Sprintf("%s 正在执行启动/续训脚本...", gpu))
 		m.appendLog(live, "开始执行自定义启动脚本...")
 		if err := m.execWithHeartbeat(ctx, live, st, code, func(line string) {
 			m.appendLog(live, line)
@@ -877,6 +895,13 @@ func (m *colabRuntimeManager) execRichWithHeartbeat(
 	var hbDisconnected bool
 	var hbMu sync.Mutex
 
+	st.mu.Lock()
+	proxyRaw := st.proxyRaw
+	rtURL := st.assignment.RuntimeProxyInfo.URL
+	rtToken := st.assignment.RuntimeProxyInfo.Token
+	kernelID := st.kernelID
+	st.mu.Unlock()
+
 	go func() {
 		defer close(hbDone)
 		ticker := time.NewTicker(colabHeartbeatInterval)
@@ -898,7 +923,7 @@ func (m *colabRuntimeManager) execRichWithHeartbeat(
 		}
 	}()
 
-	err := executeColabJupyterRich(execCtx, st.proxyRaw, st.assignment.RuntimeProxyInfo.URL, st.assignment.RuntimeProxyInfo.Token, st.kernelID, code, cb)
+	err := executeColabJupyterRich(execCtx, proxyRaw, rtURL, rtToken, kernelID, code, cb)
 	execCancel()
 	<-hbDone
 	hbMu.Lock()
@@ -926,7 +951,7 @@ func (m *colabRuntimeManager) runIdleHeartbeatLoop(ctx context.Context, live *co
 				}
 				err = m.runCellSequence(ctx, live, st, targetID)
 			} else {
-				m.setStatus(live, colabStatusExecuting, fmt.Sprintf("%s 正在执行在线指令...", live.cfg.GPU))
+				m.setStatus(live, colabStatusExecuting, fmt.Sprintf("%s 正在执行在线指令...", m.liveConfig(live).GPU))
 				err = m.execWithHeartbeat(ctx, live, st, task.code, func(line string) {
 					m.appendLog(live, line)
 				})
@@ -937,7 +962,7 @@ func (m *colabRuntimeManager) runIdleHeartbeatLoop(ctx context.Context, live *co
 			if errors.Is(err, errColabKernelDisconnected) {
 				return true, err
 			}
-			m.setStatus(live, colabStatusRunning, fmt.Sprintf("%s 运行中（心跳保活与 CU 监控已开启）", live.cfg.GPU))
+			m.setStatus(live, colabStatusRunning, fmt.Sprintf("%s 运行中（心跳保活与 CU 监控已开启）", m.liveConfig(live).GPU))
 		case <-ticker.C:
 			alive, err := m.heartbeatOnce(ctx, live, st)
 			if err != nil && errors.Is(err, ErrTokenRevoked) {
@@ -951,7 +976,13 @@ func (m *colabRuntimeManager) runIdleHeartbeatLoop(ctx context.Context, live *co
 }
 
 func (m *colabRuntimeManager) heartbeatOnce(ctx context.Context, live *colabLiveSession, st *colabLoopSessionState) (bool, error) {
-	if time.Since(st.tokenFetched) >= colabTokenRefreshAge {
+	st.mu.Lock()
+	accessToken := st.accessToken
+	tokenFetched := st.tokenFetched
+	endpoint := st.assignment.Endpoint
+	st.mu.Unlock()
+
+	if time.Since(tokenFetched) >= colabTokenRefreshAge {
 		fresh, err := refreshColabAccessToken(ctx, st.g, st.acc.ColabRefreshToken)
 		if err != nil {
 			if errors.Is(err, ErrTokenRevoked) {
@@ -959,10 +990,13 @@ func (m *colabRuntimeManager) heartbeatOnce(ctx context.Context, live *colabLive
 			}
 			return true, err
 		}
+		accessToken = fresh
+		st.mu.Lock()
 		st.accessToken = fresh
 		st.tokenFetched = time.Now()
+		st.mu.Unlock()
 	}
-	items, err := st.cli.listAssignments(ctx, st.accessToken)
+	items, err := st.cli.listAssignments(ctx, accessToken)
 	if err != nil {
 		if errors.Is(err, ErrTokenRevoked) {
 			return false, err
@@ -971,10 +1005,12 @@ func (m *colabRuntimeManager) heartbeatOnce(ctx context.Context, live *colabLive
 	}
 	found := false
 	for _, it := range items {
-		if it.Endpoint == st.assignment.Endpoint {
+		if it.Endpoint == endpoint {
 			found = true
 			if it.RuntimeProxyInfo.Token != "" {
+				st.mu.Lock()
 				st.assignment.RuntimeProxyInfo.Token = it.RuntimeProxyInfo.Token
+				st.mu.Unlock()
 				m.mu.Lock()
 				live.proxyToken = it.RuntimeProxyInfo.Token
 				m.mu.Unlock()
@@ -982,7 +1018,7 @@ func (m *colabRuntimeManager) heartbeatOnce(ctx context.Context, live *colabLive
 			break
 		}
 	}
-	if _, _, err := m.app.syncAccountColabWithToken(ctx, st.g, st.acc, st.accessToken); err != nil {
+	if _, _, err := m.app.syncAccountColabWithToken(ctx, st.g, st.acc, accessToken); err != nil {
 		log.Printf("心跳刷新 %s Colab CU 失败：%s", st.acc.Email, sanitizeEventDetail(err.Error()))
 	}
 	return found, nil
