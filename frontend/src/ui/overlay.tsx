@@ -1,6 +1,6 @@
 import { AnimatePresence, motion, useDragControls, useMotionValue, useTransform, animate as animateValue, type PanInfo } from "motion/react";
 import type { LucideIcon } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Check, X } from "lucide-react";
 import { fade, popIn, spring } from "../lib/motion";
@@ -10,29 +10,43 @@ import { Button, IconButton, Kbd, cx } from "./button";
 
 type Placement = "bottom-start" | "bottom-end" | "bottom" | "top-start" | "top-end";
 
-export function Popover({
-  open, onClose, anchor, placement = "bottom-end", children, className, offset = 6, matchWidth, initialFocus = true,
-}: {
-  open: boolean;
-  onClose: () => void;
-  anchor: RefObject<HTMLElement | null>;
-  placement?: Placement;
-  children: ReactNode;
-  className?: string;
-  offset?: number;
-  matchWidth?: boolean;
-  initialFocus?: boolean;
-}) {
-  const panel = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number; origin: string; width?: number } | null>(null);
-  const focusedOnce = useRef(false);
+const BASE_POPOVER_Z_INDEX = 50;
 
+interface PopoverPos {
+  left: number;
+  top: number;
+  origin: string;
+  width?: number;
+}
+
+interface PopoverNode {
+  panel: RefObject<HTMLDivElement | null>;
+  depth: number;
+  children: Set<PopoverNode>;
+}
+
+const PopoverParentCtx = createContext<PopoverNode | null>(null);
+
+function containsInPopoverSubtree(node: PopoverNode, target: Node | null): boolean {
+  if (!target) return false;
+  if (node.panel.current?.contains(target)) return true;
+  for (const child of node.children) {
+    if (containsInPopoverSubtree(child, target)) return true;
+  }
+  return false;
+}
+
+function usePopoverPlacement(
+  open: boolean,
+  anchor: RefObject<HTMLElement | null>,
+  panel: RefObject<HTMLDivElement | null>,
+  placement: Placement,
+  offset: number,
+  matchWidth?: boolean,
+): PopoverPos | null {
+  const [pos, setPos] = useState<PopoverPos | null>(null);
   useLayoutEffect(() => {
-    if (!open) {
-      focusedOnce.current = false;
-      // 保留最后一次坐标，让 AnimatePresence 在原位播放退场，避免瞬移闪烁。
-      return;
-    }
+    if (!open) return; // 保留最后一次坐标，让 AnimatePresence 在原位播放退场，避免瞬移闪烁。
     const place = () => {
       const a = anchor.current?.getBoundingClientRect();
       const p = panel.current;
@@ -54,17 +68,37 @@ export function Popover({
     const ro = new ResizeObserver(place);
     if (panel.current) ro.observe(panel.current);
     return () => ro.disconnect();
-  }, [open, anchor, placement, offset, matchWidth]);
+  }, [open, anchor, panel, placement, offset, matchWidth]);
+  return pos;
+}
+
+function usePopoverDismiss(
+  open: boolean,
+  onClose: () => void,
+  anchor: RefObject<HTMLElement | null>,
+  nodeRef: RefObject<PopoverNode>,
+  parentNode: PopoverNode | null,
+): void {
+  useLayoutEffect(() => {
+    if (!open || !parentNode) return;
+    const node = nodeRef.current;
+    parentNode.children.add(node);
+    return () => {
+      parentNode.children.delete(node);
+    };
+  }, [open, parentNode, nodeRef]);
 
   useEffect(() => {
     if (!open) return;
+    const node = nodeRef.current;
     const down = (e: PointerEvent) => {
       const t = e.target as Node;
-      if (panel.current?.contains(t) || anchor.current?.contains(t)) return;
+      if (containsInPopoverSubtree(node, t) || anchor.current?.contains(t)) return;
       onClose();
     };
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (node.children.size > 0) return;
         e.preventDefault();
         e.stopPropagation();
         onClose();
@@ -72,7 +106,7 @@ export function Popover({
       }
     };
     const scroll = (e: Event) => {
-      if (panel.current?.contains(e.target as Node)) return;
+      if (containsInPopoverSubtree(node, e.target as Node)) return;
       onClose();
     };
     document.addEventListener("pointerdown", down, true);
@@ -87,10 +121,38 @@ export function Popover({
       window.removeEventListener("resize", onClose);
       window.removeEventListener("gam-mini-hide", onClose);
     };
-  }, [open, onClose, anchor]);
+  }, [open, onClose, anchor, nodeRef]);
+}
+
+export function Popover({
+  open, onClose, anchor, placement = "bottom-end", children, className, offset = 6, matchWidth, initialFocus = true,
+}: {
+  open: boolean;
+  onClose: () => void;
+  anchor: RefObject<HTMLElement | null>;
+  placement?: Placement;
+  children: ReactNode;
+  className?: string;
+  offset?: number;
+  matchWidth?: boolean;
+  initialFocus?: boolean;
+}) {
+  const panel = useRef<HTMLDivElement>(null);
+  const focusedOnce = useRef(false);
+  const parentNode = useContext(PopoverParentCtx);
+  const depth = parentNode ? parentNode.depth + 1 : 0;
+  const nodeRef = useRef<PopoverNode>({ panel, depth, children: new Set() });
+  nodeRef.current.depth = depth;
+
+  const pos = usePopoverPlacement(open, anchor, panel, placement, offset, matchWidth);
+  usePopoverDismiss(open, onClose, anchor, nodeRef, parentNode);
 
   useEffect(() => {
-    if (open && pos && initialFocus && !focusedOnce.current) {
+    if (!open) {
+      focusedOnce.current = false;
+      return;
+    }
+    if (pos && initialFocus && !focusedOnce.current) {
       focusedOnce.current = true;
       const el = panel.current?.querySelector<HTMLElement>("[data-autofocus], [data-menuitem]:not([disabled]), input, button:not([disabled]):not([aria-disabled=true])");
       el?.focus({ preventScroll: true });
@@ -103,10 +165,10 @@ export function Popover({
         <motion.div
           ref={panel}
           {...popIn}
-          style={{ left: pos?.left ?? -9999, top: pos?.top ?? -9999, transformOrigin: pos?.origin, width: pos?.width, visibility: pos ? "visible" : "hidden" }}
+          style={{ left: pos?.left ?? -9999, top: pos?.top ?? -9999, transformOrigin: pos?.origin, width: pos?.width, zIndex: BASE_POPOVER_Z_INDEX + depth, visibility: pos ? "visible" : "hidden" }}
           className={cx("fixed z-50 rounded-[12px] bg-surface p-1 shadow-pop", className)}
         >
-          {children}
+          <PopoverParentCtx.Provider value={nodeRef.current}>{children}</PopoverParentCtx.Provider>
         </motion.div>
       )}
     </AnimatePresence>,
