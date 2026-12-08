@@ -160,8 +160,16 @@ export const api = {
     request<ColabSessionView>("POST", `/api/colab/sessions/${accountId}/stop`, { keep_runtime: keepRuntime }),
   execColabSession: (accountId: number, code: string) =>
     request<ColabSessionView>("POST", `/api/colab/sessions/${accountId}/exec`, { code }),
-  openColabSessionBrowser: (accountId: number) =>
-    request<{ url: string; warning?: string }>("POST", `/api/colab/sessions/${accountId}/open-browser`),
+  inspectColabSession: (accountId: number) =>
+    request<{ has_runtime: boolean; session: ColabSessionView }>("POST", `/api/colab/sessions/${accountId}/inspect`),
+  switchColabRuntimeEndpoint: (accountId: number, endpoint: string) =>
+    request<ColabSessionView>("POST", `/api/colab/sessions/${accountId}/switch-runtime`, { endpoint }),
+  submitColabSessionInput: (accountId: number, value: string) =>
+    request<ColabSessionView>("POST", `/api/colab/sessions/${accountId}/input`, { value }),
+  openColabSessionBrowser: (accountId: number, endpoint?: string) =>
+    request<{ url: string; warning?: string }>("POST", `/api/colab/sessions/${accountId}/open-browser`, endpoint ? { endpoint } : {}),
+  releaseColabRuntimeEndpoint: (accountId: number, endpoint: string) =>
+    request<ColabSessionView>("POST", `/api/colab/sessions/${accountId}/release-runtime`, { endpoint }),
   deleteColabSession: (accountId: number) =>
     request<{ ok: boolean }>("DELETE", `/api/colab/sessions/${accountId}`),
   probeProxy: (req: { proxy?: string; account_id?: number }) => request<ProxyProbeResult>("POST", "/api/proxy/probe", req),

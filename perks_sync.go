@@ -120,10 +120,67 @@ type colabCCUDetail struct {
 
 const maxParsedColabGPUs = 6
 
+// parseColabCCUObject 解析带 Accept: application/json 时 /tun/m/ccu-info 或 v1/user-info 返回的官方 JSON 对象格式。
+func parseColabCCUObject(s string) (colabCCUDetail, bool) {
+	var obj struct {
+		CurrentBalance          *float64 `json:"currentBalance"`
+		PaidComputeUnitsBalance *float64 `json:"paidComputeUnitsBalance"`
+		ConsumptionRateHourly   *float64 `json:"consumptionRateHourly"`
+		AssignmentsCount        *int     `json:"assignmentsCount"`
+		EligibleGPUs            []string `json:"eligibleGpus"`
+		EligibleAccelerators    []struct {
+			Variant string   `json:"variant"`
+			Models  []string `json:"models"`
+		} `json:"eligibleAccelerators"`
+	}
+	if json.Unmarshal([]byte(s), &obj) != nil {
+		return colabCCUDetail{}, false
+	}
+	balPtr := obj.CurrentBalance
+	if balPtr == nil {
+		balPtr = obj.PaidComputeUnitsBalance
+	}
+	if balPtr == nil || *balPtr < 0 || math.IsNaN(*balPtr) || math.IsInf(*balPtr, 0) {
+		return colabCCUDetail{}, false
+	}
+	out := colabCCUDetail{CU: math.Round(*balPtr*100) / 100}
+	if obj.ConsumptionRateHourly != nil && *obj.ConsumptionRateHourly >= 0 && !math.IsNaN(*obj.ConsumptionRateHourly) && !math.IsInf(*obj.ConsumptionRateHourly, 0) {
+		rounded := math.Round(*obj.ConsumptionRateHourly*100) / 100
+		out.BurnRate = &rounded
+	}
+	if obj.AssignmentsCount != nil && *obj.AssignmentsCount >= 0 {
+		cnt := *obj.AssignmentsCount
+		out.ActiveRuntimes = &cnt
+	}
+	seen := map[string]bool{}
+	addGPU := func(raw string) {
+		g := strings.ToUpper(strings.TrimSpace(raw))
+		if g == "" || seen[g] || len(out.GPUs) >= maxParsedColabGPUs {
+			return
+		}
+		seen[g] = true
+		out.GPUs = append(out.GPUs, g)
+	}
+	for _, g := range obj.EligibleGPUs {
+		addGPU(g)
+	}
+	for _, acc := range obj.EligibleAccelerators {
+		if strings.Contains(strings.ToUpper(acc.Variant), "GPU") {
+			for _, m := range acc.Models {
+				addGPU(m)
+			}
+		}
+	}
+	return out, true
+}
+
 // parseColabCCUDetail 解析 https://colab.research.google.com/tun/m/ccu-info?authuser=0 返回体。
-// 真实样本：)]}'\n[1000,0,0,["H100","G4","A100","L4","T4"],null,null,["V6E1","V5E1"]]
+// 同时兼容网页端 JSPB 数组格式与 OAuth colab-cli / colab-vscode 官方 JSON 对象格式。
 func parseColabCCUDetail(raw string) (colabCCUDetail, bool) {
-	s := stripXSSI(raw)
+	s := strings.TrimSpace(stripXSSI(raw))
+	if strings.HasPrefix(s, "{") {
+		return parseColabCCUObject(s)
+	}
 	var arr []json.RawMessage
 	if json.Unmarshal([]byte(s), &arr) != nil || len(arr) == 0 {
 		return colabCCUDetail{}, false

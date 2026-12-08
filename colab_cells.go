@@ -38,6 +38,12 @@ type ColabCellSpec struct {
 	Code  string `json:"code"`
 }
 
+type ColabPendingInput struct {
+	CellID   string `json:"cell_id,omitempty"`
+	Prompt   string `json:"prompt"`
+	Password bool   `json:"password"`
+}
+
 type ColabCellView struct {
 	ID         string   `json:"id"`
 	Title      string   `json:"title,omitempty"`
@@ -387,8 +393,13 @@ func (m *colabRuntimeManager) executeOneLiveCell(
 	defer cellCancel()
 
 	err := m.execRichWithHeartbeat(cellCtx, live, st, code, jupyterOutputCallbacks{
-		onLine:  func(line string) { m.appendCellOutput(live, cellID, line) },
-		onImage: func(uri string) { m.appendCellImage(live, cellID, uri) },
+		allowStdin:     true,
+		onLine:         func(line string) { m.appendCellOutput(live, cellID, line) },
+		onImage:        func(uri string) { m.appendCellImage(live, cellID, uri) },
+		onColabRequest: m.makeDriveColabReqHandler(live, st),
+		onInputRequest: func(reqCtx context.Context, prompt string, password bool) (string, error) {
+			return m.awaitCellInput(reqCtx, live, cellID, label, prompt, password)
+		},
 	})
 	m.mu.Lock()
 	interrupted := live.cellInterrupted
@@ -634,6 +645,92 @@ func (a *App) prepareCellsBeforeRun(accountID int64, req colabRunCellRequest) (C
 	}
 	saved, err := a.store.UpsertColabSessionConfig(cfg)
 	return saved, strings.TrimSpace(req.CellID), err
+}
+
+func (m *colabRuntimeManager) awaitCellInput(
+	ctx context.Context,
+	live *colabLiveSession,
+	cellID, label, prompt string,
+	password bool,
+) (string, error) {
+	for {
+		select {
+		case <-live.stdinCh:
+		default:
+			goto drained
+		}
+	}
+drained:
+	cleanPrompt := strings.TrimSpace(prompt)
+	m.mu.Lock()
+	live.pendingInput = &ColabPendingInput{
+		CellID:   cellID,
+		Prompt:   cleanPrompt,
+		Password: password,
+	}
+	live.updatedAt = time.Now().Unix()
+	m.appendLogLocked(live, fmt.Sprintf("⌨ %s 等待输入：%s", label, firstNonEmpty(cleanPrompt, "请在工作台单元格下方输入")))
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		live.pendingInput = nil
+		live.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+	}()
+
+	select {
+	case val := <-live.stdinCh:
+		return val, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (m *colabRuntimeManager) submitCellInput(accountID int64, value string) (ColabSessionView, error) {
+	m.mu.Lock()
+	live, ok := m.sessions[accountID]
+	if !ok || live.pendingInput == nil {
+		m.mu.Unlock()
+		return ColabSessionView{}, errors.New("当前没有等待输入的单元格")
+	}
+	isSecret := live.pendingInput.Password
+	if isSecret {
+		m.appendLogLocked(live, "⌨ 已提交隐藏密钥输入（不回显）")
+	} else {
+		m.appendLogLocked(live, "⌨ 已提交单元格终端输入")
+	}
+	ch := live.stdinCh
+	view := m.snapshotLocked(live)
+	m.mu.Unlock()
+
+	select {
+	case ch <- value:
+		return view, nil
+	default:
+		return ColabSessionView{}, errors.New("输入通道繁忙，请稍后重试")
+	}
+}
+
+func (a *App) submitColabSessionInputHandler(w http.ResponseWriter, r *http.Request) {
+	accountID, err := pathID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req struct {
+		Value string `json:"value"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	view, err := a.colabManager().submitCellInput(accountID, req.Value)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (a *App) interruptColabSessionHandler(w http.ResponseWriter, r *http.Request) {

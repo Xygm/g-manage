@@ -1782,8 +1782,11 @@ function syncColabPollingTimer() {
   const sheetOpen = s.sheet?.kind === "colab_notebook" || isStandaloneColabView();
   const hasActive = s.colabSessions.some(isColabSessionActive);
   const hasExecuting = s.colabSessions.some((x) => x.status === "executing" || Boolean(x.active_cell_id));
+  const hasBusyExternal = s.colabSessions.some((x) =>
+    x.workload?.notebooks?.some((n) => n.execution_state.toLowerCase() === "busy"),
+  );
   const need = s.colabPopoverOpen || sheetOpen || hasActive || s.awaitingColabAuthIds.length > 0;
-  const targetMs = !need ? 0 : hasExecuting || (sheetOpen && hasActive) ? COLAB_POLL_FAST_MS : COLAB_POLL_MS;
+  const targetMs = !need ? 0 : hasExecuting || (sheetOpen && (hasActive || hasBusyExternal)) ? COLAB_POLL_FAST_MS : COLAB_POLL_MS;
   if (targetMs === colabPollIntervalMs) return;
   if (colabPollTimer) {
     clearInterval(colabPollTimer);
@@ -1884,7 +1887,13 @@ export async function startColabSession(req: ColabSessionStartRequest) {
       launched(res, "请在独立浏览器完成 1 次 Colab 授权，通过后将自动开卡并执行");
     } else {
       syncColabPollingTimer();
-      toast.ok(`已启动 ${req.gpu} 自动托管任务（单号模式）`);
+      toast.ok(
+        req.force_new
+          ? `正在同号另开全新 ${req.gpu} 实例（抢到后待命，不自动跑单元格）`
+          : req.connect_only
+            ? `正在连接 ${req.gpu} 实例（就绪后可手动点单元格运行）`
+            : `已启动 ${req.gpu} 自动托管任务（单号模式）`,
+      );
     }
     return res;
   } catch (e) {
@@ -1920,15 +1929,56 @@ export async function execColabSession(accountId: number, code: string) {
   }
 }
 
-export async function openColabSessionBrowser(accountId: number) {
+export async function openColabSessionBrowser(accountId: number, endpoint?: string) {
   try {
-    const res = await api.openColabSessionBrowser(accountId);
+    const res = await api.openColabSessionBrowser(accountId, endpoint);
     notifyEventsChanged();
     launched(res, "已用独立浏览器直连当前运行中的云端 GPU 实例");
     return true;
   } catch (e) {
     toast.err(errText(e));
     return false;
+  }
+}
+
+export async function releaseColabRuntimeEndpoint(accountId: number, endpoint: string) {
+  try {
+    const view = await api.releaseColabRuntimeEndpoint(accountId, endpoint);
+    upsertColabSessionInStore(view);
+    notifyEventsChanged();
+    await reloadAccountsQuiet();
+    syncColabPollingTimer();
+    toast.ok("已单独释放旧实例并停表");
+    return view;
+  } catch (e) {
+    toast.err(errText(e));
+    return null;
+  }
+}
+
+export async function switchColabRuntimeEndpoint(accountId: number, endpoint: string) {
+  try {
+    const view = await api.switchColabRuntimeEndpoint(accountId, endpoint);
+    upsertColabSessionInStore(view);
+    notifyEventsChanged();
+    syncColabPollingTimer();
+    toast.ok(`已将下方单元格绑定到实例 ${endpoint}`);
+    return view;
+  } catch (e) {
+    toast.err(errText(e));
+    return null;
+  }
+}
+
+export async function submitColabSessionInput(accountId: number, value: string) {
+  try {
+    const view = await api.submitColabSessionInput(accountId, value);
+    upsertColabSessionInStore(view);
+    syncColabPollingTimer();
+    return view;
+  } catch (e) {
+    toast.err(errText(e));
+    return null;
   }
 }
 
@@ -2016,6 +2066,23 @@ export async function interruptColabSession(accountId: number) {
     return view;
   } catch (e) {
     toast.err(errText(e));
+    return null;
+  }
+}
+
+export async function inspectColabRuntime(accountId: number, silent = false) {
+  try {
+    const res = await api.inspectColabSession(accountId);
+    if (res.session) upsertColabSessionInStore(res.session);
+    await reloadAccountsQuiet();
+    if (!silent) {
+      if (res.has_runtime) toast.ok("已刷新云端实例运行实况");
+      else toast.info("该账号云端当前没有运行中的 GPU 实例");
+    }
+    return res;
+  } catch (e) {
+    if (!silent) toast.err(errText(e));
+    else console.warn("探测 Colab 云端实例实况失败:", e);
     return null;
   }
 }

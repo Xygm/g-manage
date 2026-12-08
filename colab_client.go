@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -45,14 +47,16 @@ var (
 		"https://www.googleapis.com/auth/drive.file",
 	}, " ")
 
-	// 可在单测中指向本地 httptest.Server 的官方端点地址。
-	colabBaseURL       = "https://colab.research.google.com"
-	colabOAuthTokenURL = oauthTokenURL
-	colabUserInfoURL   = userInfoURL
-	colabPABaseURL     = "https://colab.pa.googleapis.com"
+	// 可在单测中指向本地 httptest.Server 的官方端点地址与分配超时。
+	colabBaseURL           = "https://colab.research.google.com"
+	colabOAuthTokenURL     = oauthTokenURL
+	colabUserInfoURL       = userInfoURL
+	colabPABaseURL         = "https://colab.pa.googleapis.com"
+	colabAssignHTTPTimeout = 150 * time.Second
 
 	errColabOutOfStock         = errors.New("当前 Colab 目标 GPU 暂时缺货，等待单号温和重试")
 	errColabTooManyAssignments = errors.New("该账号已有运行中的其他 Colab 实例（412），请先在网页端或托管台释放后再试")
+	errColabConcurrentLimit    = errors.New("该账号已达 Google Colab 单号并发实例上限（412），无法同号同时开第 2 台 GPU；请在左上角切换另一个有 CU 的账号提前抢卡，或先释放旧实例")
 	errColabChallengeBlocked   = errors.New("Colab 返回人机验证或登录页，已暂停自动请求；请点「干净打开 Colab」在独立浏览器手动确认")
 )
 
@@ -68,6 +72,7 @@ type colabAssignment struct {
 	Variant          any                   `json:"variant"`
 	MachineShape     any                   `json:"machineShape"`
 	RuntimeProxyInfo colabRuntimeProxyInfo `json:"runtimeProxyInfo"`
+	Adopted          bool                  `json:"-"`
 }
 
 type colabAssignStepResp struct {
@@ -226,21 +231,35 @@ func buildColabDirectAttachURL(baseURL, endpoint string) string {
 /* ───────── Tunnel HTTP 请求层 ───────── */
 
 type colabTunnelClient struct {
-	g       *googleClient
-	baseURL string
-	paURL   string
+	g          *googleClient
+	assignHTTP *http.Client
+	baseURL    string
+	paURL      string
 }
 
 func newColabTunnelClient(g *googleClient) *colabTunnelClient {
+	assignClient := *g.http
+	assignClient.Timeout = colabAssignHTTPTimeout
 	return &colabTunnelClient{
-		g:       g,
-		baseURL: strings.TrimRight(colabBaseURL, "/"),
-		paURL:   strings.TrimRight(colabPABaseURL, "/"),
+		g:          g,
+		assignHTTP: &assignClient,
+		baseURL:    strings.TrimRight(colabBaseURL, "/"),
+		paURL:      strings.TrimRight(colabPABaseURL, "/"),
 	}
 }
 
 func (c *colabTunnelClient) doRaw(
 	ctx context.Context,
+	method, fullURL, accessToken string,
+	extraHeaders map[string]string,
+	bodyObj any,
+) ([]byte, error) {
+	return c.doRawWithClient(ctx, c.g.http, method, fullURL, accessToken, extraHeaders, bodyObj)
+}
+
+func (c *colabTunnelClient) doRawWithClient(
+	ctx context.Context,
+	client *http.Client,
 	method, fullURL, accessToken string,
 	extraHeaders map[string]string,
 	bodyObj any,
@@ -272,7 +291,7 @@ func (c *colabTunnelClient) doRaw(
 	for k, v := range extraHeaders {
 		req.Header.Set(k, v)
 	}
-	resp, err := c.g.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("连接 Colab 失败（检查代理）：%w", err)
 	}
@@ -342,6 +361,13 @@ func (c *colabTunnelClient) unassignRuntime(ctx context.Context, accessToken, en
 	return err
 }
 
+// colabSupportsHighMemParam 对齐官方 google-colab-cli HIGH_MEM_MACHINES：
+// GPU 卡型中仅 A100 与 T4 在 /tun/m/assign 支持 shape=hm，其余卡型传 shape=hm 会被拒 400。
+func colabSupportsHighMemParam(gpu string) bool {
+	up := strings.ToUpper(strings.TrimSpace(gpu))
+	return up == colabGPUA100 || up == colabGPUT4
+}
+
 func buildAssignQueryURL(baseURL, nbh, gpu string, highRAM bool) string {
 	q := url.Values{
 		"nbh":         {nbh},
@@ -349,8 +375,7 @@ func buildAssignQueryURL(baseURL, nbh, gpu string, highRAM bool) string {
 		"accelerator": {gpu},
 		"authuser":    {"0"},
 	}
-	// 官方约定：L4 默认仅提供高内存规格，不额外传 shape=hm。
-	if highRAM && gpu != colabGPUL4 {
+	if highRAM && colabSupportsHighMemParam(gpu) {
 		q.Set("shape", colabShapeHighMem)
 	}
 	return baseURL + "/tun/m/assign?" + q.Encode()
@@ -360,17 +385,64 @@ func isColabTransientStockStatus(status int) bool {
 	return status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
 }
 
-func (c *colabTunnelClient) adoptMatchingAssignment(ctx context.Context, accessToken, wantGPU string) (colabAssignment, error) {
+func isColabTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func (c *colabTunnelClient) tryAdoptExistingGPU(ctx context.Context, accessToken, wantGPU string) (colabAssignment, bool) {
+	return c.tryAdoptExistingGPUExcluding(ctx, accessToken, wantGPU, nil)
+}
+
+func (c *colabTunnelClient) tryAdoptExistingGPUExcluding(
+	ctx context.Context,
+	accessToken, wantGPU string,
+	exclude map[string]bool,
+) (colabAssignment, bool) {
 	items, err := c.listAssignments(ctx, accessToken)
 	if err != nil {
-		return colabAssignment{}, errColabTooManyAssignments
+		return colabAssignment{}, false
 	}
 	for _, it := range items {
+		if exclude[it.Endpoint] {
+			continue
+		}
 		if strings.EqualFold(it.Accelerator, wantGPU) && it.Endpoint != "" && it.RuntimeProxyInfo.URL != "" {
-			return it, nil
+			it.Adopted = true
+			return it, true
 		}
 	}
+	return colabAssignment{}, false
+}
+
+func (c *colabTunnelClient) adoptMatchingAssignmentExcluding(
+	ctx context.Context,
+	accessToken, wantGPU string,
+	exclude map[string]bool,
+) (colabAssignment, error) {
+	if it, ok := c.tryAdoptExistingGPUExcluding(ctx, accessToken, wantGPU, exclude); ok {
+		return it, nil
+	}
+	if len(exclude) > 0 {
+		return colabAssignment{}, errColabConcurrentLimit
+	}
 	return colabAssignment{}, errColabTooManyAssignments
+}
+
+func assignmentFromStep(step colabAssignStepResp) colabAssignment {
+	return colabAssignment{
+		Accelerator:      firstNonEmpty(step.Accelerator, step.Acc),
+		Endpoint:         step.Endpoint,
+		Variant:          step.Variant,
+		MachineShape:     step.MachineShape,
+		RuntimeProxyInfo: step.RuntimeProxyInfo,
+	}
 }
 
 func (c *colabTunnelClient) verifyAssignedGPU(ctx context.Context, accessToken, wantGPU string, got colabAssignment) (colabAssignment, error) {
@@ -391,51 +463,101 @@ func (c *colabTunnelClient) verifyAssignedGPU(ctx context.Context, accessToken, 
 }
 
 func (c *colabTunnelClient) assignRuntime(ctx context.Context, accessToken, nbh, gpu string, highRAM bool) (colabAssignment, error) {
+	return c.assignRuntimeWithExclude(ctx, accessToken, nbh, gpu, highRAM, nil)
+}
+
+func (c *colabTunnelClient) assignRuntimeWithExclude(
+	ctx context.Context,
+	accessToken, nbh, gpu string,
+	highRAM bool,
+	exclude map[string]bool,
+) (colabAssignment, error) {
+	// 默认优先复用已有同型卡防误扣费；若显式要求另开热备新卡（exclude 非空），仅认领不在排除集中的新实例。
+	if existing, ok := c.tryAdoptExistingGPUExcluding(ctx, accessToken, gpu, exclude); ok {
+		return existing, nil
+	}
 	assignURL := buildAssignQueryURL(c.baseURL, nbh, gpu, highRAM)
 	raw1, err := c.doRaw(ctx, http.MethodGet, assignURL, accessToken, nil, nil)
 	if err != nil {
-		return c.handleAssignHTTPError(ctx, accessToken, gpu, err)
+		return c.handleAssignHTTPError(ctx, accessToken, gpu, exclude, err)
 	}
 	var step1 colabAssignStepResp
 	if err := json.Unmarshal(raw1, &step1); err != nil {
 		return colabAssignment{}, fmt.Errorf("解析 Colab 预分配响应失败：%w", err)
 	}
 	if step1.Endpoint != "" && step1.RuntimeProxyInfo.URL != "" {
-		return c.verifyAssignedGPU(ctx, accessToken, gpu, colabAssignment{
-			Accelerator:      firstNonEmpty(step1.Accelerator, step1.Acc),
-			Endpoint:         step1.Endpoint,
-			Variant:          step1.Variant,
-			MachineShape:     step1.MachineShape,
-			RuntimeProxyInfo: step1.RuntimeProxyInfo,
-		})
+		return c.verifyAssignedGPU(ctx, accessToken, gpu, assignmentFromStep(step1))
 	}
 	if strings.TrimSpace(step1.Token) == "" {
 		return colabAssignment{}, errColabOutOfStock
 	}
-	raw2, err := c.doRaw(ctx, http.MethodPost, assignURL, accessToken, map[string]string{
+	// Step 2 冷启动分配 A100 实例常需 30~90 秒，使用专用 150s 客户端避免被 30s 通用超时截断。
+	raw2, err := c.doRawWithClient(ctx, c.assignHTTP, http.MethodPost, assignURL, accessToken, map[string]string{
 		colabXSRFHeader: step1.Token,
 	}, nil)
 	if err != nil {
-		return c.handleAssignHTTPError(ctx, accessToken, gpu, err)
+		return c.handleAssignPostError(ctx, accessToken, assignURL, gpu, exclude, err)
 	}
 	var step2 colabAssignStepResp
 	if err := json.Unmarshal(raw2, &step2); err != nil {
 		return colabAssignment{}, fmt.Errorf("解析 Colab 分配结果失败：%w", err)
 	}
-	return c.verifyAssignedGPU(ctx, accessToken, gpu, colabAssignment{
-		Accelerator:      firstNonEmpty(step2.Accelerator, step2.Acc),
-		Endpoint:         step2.Endpoint,
-		Variant:          step2.Variant,
-		MachineShape:     step2.MachineShape,
-		RuntimeProxyInfo: step2.RuntimeProxyInfo,
-	})
+	return c.verifyAssignedGPU(ctx, accessToken, gpu, assignmentFromStep(step2))
 }
 
-func (c *colabTunnelClient) handleAssignHTTPError(ctx context.Context, accessToken, wantGPU string, err error) (colabAssignment, error) {
+func (c *colabTunnelClient) handleAssignPostError(
+	ctx context.Context,
+	accessToken, assignURL, wantGPU string,
+	exclude map[string]bool,
+	err error,
+) (colabAssignment, error) {
 	var he *colabHTTPError
 	if errors.As(err, &he) {
 		if he.status == http.StatusPreconditionFailed {
-			return c.adoptMatchingAssignment(ctx, accessToken, wantGPU)
+			return c.adoptMatchingAssignmentExcluding(ctx, accessToken, wantGPU, exclude)
+		}
+		if isColabTransientStockStatus(he.status) {
+			return c.reconcileUncertainAssign(ctx, accessToken, assignURL, wantGPU, exclude, err)
+		}
+		return colabAssignment{}, err
+	}
+	if isColabTimeoutError(err) && ctx.Err() == nil {
+		return c.reconcileUncertainAssign(ctx, accessToken, assignURL, wantGPU, exclude, err)
+	}
+	return colabAssignment{}, err
+}
+
+func (c *colabTunnelClient) reconcileUncertainAssign(
+	ctx context.Context,
+	accessToken, assignURL, wantGPU string,
+	exclude map[string]bool,
+	cause error,
+) (colabAssignment, error) {
+	if raw, err := c.doRaw(ctx, http.MethodGet, assignURL, accessToken, nil, nil); err == nil {
+		var step colabAssignStepResp
+		if json.Unmarshal(raw, &step) == nil && step.Endpoint != "" && step.RuntimeProxyInfo.URL != "" {
+			return c.verifyAssignedGPU(ctx, accessToken, wantGPU, assignmentFromStep(step))
+		}
+	}
+	if existing, ok := c.tryAdoptExistingGPUExcluding(ctx, accessToken, wantGPU, exclude); ok {
+		return existing, nil
+	}
+	if isColabTimeoutError(cause) {
+		return colabAssignment{}, fmt.Errorf("%w（云端冷启动响应超时，稍后自动对账重试）", errColabOutOfStock)
+	}
+	return colabAssignment{}, errColabOutOfStock
+}
+
+func (c *colabTunnelClient) handleAssignHTTPError(
+	ctx context.Context,
+	accessToken, wantGPU string,
+	exclude map[string]bool,
+	err error,
+) (colabAssignment, error) {
+	var he *colabHTTPError
+	if errors.As(err, &he) {
+		if he.status == http.StatusPreconditionFailed {
+			return c.adoptMatchingAssignmentExcluding(ctx, accessToken, wantGPU, exclude)
 		}
 		if isColabTransientStockStatus(he.status) {
 			return colabAssignment{}, errColabOutOfStock
@@ -445,9 +567,101 @@ func (c *colabTunnelClient) handleAssignHTTPError(ctx context.Context, accessTok
 }
 
 func (c *colabTunnelClient) propagateDriveCredentials(ctx context.Context, accessToken, endpoint string) error {
-	if strings.TrimSpace(endpoint) == "" {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
 		return nil
 	}
+	err := c.propagateDriveTunnel(ctx, accessToken, ep)
+	if err == nil {
+		return nil
+	}
+	var he *colabHTTPError
+	if errors.As(err, &he) && (he.status == http.StatusNotFound || he.status == http.StatusMethodNotAllowed) {
+		return c.propagateDriveLegacyPA(ctx, accessToken, ep)
+	}
+	return err
+}
+
+func (c *colabTunnelClient) propagateDriveTunnel(ctx context.Context, accessToken, endpoint string) error {
+	target := c.baseURL + "/tun/m/credentials-propagation/" + url.PathEscape(endpoint)
+	q := url.Values{
+		"authuser":  {"0"},
+		"authtype":  {"dfs_ephemeral"},
+		"version":   {"2"},
+		"dryrun":    {"true"},
+		"propagate": {"true"},
+		"record":    {"false"},
+	}
+	raw, err := c.doRaw(ctx, http.MethodGet, target+"?"+q.Encode(), accessToken, nil, nil)
+	if err != nil {
+		return err
+	}
+	var step1 struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &step1); err != nil || strings.TrimSpace(step1.Token) == "" {
+		return errors.New("获取 Colab 云盘凭据传播令牌失败")
+	}
+	dryResp, err := c.postDrivePropagationMultipart(ctx, target+"?"+q.Encode(), accessToken, step1.Token)
+	if err != nil {
+		return err
+	}
+	if !dryResp.Success && strings.TrimSpace(dryResp.UnauthorizedRedirectURI) != "" {
+		return errors.New("该账号尚未授权 Colab 访问 Google Drive，请点「浏览器接管」完成一次授权")
+	}
+	q.Set("dryrun", "false")
+	_, err = c.postDrivePropagationMultipart(ctx, target+"?"+q.Encode(), accessToken, step1.Token)
+	return err
+}
+
+type colabDrivePropResp struct {
+	Success                 bool   `json:"success"`
+	UnauthorizedRedirectURI string `json:"unauthorized_redirect_uri"`
+}
+
+func (c *colabTunnelClient) postDrivePropagationMultipart(ctx context.Context, fullURL, accessToken, xsrfToken string) (colabDrivePropResp, error) {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	if err := mw.WriteField("file_id", "empty.ipynb"); err != nil {
+		return colabDrivePropResp{}, err
+	}
+	if err := mw.Close(); err != nil {
+		return colabDrivePropResp{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, &body)
+	if err != nil {
+		return colabDrivePropResp{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set(colabClientAgentHeader, colabClientAgentValue)
+	req.Header.Set(colabXSRFHeader, xsrfToken)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := c.g.http.Do(req)
+	if err != nil {
+		return colabDrivePropResp{}, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, colabMaxRespBytes))
+	if err != nil {
+		return colabDrivePropResp{}, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return colabDrivePropResp{}, ErrTokenRevoked
+	}
+	if resp.StatusCode/100 != 2 {
+		return colabDrivePropResp{}, &colabHTTPError{status: resp.StatusCode, body: string(raw)}
+	}
+	clean, err := stripColabXSSI(raw)
+	if err != nil {
+		return colabDrivePropResp{}, err
+	}
+	var out colabDrivePropResp
+	_ = json.Unmarshal(clean, &out)
+	return out, nil
+}
+
+func (c *colabTunnelClient) propagateDriveLegacyPA(ctx context.Context, accessToken, endpoint string) error {
 	target := c.paURL + "/v1/credential-propagation:enable"
 	payload := map[string]any{
 		"endpoint":        endpoint,
