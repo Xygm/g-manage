@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -21,38 +22,49 @@ import (
 func init() { runtime.LockOSThread() }
 
 var (
-	user32  = windows.NewLazySystemDLL("user32.dll")
-	shell32 = windows.NewLazySystemDLL("shell32.dll")
-	dwmapi  = windows.NewLazySystemDLL("dwmapi.dll")
+	user32   = windows.NewLazySystemDLL("user32.dll")
+	shell32  = windows.NewLazySystemDLL("shell32.dll")
+	dwmapi   = windows.NewLazySystemDLL("dwmapi.dll")
+	shcore   = windows.NewLazySystemDLL("shcore.dll")
+	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	pRegisterClassExW       = user32.NewProc("RegisterClassExW")
-	pCreateWindowExW        = user32.NewProc("CreateWindowExW")
-	pDefWindowProcW         = user32.NewProc("DefWindowProcW")
-	pDestroyWindow          = user32.NewProc("DestroyWindow")
-	pShowWindow             = user32.NewProc("ShowWindow")
-	pSetWindowPos           = user32.NewProc("SetWindowPos")
-	pGetMessageW            = user32.NewProc("GetMessageW")
-	pTranslateMessage       = user32.NewProc("TranslateMessage")
-	pDispatchMessageW       = user32.NewProc("DispatchMessageW")
-	pPostMessageW           = user32.NewProc("PostMessageW")
-	pPostQuitMessage        = user32.NewProc("PostQuitMessage")
-	pLoadCursorW            = user32.NewProc("LoadCursorW")
-	pGetSystemMetrics       = user32.NewProc("GetSystemMetrics")
-	pSetForegroundWindow    = user32.NewProc("SetForegroundWindow")
-	pCreatePopupMenu        = user32.NewProc("CreatePopupMenu")
-	pAppendMenuW            = user32.NewProc("AppendMenuW")
-	pTrackPopupMenu         = user32.NewProc("TrackPopupMenu")
-	pDestroyMenu            = user32.NewProc("DestroyMenu")
-	pGetCursorPos           = user32.NewProc("GetCursorPos")
-	pMonitorFromPoint       = user32.NewProc("MonitorFromPoint")
-	pGetMonitorInfoW        = user32.NewProc("GetMonitorInfoW")
-	pRegisterWindowMessageW = user32.NewProc("RegisterWindowMessageW")
-	pIsWindowVisible        = user32.NewProc("IsWindowVisible")
-	pIsIconic               = user32.NewProc("IsIconic")
-	pLoadImageW             = user32.NewProc("LoadImageW")
-	pMessageBoxW            = user32.NewProc("MessageBoxW")
-	pShellNotifyIconW       = shell32.NewProc("Shell_NotifyIconW")
-	pDwmSetWindowAttribute  = dwmapi.NewProc("DwmSetWindowAttribute")
+	pRegisterClassExW              = user32.NewProc("RegisterClassExW")
+	pCreateWindowExW               = user32.NewProc("CreateWindowExW")
+	pDefWindowProcW                = user32.NewProc("DefWindowProcW")
+	pDestroyWindow                 = user32.NewProc("DestroyWindow")
+	pShowWindow                    = user32.NewProc("ShowWindow")
+	pSetWindowPos                  = user32.NewProc("SetWindowPos")
+	pGetMessageW                   = user32.NewProc("GetMessageW")
+	pTranslateMessage              = user32.NewProc("TranslateMessage")
+	pDispatchMessageW              = user32.NewProc("DispatchMessageW")
+	pPostMessageW                  = user32.NewProc("PostMessageW")
+	pPostQuitMessage               = user32.NewProc("PostQuitMessage")
+	pLoadCursorW                   = user32.NewProc("LoadCursorW")
+	pGetSystemMetrics              = user32.NewProc("GetSystemMetrics")
+	pGetSystemMetricsForDpi        = user32.NewProc("GetSystemMetricsForDpi")
+	pSetForegroundWindow           = user32.NewProc("SetForegroundWindow")
+	pCreatePopupMenu               = user32.NewProc("CreatePopupMenu")
+	pAppendMenuW                   = user32.NewProc("AppendMenuW")
+	pTrackPopupMenu                = user32.NewProc("TrackPopupMenu")
+	pDestroyMenu                   = user32.NewProc("DestroyMenu")
+	pGetCursorPos                  = user32.NewProc("GetCursorPos")
+	pMonitorFromPoint              = user32.NewProc("MonitorFromPoint")
+	pGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
+	pRegisterWindowMessageW        = user32.NewProc("RegisterWindowMessageW")
+	pIsWindowVisible               = user32.NewProc("IsWindowVisible")
+	pIsIconic                      = user32.NewProc("IsIconic")
+	pLoadImageW                    = user32.NewProc("LoadImageW")
+	pMessageBoxW                   = user32.NewProc("MessageBoxW")
+	pSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
+	pSetProcessDPIAware            = user32.NewProc("SetProcessDPIAware")
+	pGetDpiForSystem               = user32.NewProc("GetDpiForSystem")
+	pSetProcessDpiAwareness        = shcore.NewProc("SetProcessDpiAwareness")
+	pGetDpiForMonitor              = shcore.NewProc("GetDpiForMonitor")
+	pRtlMoveMemory                 = kernel32.NewProc("RtlMoveMemory")
+	pShellNotifyIconW              = shell32.NewProc("Shell_NotifyIconW")
+	pDwmSetWindowAttribute         = dwmapi.NewProc("DwmSetWindowAttribute")
+
+	dpiInitOnce sync.Once
 )
 
 const (
@@ -71,6 +83,7 @@ const (
 	wmSize           = 0x0005
 	wmActivate       = 0x0006
 	wmClose          = 0x0010
+	wmDpiChanged     = 0x02E0
 	wmNull           = 0x0000
 	wmLButtonUp      = 0x0202
 	wmLButtonDbl     = 0x0203
@@ -86,6 +99,8 @@ const (
 	hwndNoTopmost    = ^uintptr(0) - 1 // -2
 	swpNoSize        = 0x0001
 	swpNoMove        = 0x0002
+	swpNoZOrder      = 0x0004
+	swpNoActivate    = 0x0010
 	swpShowWindow    = 0x0040
 
 	nimAdd      = 0
@@ -129,8 +144,18 @@ const (
 	mainWidth, mainHeight   = 1320, 820
 	miniWidth, miniHeight   = 400, 486
 	colabWidth, colabHeight = 1120, 800
-	trayIconID              = 1
-	miniDebounceWindow    = 400 * time.Millisecond
+	miniGap                 = 12
+	colabWindowOffset       = 32
+	windowWorkMarginY       = 40
+	windowCenterYBias       = 20
+	defaultAppIconSize      = 32
+
+	baseDPI                               = 96
+	dpiAwarenessContextPerMonitorAwareV2  = ^uintptr(3) // (DPI_AWARENESS_CONTEXT)-4
+	processPerMonitorDPIAware             = 2
+	mdtEffectiveDPI                       = 0
+	trayIconID                            = 1
+	miniDebounceWindow                    = 400 * time.Millisecond
 )
 
 type wndClassExW struct {
@@ -282,7 +307,83 @@ func appendMenuString(menu, id uintptr, text string) {
 	runtime.KeepAlive(p)
 }
 
+func enableHighDPIAwareness() {
+	dpiInitOnce.Do(func() {
+		if pSetProcessDpiAwarenessContext.Find() == nil {
+			if r, _, _ := pSetProcessDpiAwarenessContext.Call(dpiAwarenessContextPerMonitorAwareV2); r != 0 {
+				return
+			}
+		}
+		if pSetProcessDpiAwareness.Find() == nil {
+			if hr, _, _ := pSetProcessDpiAwareness.Call(processPerMonitorDPIAware); hr == 0 {
+				return
+			}
+		}
+		if pSetProcessDPIAware.Find() == nil {
+			_, _, _ = pSetProcessDPIAware.Call()
+		}
+	})
+}
+
+func systemDPI() int {
+	if pGetDpiForSystem.Find() == nil {
+		if dpi, _, _ := pGetDpiForSystem.Call(); dpi >= baseDPI {
+			return int(dpi)
+		}
+	}
+	return baseDPI
+}
+
+func dpiForMonitor(mon uintptr) int {
+	if mon != 0 && pGetDpiForMonitor.Find() == nil {
+		var dpiX, dpiY uint32
+		if hr, _, _ := pGetDpiForMonitor.Call(
+			mon, mdtEffectiveDPI, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY)),
+		); hr == 0 && dpiX >= baseDPI {
+			return int(dpiX)
+		}
+	}
+	return systemDPI()
+}
+
+func scaleDPI(px, dpi int) int {
+	if dpi <= 0 {
+		dpi = baseDPI
+	}
+	return (px*dpi + baseDPI/2) / baseDPI
+}
+
+func applySuggestedDPIRect(hwnd, lp uintptr) {
+	if lp == 0 {
+		return
+	}
+	var suggested winRect
+	_, _, _ = pRtlMoveMemory.Call(uintptr(unsafe.Pointer(&suggested)), lp, unsafe.Sizeof(suggested))
+	_, _, _ = pSetWindowPos.Call(
+		hwnd, 0,
+		uintptr(suggested.Left), uintptr(suggested.Top),
+		uintptr(suggested.Right-suggested.Left), uintptr(suggested.Bottom-suggested.Top),
+		swpNoZOrder|swpNoActivate,
+	)
+}
+
+func activeMonitorWorkAndDPI() (winRect, int) {
+	var pt winPoint
+	_, _, _ = pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	mon, _, _ := pMonitorFromPoint.Call(uintptr(uint32(pt.X))|uintptr(uint32(pt.Y))<<32, monitorDefaultToNearest)
+	if mon != 0 {
+		mi := monitorInfo{Size: uint32(unsafe.Sizeof(monitorInfo{}))}
+		if r, _, _ := pGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+			return mi.Work, dpiForMonitor(mon)
+		}
+	}
+	swRaw, _, _ := pGetSystemMetrics.Call(smCxScreen)
+	shRaw, _, _ := pGetSystemMetrics.Call(smCyScreen)
+	return winRect{Right: int32(swRaw), Bottom: int32(shRaw)}, systemDPI()
+}
+
 func runUI(pageURL, dataDir string, loadPrefs func() UIPrefs) {
+	enableHighDPIAwareness()
 	initWebViewCOM()
 
 	ui.pageURL, ui.dataDir, ui.loadPrefs = pageURL, dataDir, loadPrefs
@@ -410,6 +511,9 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		w.view.Resize()
 	case msg == wmMove && w != nil && w.view != nil:
 		w.view.NotifyParentWindowPositionChanged()
+	case msg == wmDpiChanged && w != nil:
+		applySuggestedDPIRect(hwnd, lp)
+		return 0
 	case msg == wmActivate && w != nil:
 		if wp&0xffff == waInactive {
 			if w.kind == winMini && !ui.prefs.MiniPinned {
@@ -485,24 +589,29 @@ func createWebWindow(kind winKind, accountID int64) *webWindow {
 }
 
 func createTopLevelHWND(kind winKind) uintptr {
+	work, dpi := activeMonitorWorkAndDPI()
 	if kind == winMini {
-		hwnd := createWin32Window(wsExToolWindow, "gamMini", "谷歌账号管理", wsPopup|wsClipChildren, 0, 0, miniWidth, miniHeight)
+		w := scaleDPI(miniWidth, dpi)
+		h := scaleDPI(miniHeight, dpi)
+		hwnd := createWin32Window(wsExToolWindow, "gamMini", "谷歌账号管理", wsPopup|wsClipChildren, 0, 0, uintptr(w), uintptr(h))
 		if hwnd != 0 {
 			corner := uint32(dwmwcRound)
 			_, _, _ = pDwmSetWindowAttribute.Call(hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&corner)), 4)
 		}
 		return hwnd
 	}
-	swRaw, _, _ := pGetSystemMetrics.Call(smCxScreen)
-	shRaw, _, _ := pGetSystemMetrics.Call(smCyScreen)
-	sw, sh := int(swRaw), int(shRaw)
+	workW := int(work.Right - work.Left)
+	workH := int(work.Bottom - work.Top)
 	wantW, wantH, title, offset := mainWidth, mainHeight, "谷歌账号管理", 0
 	if kind == winColab {
-		wantW, wantH, title, offset = colabWidth, colabHeight, "Colab A100 工作台 — 谷歌账号管理", 32
+		wantW, wantH, title, offset = colabWidth, colabHeight, "Colab A100 工作台 — 谷歌账号管理", colabWindowOffset
 	}
-	w, h := min(wantW, sw), min(wantH, sh-40)
-	x := max(0, min(sw-w, (sw-w)/2+offset))
-	y := max(0, min(sh-h, (sh-h)/2-20+offset))
+	w := min(scaleDPI(wantW, dpi), workW)
+	h := min(scaleDPI(wantH, dpi), max(1, workH-scaleDPI(windowWorkMarginY, dpi)))
+	off := scaleDPI(offset, dpi)
+	yBias := scaleDPI(windowCenterYBias, dpi)
+	x := int(work.Left) + max(0, min(workW-w, (workW-w)/2+off))
+	y := int(work.Top) + max(0, min(workH-h, (workH-h)/2-yBias+off))
 	return createWin32Window(0, "gamMain", title, wsOverlappedWindow|wsClipChildren, uintptr(x), uintptr(y), uintptr(w), uintptr(h))
 }
 
@@ -708,7 +817,7 @@ func toggleMini() {
 }
 
 func showMini() {
-	x, y := miniPosition() // 按点击时的鼠标位置算，创建 WebView2 要一两秒，期间鼠标可能已经移开
+	x, y, w, h := miniPosition() // 按点击时的鼠标位置与目标屏 DPI 算，创建 WebView2 要一两秒，期间鼠标可能已经移开
 	if ui.mini == nil {
 		if ui.creating {
 			return
@@ -724,7 +833,7 @@ func showMini() {
 	if ui.prefs.MiniPinned {
 		after = hwndTopmost
 	}
-	_, _, _ = pSetWindowPos.Call(ui.mini.hwnd, after, uintptr(x), uintptr(y), miniWidth, miniHeight, swpShowWindow)
+	_, _, _ = pSetWindowPos.Call(ui.mini.hwnd, after, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpShowWindow)
 	ui.mini.view.Show()
 	_, _, _ = pSetForegroundWindow.Call(ui.mini.hwnd)
 	ui.mini.view.Eval("window.gamMini && gamMini.onShow()")
@@ -740,9 +849,9 @@ func hideMini() {
 	ui.mini.view.Eval("window.gamMini && gamMini.onHide()")
 }
 
-// miniPosition 让小窗在鼠标（刚点过的托盘图标）旁弹出：任务栏在下方时往上弹，并保证不超出屏幕工作区。
+// miniPosition 让小窗在鼠标（刚点过的托盘图标）旁弹出：任务栏在下方时往上弹，按目标屏 DPI 缩放并保证不超出屏幕工作区。
 // 不用 Shell_NotifyIconGetRect：本机实测它给的位置和图标实际位置对不上（小窗弹到了另一块屏幕上）。
-func miniPosition() (int32, int32) {
+func miniPosition() (int32, int32, int32, int32) {
 	var pt winPoint
 	_, _, _ = pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	mi := monitorInfo{}
@@ -750,15 +859,18 @@ func miniPosition() (int32, int32) {
 	mon, _, _ := pMonitorFromPoint.Call(uintptr(uint32(pt.X))|uintptr(uint32(pt.Y))<<32, monitorDefaultToNearest)
 	_, _, _ = pGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi)))
 	work := mi.Work
-	const gap = 12
-	x := pt.X - miniWidth/2
+	dpi := dpiForMonitor(mon)
+	w := int32(scaleDPI(miniWidth, dpi))
+	h := int32(scaleDPI(miniHeight, dpi))
+	gap := int32(scaleDPI(miniGap, dpi))
+	x := pt.X - w/2
 	y := pt.Y + gap
 	if pt.Y > (mi.Monitor.Top+mi.Monitor.Bottom)/2 {
-		y = pt.Y - miniHeight - gap
+		y = pt.Y - h - gap
 	}
-	x = max(work.Left+gap, min(x, work.Right-miniWidth-gap))
-	y = max(work.Top+gap, min(y, work.Bottom-miniHeight-gap))
-	return x, y
+	x = max(work.Left+gap, min(x, work.Right-w-gap))
+	y = max(work.Top+gap, min(y, work.Bottom-h-gap))
+	return x, y, w, h
 }
 
 func showTrayMenu(hwnd uintptr) {
@@ -831,11 +943,20 @@ func removeTrayIcon() {
 	_, _, _ = pShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&d)))
 }
 
-// loadAppIcon 从 exe 的图标资源里按系统度量 metric 的两倍边长取图：程序没声明 DPI 感知，系统给的是 96 DPI 下的尺寸，
-// 取大一号再让系统缩小，高分屏上托盘和标题栏才不糊。没编进资源时返回 0（用系统默认图标）。
+// loadAppIcon 在 Per-Monitor DPI v2 下按系统当前物理 DPI 精确取出托盘与标题栏图标尺寸。
+// 没编进资源时返回 0（用系统默认图标）。
 func loadAppIcon(metric uintptr) uintptr {
-	m, _, _ := pGetSystemMetrics.Call(metric)
-	size := m * 2
+	dpi := systemDPI()
+	var size uintptr
+	if pGetSystemMetricsForDpi.Find() == nil {
+		size, _, _ = pGetSystemMetricsForDpi.Call(metric, uintptr(dpi))
+	}
+	if size == 0 {
+		size, _, _ = pGetSystemMetrics.Call(metric)
+	}
+	if size == 0 {
+		size = defaultAppIconSize
+	}
 	r, _, _ := pLoadImageW.Call(uintptr(ui.instance), appIconID, imageIcon, size, size, 0)
 	return r
 }
@@ -864,6 +985,7 @@ func uiApplyPrefs() {
 }
 
 func showError(msg string) {
+	enableHighDPIAwareness()
 	msgPtr, _ := windows.UTF16PtrFromString(msg)
 	titlePtr, _ := windows.UTF16PtrFromString("谷歌账号管理")
 	_, _, _ = pMessageBoxW.Call(0, uintptr(unsafe.Pointer(msgPtr)), uintptr(unsafe.Pointer(titlePtr)), mbIconError)

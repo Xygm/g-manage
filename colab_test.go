@@ -65,6 +65,28 @@ func TestParseColabCCUDetail(t *testing.T) {
 	if _, ok := parseColabCCUDetail("[-5,0,0,[]]"); ok {
 		t.Fatal("negative CU should fail")
 	}
+
+	// 官方 colab-cli /tun/m/ccu-info JSON 对象格式
+	objRaw := ")]}'\n{\"currentBalance\":2500.0,\"consumptionRateHourly\":13.08,\"assignmentsCount\":1,\"eligibleGpus\":[\"A100\",\"H100\"]}"
+	objD, ok := parseColabCCUDetail(objRaw)
+	if !ok || objD.CU != 2500 || objD.BurnRate == nil || *objD.BurnRate != 13.08 || objD.ActiveRuntimes == nil || *objD.ActiveRuntimes != 1 || len(objD.GPUs) != 2 {
+		t.Fatalf("expected colab-cli JSON object parse ok, got %+v ok=%v", objD, ok)
+	}
+
+	// 官方 colab-vscode v1/user-info JSON 对象格式
+	vscRaw := `{"paidComputeUnitsBalance":420.5,"consumptionRateHourly":0,"assignmentsCount":0,"eligibleAccelerators":[{"variant":"VARIANT_GPU","models":["a100","t4"]},{"variant":"VARIANT_TPU","models":["V5E1"]}]}`
+	vscD, ok := parseColabCCUDetail(vscRaw)
+	if !ok || vscD.CU != 420.5 || len(vscD.GPUs) != 2 || vscD.GPUs[0] != "A100" {
+		t.Fatalf("expected colab-vscode JSON object parse ok, got %+v ok=%v", vscD, ok)
+	}
+
+	// 官方 HIGH_MEM_MACHINES 白名单校验（仅 A100/T4 支持 shape=hm，H100/L4/G4 不传 shape=hm 防 400）
+	if !colabSupportsHighMemParam("A100") || !colabSupportsHighMemParam("T4") {
+		t.Fatal("A100 and T4 should support shape=hm")
+	}
+	if colabSupportsHighMemParam("H100") || colabSupportsHighMemParam("L4") || colabSupportsHighMemParam("G4") {
+		t.Fatal("H100/L4/G4 must not send shape=hm")
+	}
 }
 
 func TestValidateColabBookmarkURL(t *testing.T) {

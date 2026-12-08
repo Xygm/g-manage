@@ -109,7 +109,7 @@
 
 @theme inline {
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
-  --font-mono: "SF Mono", ui-monospace, "Cascadia Mono", "Fira Code", Menlo, Consolas, monospace;
+  --font-mono: "SF Mono", "Cascadia Mono", "JetBrains Mono", "Fira Code", Menlo, Consolas, ui-monospace, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", monospace;
 
   --color-tray: var(--tray);
   --color-tray-deep: var(--tray-deep);

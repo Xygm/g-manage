@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +34,8 @@ const (
 	maxColabConsoleLines     = 160
 	colabTokenRefreshAge     = 40 * time.Minute
 	colabStopTimeout         = 25 * time.Second
+	colabGPUProbeTimeout     = 45 * time.Second
+	colabDriveMountTimeout   = 35 * time.Second
 	colabExecQueueSize       = 4
 	colabGPUProbeCmd         = "!nvidia-smi --query-gpu=name,memory.total --format=csv,noheader"
 )
@@ -57,6 +60,7 @@ type ColabSessionConfig struct {
 	CheckpointDir string          `json:"checkpoint_dir"`
 	StartupCode   string          `json:"startup_code"`
 	Cells         []ColabCellSpec `json:"cells"`
+	RuntimeJSON   string          `json:"-"`
 	AutoResume    bool            `json:"auto_resume"`
 	CreatedAt     int64           `json:"created_at"`
 	UpdatedAt     int64           `json:"updated_at"`
@@ -83,10 +87,12 @@ type ColabSessionView struct {
 	NextRetryAt    int64           `json:"next_retry_at,omitempty"`
 	AttemptCount   int             `json:"attempt_count"`
 	ReconnectCount int             `json:"reconnect_count"`
-	LastError      string          `json:"last_error,omitempty"`
-	Cells          []ColabCellView `json:"cells"`
-	Logs           []string        `json:"logs"`
-	UpdatedAt      int64           `json:"updated_at"`
+	LastError      string                 `json:"last_error,omitempty"`
+	Cells          []ColabCellView        `json:"cells"`
+	Logs           []string               `json:"logs"`
+	Workload       *ColabWorkloadSnapshot `json:"workload,omitempty"`
+	PendingInput   *ColabPendingInput     `json:"pending_input,omitempty"`
+	UpdatedAt      int64                  `json:"updated_at"`
 }
 
 type colabSessionStartRequest struct {
@@ -99,6 +105,8 @@ type colabSessionStartRequest struct {
 	StartupCode   string          `json:"startup_code"`
 	Cells         []ColabCellSpec `json:"cells,omitempty"`
 	AutoResume    *bool           `json:"auto_resume,omitempty"`
+	ConnectOnly   bool            `json:"connect_only,omitempty"`
+	ForceNew      bool            `json:"force_new,omitempty"`
 }
 
 type colabSessionStopRequest struct {
@@ -117,7 +125,7 @@ func scanColabSessionConfig(row interface{ Scan(...any) error }) (ColabSessionCo
 	var cellsJSON string
 	err := row.Scan(
 		&c.ID, &c.AccountID, &c.Name, &c.GPU, &highRAM, &mountDrive,
-		&c.CheckpointDir, &c.StartupCode, &cellsJSON, &autoResume, &c.CreatedAt, &c.UpdatedAt,
+		&c.CheckpointDir, &c.StartupCode, &cellsJSON, &c.RuntimeJSON, &autoResume, &c.CreatedAt, &c.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ColabSessionConfig{}, errColabSessionNotFound
@@ -161,7 +169,7 @@ func (s *Store) UpsertColabSessionConfig(c ColabSessionConfig) (ColabSessionConf
 		return ColabSessionConfig{}, err
 	}
 	return scanColabSessionConfig(s.db.QueryRow(
-		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, auto_resume, created_at, updated_at
+		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, runtime_json, auto_resume, created_at, updated_at
 		 FROM colab_sessions WHERE account_id = ?`, c.AccountID,
 	))
 }
@@ -170,7 +178,7 @@ func (s *Store) GetColabSessionConfigByAccount(accountID int64) (ColabSessionCon
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return scanColabSessionConfig(s.db.QueryRow(
-		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, auto_resume, created_at, updated_at
+		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, runtime_json, auto_resume, created_at, updated_at
 		 FROM colab_sessions WHERE account_id = ?`, accountID,
 	))
 }
@@ -179,7 +187,7 @@ func (s *Store) ListColabSessionConfigs() ([]ColabSessionConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(
-		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, auto_resume, created_at, updated_at
+		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, runtime_json, auto_resume, created_at, updated_at
 		 FROM colab_sessions ORDER BY updated_at DESC, id DESC`,
 	)
 	if err != nil {
@@ -201,6 +209,13 @@ func (s *Store) DeleteColabSessionConfigByAccount(accountID int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`DELETE FROM colab_sessions WHERE account_id = ?`, accountID)
+	return err
+}
+
+func (s *Store) SaveColabSessionRuntimeJSON(accountID int64, runtimeJSON string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE colab_sessions SET runtime_json = ? WHERE account_id = ?`, runtimeJSON, accountID)
 	return err
 }
 
@@ -231,21 +246,36 @@ type colabLiveSession struct {
 	reconnectCount  int
 	execSeq         int
 	lastError       string
-	cells           []ColabCellView
-	logs            []string
-	updatedAt       int64
-	cellInterrupted bool
+	cells            []ColabCellView
+	logs             []string
+	workload         *ColabWorkloadSnapshot
+	connectOnly      bool
+	forceNew         bool
+	targetEndpoint   string
+	targetKernelID   string
+	reattachCellID   string
+	excludeEndpoints map[string]bool
+	pendingInput     *ColabPendingInput
+	updatedAt        int64
+	cellInterrupted  bool
+	persistDirty     bool
+	persistTimer     *time.Timer
+	lastPersistAt    time.Time
 
 	cancel     context.CancelFunc
 	cellCancel context.CancelFunc
 	done       chan struct{}
 	execCh     chan colabExecTask
+	stdinCh    chan string
 }
 
 type colabRuntimeManager struct {
-	app      *App
-	mu       sync.Mutex
-	sessions map[int64]*colabLiveSession
+	app              *App
+	mu               sync.Mutex
+	sessions         map[int64]*colabLiveSession
+	workloads        map[int64]*ColabWorkloadSnapshot
+	inspectorKernels map[string]string
+	tailers          map[int64]*colabExternalTailer
 }
 
 func (a *App) colabManager() *colabRuntimeManager {
@@ -253,8 +283,11 @@ func (a *App) colabManager() *colabRuntimeManager {
 	defer a.mu.Unlock()
 	if a.colabRT == nil {
 		a.colabRT = &colabRuntimeManager{
-			app:      a,
-			sessions: map[int64]*colabLiveSession{},
+			app:              a,
+			sessions:         map[int64]*colabLiveSession{},
+			workloads:        map[int64]*ColabWorkloadSnapshot{},
+			inspectorKernels: map[string]string{},
+			tailers:          map[int64]*colabExternalTailer{},
 		}
 	}
 	return a.colabRT
@@ -298,6 +331,11 @@ func (m *colabRuntimeManager) setStatus(s *colabLiveSession, status, text string
 func (m *colabRuntimeManager) snapshotLocked(s *colabLiveSession) ColabSessionView {
 	logsCopy := make([]string, len(s.logs))
 	copy(logsCopy, s.logs)
+	var pendingCopy *ColabPendingInput
+	if s.pendingInput != nil {
+		cp := *s.pendingInput
+		pendingCopy = &cp
+	}
 	return ColabSessionView{
 		AccountID:      s.cfg.AccountID,
 		Email:          s.email,
@@ -322,6 +360,8 @@ func (m *colabRuntimeManager) snapshotLocked(s *colabLiveSession) ColabSessionVi
 		LastError:      s.lastError,
 		Cells:          cloneCellViews(s.cells),
 		Logs:           logsCopy,
+		Workload:       m.mergeTailerIntoSnapshotLocked(s.cfg.AccountID, s.workload),
+		PendingInput:   pendingCopy,
 		UpdatedAt:      s.updatedAt,
 	}
 }
@@ -343,8 +383,17 @@ func (m *colabRuntimeManager) viewFor(acc Account, cfg ColabSessionConfig) Colab
 	defer m.mu.Unlock()
 	if s, ok := m.sessions[acc.ID]; ok {
 		s.email = acc.Email
+		if s.workload == nil && m.workloads[acc.ID] != nil {
+			s.workload = m.workloads[acc.ID]
+		}
 		return m.snapshotLocked(s)
 	}
+	wl := m.mergeTailerIntoSnapshotLocked(acc.ID, m.workloads[acc.ID])
+	attachURL := ""
+	if wl != nil {
+		attachURL = wl.AttachURL
+	}
+	cells, logs := restorePersistedCellsAndLogs(cfg)
 	return ColabSessionView{
 		AccountID:     acc.ID,
 		Email:         acc.Email,
@@ -357,8 +406,10 @@ func (m *colabRuntimeManager) viewFor(acc Account, cfg ColabSessionConfig) Colab
 		AutoResume:    cfg.AutoResume,
 		Status:        colabStatusIdle,
 		StatusText:    "未启动",
-		Cells:         buildInitialCellViews(cfg.Cells),
-		Logs:          []string{},
+		AttachURL:     attachURL,
+		Cells:         cells,
+		Logs:          logs,
+		Workload:      wl,
 		UpdatedAt:     cfg.UpdatedAt,
 	}
 }
@@ -376,42 +427,89 @@ func (m *colabRuntimeManager) listViews() ([]ColabSessionView, error) {
 	for _, acc := range accs {
 		byID[acc.ID] = acc
 	}
+	seen := make(map[int64]bool, len(cfgs))
 	out := make([]ColabSessionView, 0, len(cfgs))
 	for _, cfg := range cfgs {
 		acc, ok := byID[cfg.AccountID]
 		if !ok {
 			continue
 		}
+		seen[cfg.AccountID] = true
 		out = append(out, m.viewFor(acc, cfg))
+	}
+	m.mu.Lock()
+	extraIDs := make([]int64, 0, len(m.workloads))
+	for id := range m.workloads {
+		if !seen[id] {
+			extraIDs = append(extraIDs, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range extraIDs {
+		if acc, ok := byID[id]; ok {
+			out = append(out, m.viewForAccount(acc))
+		}
 	}
 	return out, nil
 }
 
 func (m *colabRuntimeManager) startSession(acc Account, cfg ColabSessionConfig) ColabSessionView {
-	return m.startSessionWithInitialCell(acc, cfg, "")
+	return m.startSessionWithOptions(acc, cfg, "", false, false)
 }
 
 func (m *colabRuntimeManager) startSessionWithInitialCell(acc Account, cfg ColabSessionConfig, onlyCellID string) ColabSessionView {
+	return m.startSessionWithOptions(acc, cfg, onlyCellID, false, false)
+}
+
+func (m *colabRuntimeManager) startSessionWithOptions(acc Account, cfg ColabSessionConfig, onlyCellID string, connectOnly, forceNew bool) ColabSessionView {
+	return m.startSessionInternal(acc, cfg, onlyCellID, connectOnly, forceNew, "")
+}
+
+func (m *colabRuntimeManager) startSessionOnEndpoint(acc Account, cfg ColabSessionConfig, targetEndpoint string) ColabSessionView {
+	return m.startSessionInternal(acc, cfg, "", true, false, strings.TrimSpace(targetEndpoint))
+}
+
+func (m *colabRuntimeManager) startSessionInternal(acc Account, cfg ColabSessionConfig, onlyCellID string, connectOnly, forceNew bool, targetEndpoint string) ColabSessionView {
 	m.stopRunnerOnly(acc.ID)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	now := time.Now().Unix()
+	m.mu.Lock()
+	prevWorkload := m.workloads[acc.ID]
+	m.mu.Unlock()
+	restoredCells, restoredLogs, restoredSeq := restoreForNewLiveSession(cfg)
 	live := &colabLiveSession{
-		cfg:           cfg,
-		email:         acc.Email,
-		status:        colabStatusStarting,
-		statusText:    fmt.Sprintf("正在为 %s 申请 %s GPU...", acc.Email, cfg.GPU),
-		initialCellID: onlyCellID,
-		startedAt:     now,
-		updatedAt:     now,
-		cells:         buildInitialCellViews(cfg.Cells),
-		logs:          []string{},
-		cancel:        cancel,
-		done:          make(chan struct{}),
-		execCh:        make(chan colabExecTask, colabExecQueueSize),
+		cfg:            cfg,
+		email:          acc.Email,
+		status:         colabStatusStarting,
+		statusText:     fmt.Sprintf("正在为 %s 连接 %s GPU...", acc.Email, cfg.GPU),
+		initialCellID:  onlyCellID,
+		connectOnly:    connectOnly,
+		forceNew:       forceNew,
+		targetEndpoint: targetEndpoint,
+		startedAt:      now,
+		updatedAt:      now,
+		execSeq:        restoredSeq,
+		cells:          restoredCells,
+		logs:           restoredLogs,
+		workload:       prevWorkload,
+		cancel:         cancel,
+		done:           make(chan struct{}),
+		execCh:         make(chan colabExecTask, colabExecQueueSize),
+		stdinCh:        make(chan string, 1),
 	}
 	m.mu.Lock()
-	m.appendLogLocked(live, fmt.Sprintf("任务启动：目标 %s%s（单号托管，绝不自动换号）", cfg.GPU, map[bool]string{true: " · 高内存", false: ""}[cfg.HighRAM]))
+	modeHint := "单号托管，绝不自动换号"
+	if targetEndpoint != "" {
+		modeHint = "切换绑定目标实例 " + targetEndpoint + "（不自动执行单元格）"
+	} else if forceNew && connectOnly {
+		modeHint = "提前另开新实例热备模式，保留旧实例且不自动执行单元格"
+	} else if connectOnly {
+		modeHint = "仅连接待命模式，不自动执行单元格"
+	} else if forceNew {
+		modeHint = "提前另开新实例热备模式，保留已有旧实例不中断"
+	}
+	m.appendLogLocked(live, fmt.Sprintf("任务启动：目标 %s%s（%s）", cfg.GPU, map[bool]string{true: " · 高内存", false: ""}[cfg.HighRAM], modeHint))
 	m.sessions[acc.ID] = live
 	view := m.snapshotLocked(live)
 	m.mu.Unlock()
@@ -474,13 +572,14 @@ func (m *colabRuntimeManager) stopSession(accountID int64, unassign bool) (Colab
 	}
 	var releaseErr error
 	if unassign && endpoint != "" {
+		m.stopTailerForEndpoint(accountID, endpoint)
 		releaseErr = m.releaseCloudRuntime(acc, endpoint, runtimeURL, proxyToken, kernelID)
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if live != nil {
 		live.endpoint, live.runtimeURL, live.proxyToken, live.kernelID, live.attachURL = "", "", "", "", ""
+		live.activeCellID = ""
 		live.nextRetryAt = 0
 		if releaseErr != nil {
 			live.status = colabStatusError
@@ -491,18 +590,30 @@ func (m *colabRuntimeManager) stopSession(accountID int64, unassign bool) (Colab
 			live.status = colabStatusIdle
 			live.lastError = ""
 			live.statusText = "已停止并释放 GPU"
+			if unassign {
+				live.workload = nil
+				delete(m.workloads, accountID)
+				if endpoint != "" {
+					delete(m.inspectorKernels, endpoint)
+				}
+			}
 			m.appendLogLocked(live, "已彻底销毁云端 GPU 实例，停止扣费")
 		}
-		return m.snapshotLocked(live), releaseErr
+		view := m.snapshotLocked(live)
+		m.mu.Unlock()
+		m.flushPersistedRuntime(live)
+		return view, releaseErr
 	}
+	m.mu.Unlock()
 	if cfgErr != nil {
 		return ColabSessionView{AccountID: acc.ID, Email: acc.Email, Status: colabStatusIdle, StatusText: "未启动", Logs: []string{}}, nil
 	}
+	cells, logs := restorePersistedCellsAndLogs(cfg)
 	return ColabSessionView{
 		AccountID: acc.ID, Email: acc.Email, Name: cfg.Name, GPU: cfg.GPU, HighRAM: cfg.HighRAM,
 		MountDrive: cfg.MountDrive, CheckpointDir: cfg.CheckpointDir, StartupCode: cfg.StartupCode,
 		AutoResume: cfg.AutoResume, Status: colabStatusIdle, StatusText: "已停止",
-		Cells: buildInitialCellViews(cfg.Cells), Logs: []string{}, UpdatedAt: cfg.UpdatedAt,
+		Cells: cells, Logs: logs, UpdatedAt: cfg.UpdatedAt,
 	}, nil
 }
 
@@ -578,11 +689,13 @@ func (m *colabRuntimeManager) tryQueueCellRun(accountID int64, cellID string, ru
 func (m *colabRuntimeManager) getAttachURL(accountID int64) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	live, ok := m.sessions[accountID]
-	if !ok || strings.TrimSpace(live.attachURL) == "" {
-		return "", errors.New("当前尚未分配到运行中的云端实例，暂不可浏览器接管")
+	if live, ok := m.sessions[accountID]; ok && strings.TrimSpace(live.attachURL) != "" {
+		return live.attachURL, nil
 	}
-	return live.attachURL, nil
+	if wl := m.workloads[accountID]; wl != nil && strings.TrimSpace(wl.AttachURL) != "" {
+		return wl.AttachURL, nil
+	}
+	return "", errors.New("当前尚未分配到运行中的云端实例，暂不可浏览器接管")
 }
 
 /* ───────── 后台状态机主循环 ───────── */
@@ -602,6 +715,7 @@ type colabLoopSessionState struct {
 func (m *colabRuntimeManager) runSessionLoop(ctx context.Context, live *colabLiveSession) {
 	defer notePanic("Colab 托管调度")
 	defer close(live.done)
+	defer m.flushPersistedRuntime(live)
 
 	for {
 		if ctx.Err() != nil {
@@ -659,15 +773,14 @@ func (m *colabRuntimeManager) acquireAndPrepareRuntime(ctx context.Context, live
 	if err != nil {
 		return nil, false, err
 	}
-	m.setStatus(live, colabStatusStarting, fmt.Sprintf("正在请求 %s%s...", cfg.GPU, map[bool]string{true: " 高内存", false: ""}[cfg.HighRAM]))
-	asgn, err := cli.assignRuntime(ctx, accessToken, nbh, cfg.GPU, cfg.HighRAM)
+	asgn, err := m.acquireTargetOrAssign(ctx, live, cli, accessToken, nbh, cfg)
 	if err != nil {
 		if errors.Is(err, errColabOutOfStock) {
 			return nil, true, err
 		}
 		return nil, false, err
 	}
-	kernelID, err := ensureColabJupyterKernel(ctx, g, asgn.RuntimeProxyInfo.URL, asgn.RuntimeProxyInfo.Token)
+	kernelID, err := m.acquireOrEnsureKernel(ctx, live, g, asgn.RuntimeProxyInfo.URL, asgn.RuntimeProxyInfo.Token)
 	if err != nil {
 		_ = cli.unassignRuntime(context.Background(), accessToken, asgn.Endpoint)
 		return nil, true, fmt.Errorf("%w（内核初始化超时：%v）", errColabOutOfStock, err)
@@ -680,6 +793,84 @@ func (m *colabRuntimeManager) acquireAndPrepareRuntime(ctx context.Context, live
 		accessToken: accessToken, tokenFetched: time.Now(),
 		assignment: asgn, kernelID: kernelID,
 	}, false, nil
+}
+
+func (m *colabRuntimeManager) acquireTargetOrAssign(
+	ctx context.Context,
+	live *colabLiveSession,
+	cli *colabTunnelClient,
+	accessToken, nbh string,
+	cfg ColabSessionConfig,
+) (colabAssignment, error) {
+	m.mu.Lock()
+	targetEp := live.targetEndpoint
+	m.mu.Unlock()
+	if targetEp != "" {
+		m.setStatus(live, colabStatusStarting, fmt.Sprintf("正在绑定并接入指定实例 %s...", targetEp))
+		m.appendLog(live, "正在切换到指定云端实例："+targetEp)
+		if items, err := cli.listAssignments(ctx, accessToken); err == nil {
+			for _, it := range items {
+				if it.Endpoint == targetEp && it.RuntimeProxyInfo.URL != "" {
+					it.Adopted = true
+					return it, nil
+				}
+			}
+		}
+		m.mu.Lock()
+		live.targetEndpoint = ""
+		m.mu.Unlock()
+		return colabAssignment{}, errors.New("目标云端实例已不存在，无法绑定切换")
+	}
+	exclude := m.captureExcludedEndpoints(ctx, live, cli, accessToken)
+	shapeLabel := map[bool]string{true: " 高内存", false: ""}[cfg.HighRAM]
+	if len(exclude) > 0 {
+		m.setStatus(live, colabStatusStarting, fmt.Sprintf("正在保留旧实例并另开全新 %s%s 实例（通常需 20~90 秒）...", cfg.GPU, shapeLabel))
+		m.appendLog(live, fmt.Sprintf("跳过已有 %d 台旧实例，正在向 Google Colab 额外申请全新 %s%s 热备实例...", len(exclude), cfg.GPU, shapeLabel))
+	} else {
+		m.setStatus(live, colabStatusStarting, fmt.Sprintf("正在申请并冷启动 %s%s 实例（通常需 20~90 秒）...", cfg.GPU, shapeLabel))
+		m.appendLog(live, fmt.Sprintf("正在向 Google Colab 申请分配 %s%s 实例（冷启动通常需 20~90 秒，请稍候）...", cfg.GPU, shapeLabel))
+	}
+	return cli.assignRuntimeWithExclude(ctx, accessToken, nbh, cfg.GPU, cfg.HighRAM, exclude)
+}
+
+func (m *colabRuntimeManager) captureExcludedEndpoints(
+	ctx context.Context,
+	live *colabLiveSession,
+	cli *colabTunnelClient,
+	accessToken string,
+) map[string]bool {
+	m.mu.Lock()
+	needCapture := live.forceNew
+	var out map[string]bool
+	if !needCapture && len(live.excludeEndpoints) > 0 {
+		out = make(map[string]bool, len(live.excludeEndpoints))
+		for k, v := range live.excludeEndpoints {
+			out[k] = v
+		}
+	}
+	m.mu.Unlock()
+	if !needCapture {
+		return out
+	}
+	captured := map[string]bool{}
+	if items, err := cli.listAssignments(ctx, accessToken); err == nil {
+		for _, it := range items {
+			if ep := strings.TrimSpace(it.Endpoint); ep != "" {
+				captured[ep] = true
+			}
+		}
+	}
+	if len(captured) > 0 {
+		out = make(map[string]bool, len(captured))
+		for k, v := range captured {
+			out[k] = v
+		}
+	}
+	m.mu.Lock()
+	live.forceNew = false
+	live.excludeEndpoints = captured
+	m.mu.Unlock()
+	return out
 }
 
 func (m *colabRuntimeManager) prepareAccountAuth(ctx context.Context, accountID int64) (Account, Settings, *googleClient, string, error) {
@@ -718,9 +909,15 @@ func (m *colabRuntimeManager) recordAssignedRuntime(live *colabLiveSession, asgn
 	live.nextRetryAt = 0
 	live.lastError = ""
 	live.status = colabStatusExecuting
-	live.statusText = fmt.Sprintf("已分配 %s，正在验卡并执行初始化...", live.cfg.GPU)
-	m.appendLogLocked(live, fmt.Sprintf("分配成功：%s（内核 %s）", asgn.Endpoint, kernelID))
+	if asgn.Adopted {
+		live.statusText = fmt.Sprintf("已复用运行中 %s，正在验卡并执行初始化...", live.cfg.GPU)
+		m.appendLogLocked(live, fmt.Sprintf("检测到该账号已有运行中的 %s 实例，已直接复用接管：%s（独立内核 %s）", live.cfg.GPU, asgn.Endpoint, kernelID))
+	} else {
+		live.statusText = fmt.Sprintf("已分配新 %s，正在验卡并执行初始化...", live.cfg.GPU)
+		m.appendLogLocked(live, fmt.Sprintf("新实例分配成功：%s（内核 %s）", asgn.Endpoint, kernelID))
+	}
 	m.mu.Unlock()
+	m.flushPersistedRuntime(live)
 }
 
 func (m *colabRuntimeManager) waitHuntRetry(ctx context.Context, live *colabLiveSession, cause error) bool {
@@ -793,31 +990,23 @@ func (m *colabRuntimeManager) driveAssignedRuntime(ctx context.Context, live *co
 }
 
 func (m *colabRuntimeManager) runInitialPipeline(ctx context.Context, live *colabLiveSession, st *colabLoopSessionState) error {
+	if reattachID := m.consumeReattachCellID(live); reattachID != "" {
+		return m.watchReattachedLiveCell(ctx, live, st, reattachID)
+	}
 	cfg := m.liveConfig(live)
-	// 1. 实测 nvidia-smi 硬件卡型
-	var gpuLines []string
-	if err := m.execWithHeartbeat(ctx, live, st, colabGPUProbeCmd, func(line string) {
-		gpuLines = append(gpuLines, line)
-		m.appendLog(live, line)
-	}); err != nil {
+	if err := m.runGPUProbeStep(ctx, live, st); err != nil {
 		return err
 	}
-	if len(gpuLines) > 0 {
-		m.mu.Lock()
-		live.assignedGPU = strings.TrimSpace(gpuLines[0])
-		m.mu.Unlock()
+	m.refreshLiveWorkload(ctx, live, st)
+	m.mu.Lock()
+	connectOnly := live.connectOnly
+	m.mu.Unlock()
+	if connectOnly {
+		m.appendLog(live, "GPU 实例已就绪并开启心跳保活，请点击下方单元格 ▶ 手动运行（未自动执行单元格）")
+		return nil
 	}
-	// 2. 可选 Google Drive 断点续训助手
 	if cfg.MountDrive {
-		st.mu.Lock()
-		tok, ep := st.accessToken, st.assignment.Endpoint
-		st.mu.Unlock()
-		if err := st.cli.propagateDriveCredentials(ctx, tok, ep); err != nil {
-			m.appendLog(live, "提示：无头云盘凭据同步未生效，如需挂载 Drive 可点「浏览器接管」授权一次")
-		}
-		if err := m.execWithHeartbeat(ctx, live, st, buildManagedDrivePrelude(cfg.CheckpointDir), func(line string) {
-			m.appendLog(live, line)
-		}); err != nil && errors.Is(err, errColabKernelDisconnected) {
+		if err := m.runDriveMountStep(ctx, live, st, cfg.CheckpointDir); err != nil {
 			return err
 		}
 	}
@@ -841,6 +1030,75 @@ func (m *colabRuntimeManager) runInitialPipeline(ctx context.Context, live *cola
 			return err
 		}
 		m.appendLog(live, "启动脚本执行完成")
+	}
+	return nil
+}
+
+func (m *colabRuntimeManager) runGPUProbeStep(ctx context.Context, live *colabLiveSession, st *colabLoopSessionState) error {
+	probeCtx, cancel := context.WithTimeout(ctx, colabGPUProbeTimeout)
+	defer cancel()
+	var gpuLines []string
+	err := m.execWithHeartbeat(probeCtx, live, st, colabGPUProbeCmd, func(line string) {
+		gpuLines = append(gpuLines, line)
+		m.appendLog(live, line)
+	})
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return fmt.Errorf("%w（nvidia-smi 验卡超时）", errColabKernelDisconnected)
+		}
+		return err
+	}
+	if len(gpuLines) > 0 {
+		gpuInfo := strings.TrimSpace(gpuLines[0])
+		m.mu.Lock()
+		live.assignedGPU = gpuInfo
+		m.mu.Unlock()
+		m.appendLog(live, "硬件验卡通过："+gpuInfo)
+	}
+	m.setStatus(live, colabStatusExecuting, "硬件验卡完成，正在准备运行环境并执行单元格...")
+	return nil
+}
+
+func (m *colabRuntimeManager) makeDriveColabReqHandler(
+	live *colabLiveSession,
+	st *colabLoopSessionState,
+) func(context.Context, jupyterEnvelope) error {
+	var propOnce sync.Once
+	return func(reqCtx context.Context, env jupyterEnvelope) error {
+		var payload struct {
+			Request struct {
+				AuthType string `json:"authType"`
+			} `json:"request"`
+		}
+		if json.Unmarshal(env.Content, &payload) == nil && payload.Request.AuthType == "dfs_ephemeral" {
+			propOnce.Do(func() {
+				st.mu.Lock()
+				tok, ep := st.accessToken, st.assignment.Endpoint
+				st.mu.Unlock()
+				if err := st.cli.propagateDriveCredentials(reqCtx, tok, ep); err != nil {
+					m.appendLog(live, "提示："+err.Error()+"（将自动回退本地目录继续执行，不阻塞单元格）")
+				}
+			})
+		}
+		return nil
+	}
+}
+
+func (m *colabRuntimeManager) runDriveMountStep(ctx context.Context, live *colabLiveSession, st *colabLoopSessionState, ckptDir string) error {
+	driveCtx, cancel := context.WithTimeout(ctx, colabDriveMountTimeout)
+	defer cancel()
+
+	err := m.execRichWithHeartbeat(driveCtx, live, st, buildManagedDrivePrelude(ckptDir), jupyterOutputCallbacks{
+		onLine:         func(line string) { m.appendLog(live, line) },
+		onColabRequest: m.makeDriveColabReqHandler(live, st),
+	})
+	if err != nil {
+		if errors.Is(err, errColabKernelDisconnected) {
+			return err
+		}
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			m.appendLog(live, "提示：Google Drive 挂载等待超时，已跳过并继续执行后续单元格")
+		}
 	}
 	return nil
 }
@@ -971,6 +1229,7 @@ func (m *colabRuntimeManager) runIdleHeartbeatLoop(ctx context.Context, live *co
 			if !alive {
 				return true, errColabKernelDisconnected
 			}
+			m.refreshLiveWorkload(ctx, live, st)
 		}
 	}
 }
@@ -1042,8 +1301,10 @@ func (a *App) startSavedColabSessionAfterAuth(accountID int64) error {
 func (a *App) cleanupAccountColabSession(accountID int64) {
 	_, _ = a.colabManager().stopSession(accountID, true)
 	m := a.colabManager()
+	m.stopTailer(accountID)
 	m.mu.Lock()
 	delete(m.sessions, accountID)
+	delete(m.workloads, accountID)
 	m.mu.Unlock()
 	_ = a.store.DeleteColabSessionConfigByAccount(accountID)
 }
@@ -1167,7 +1428,7 @@ func (a *App) startColabSessionHandler(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	view := a.colabManager().startSession(acc, savedCfg)
+	view := a.colabManager().startSessionWithOptions(acc, savedCfg, "", req.ConnectOnly, req.ForceNew)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"needs_auth": false,
 		"session":    view,
@@ -1234,10 +1495,21 @@ func (a *App) openColabSessionBrowserHandler(w http.ResponseWriter, r *http.Requ
 		writeErr(w, err)
 		return
 	}
-	attachURL, err := a.colabManager().getAttachURL(accountID)
-	if err != nil {
-		writeErr(w, err)
-		return
+	var req struct {
+		Endpoint string `json:"endpoint"`
+	}
+	if r.Body != nil {
+		_ = readJSON(w, r, &req)
+	}
+	var attachURL string
+	if ep := strings.TrimSpace(req.Endpoint); ep != "" {
+		attachURL = buildColabDirectAttachURL(colabBaseURL, ep)
+	} else {
+		attachURL, err = a.colabManager().getAttachURL(accountID)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
 	}
 	warning, err := a.launchColabBrowser(acc, attachURL)
 	if err != nil {

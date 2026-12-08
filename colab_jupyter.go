@@ -33,13 +33,19 @@ const (
 	colabWSPingInterval      = 25 * time.Second
 	colabKernelBootRetries   = 3
 	colabKernelBootRetryWait = 1500 * time.Millisecond
+	colabKernelReadyTimeout  = 25 * time.Second
 	colabJupyterProtocolVer  = "5.3"
 	colabKernelNamePython3   = "python3"
+	colabDefaultBinMinBufs   = 2
+	colabV1BinMinParts       = 4
 )
 
 var (
 	errColabKernelDisconnected = errors.New("Colab 云端内核连接已断开")
 	ansiEscapeRe               = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	colabKernelReadyProbeWait  = 1500 * time.Millisecond
+	colabKernelIdleDrainWait   = 150 * time.Millisecond
+	colabExecCompanionGrace    = 10 * time.Second
 )
 
 type bufferedNetConn struct {
@@ -209,6 +215,27 @@ func applyConnDeadline(ctx context.Context, conn net.Conn, fallback time.Duratio
 
 /* ───────── 远程 TLS / Plain WebSocket 握手（复用 cdp.go wsConn） ───────── */
 
+func resolveEffectiveWSProxy(proxyRaw string, wsURL *url.URL) string {
+	if p := strings.TrimSpace(proxyRaw); p != "" {
+		return p
+	}
+	if wsURL == nil {
+		return ""
+	}
+	probe := *wsURL
+	switch probe.Scheme {
+	case "wss":
+		probe.Scheme = "https"
+	case "ws":
+		probe.Scheme = "http"
+	}
+	proxyURL, err := http.ProxyFromEnvironment(&http.Request{URL: &probe})
+	if err != nil || proxyURL == nil {
+		return ""
+	}
+	return proxyURL.String()
+}
+
 func dialColabWS(ctx context.Context, proxyRaw, rawURL string, headers map[string]string) (*wsConn, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -226,7 +253,8 @@ func dialColabWS(ctx context.Context, proxyRaw, rawURL string, headers map[strin
 		}
 	}
 	targetAddr := net.JoinHostPort(u.Hostname(), port)
-	conn, err := dialColabTCP(ctx, proxyRaw, targetAddr)
+	effectiveProxy := resolveEffectiveWSProxy(proxyRaw, u)
+	conn, err := dialColabTCP(ctx, effectiveProxy, targetAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -286,8 +314,20 @@ func upgradeRemoteWS(ctx context.Context, conn net.Conn, u *url.URL, headers map
 /* ───────── Jupyter Kernel REST 生命周期 ───────── */
 
 type jupyterKernelInfo struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	ExecutionState string `json:"execution_state"`
+	Connections    int    `json:"connections"`
+}
+
+// isReusableIdleKernel 仅复用无外部连接占用且处于空闲态的存量内核；
+// 若内核正处于 busy 或已被浏览器 Notebook 会话占用（connections > 0），一律新建独立内核，避免排死在网页阻塞格后或互相串扰。
+func isReusableIdleKernel(k jupyterKernelInfo) bool {
+	if strings.TrimSpace(k.ID) == "" || k.Connections > 0 {
+		return false
+	}
+	state := strings.ToLower(strings.TrimSpace(k.ExecutionState))
+	return state == "" || state == "idle"
 }
 
 func doJupyterKernelReq(ctx context.Context, g *googleClient, method, fullURL, proxyToken string, body []byte) ([]byte, int, error) {
@@ -339,7 +379,7 @@ func getOrCreateKernelOnce(ctx context.Context, g *googleClient, endpoint, proxy
 		var list []jupyterKernelInfo
 		if json.Unmarshal(raw, &list) == nil {
 			for _, k := range list {
-				if strings.TrimSpace(k.ID) != "" {
+				if isReusableIdleKernel(k) {
 					return k.ID, nil
 				}
 			}
@@ -386,18 +426,23 @@ func interruptColabJupyterKernel(ctx context.Context, g *googleClient, runtimeBa
 /* ───────── Jupyter v5.3 WebSocket 执行与流式日志 ───────── */
 
 type jupyterHeader struct {
-	MsgID   string `json:"msg_id"`
-	MsgType string `json:"msg_type"`
+	MsgID    string `json:"msg_id"`
+	Username string `json:"username,omitempty"`
+	Session  string `json:"session,omitempty"`
+	Date     string `json:"date,omitempty"`
+	MsgType  string `json:"msg_type"`
+	Version  string `json:"version,omitempty"`
 }
 
 type jupyterEnvelope struct {
 	Channel      string          `json:"channel"`
 	Header       jupyterHeader   `json:"header"`
 	ParentHeader jupyterHeader   `json:"parent_header"`
+	Metadata     json.RawMessage `json:"metadata"`
 	Content      json.RawMessage `json:"content"`
 }
 
-// decodeJupyterFrame 兼容 Jupyter 文本 JSON 帧与官方二进制 v5 帧（8 字节偏移计数 + 4 个 JSON 块偏移）。
+// decodeJupyterFrame 兼容 Jupyter 文本 JSON 帧与官方二进制帧（默认 4 字节大端 / v1 8 字节小端 / 8 字节大端）。
 func decodeJupyterFrame(raw []byte) (jupyterEnvelope, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -414,29 +459,70 @@ func decodeJupyterFrame(raw []byte) (jupyterEnvelope, error) {
 }
 
 func decodeJupyterBinaryFrame(raw []byte) (jupyterEnvelope, error) {
+	if env, err := decodeJupyterDefaultBinaryFrame(raw); err == nil {
+		return env, nil
+	}
+	if env, err := decodeJupyterOffsetBinaryFrame(raw, binary.LittleEndian); err == nil {
+		return env, nil
+	}
+	return decodeJupyterOffsetBinaryFrame(raw, binary.BigEndian)
+}
+
+// decodeJupyterDefaultBinaryFrame 按 jupyter-server 默认子协议解析：4 字节大端 nbufs + nbufs 个 4 字节偏移，第 0 段为完整 JSON。
+func decodeJupyterDefaultBinaryFrame(raw []byte) (jupyterEnvelope, error) {
+	if len(raw) < 12 {
+		return jupyterEnvelope{}, errors.New("默认二进制帧过短")
+	}
+	nbufs := int(binary.BigEndian.Uint32(raw[0:4]))
+	if nbufs < colabDefaultBinMinBufs || len(raw) < (nbufs+1)*4 {
+		return jupyterEnvelope{}, errors.New("默认二进制帧偏移表无效")
+	}
+	start := int(binary.BigEndian.Uint32(raw[4:8]))
+	stop := int(binary.BigEndian.Uint32(raw[8:12]))
+	if start < (nbufs+1)*4 || stop <= start || stop > len(raw) {
+		return jupyterEnvelope{}, errors.New("默认二进制帧边界越界")
+	}
+	var env jupyterEnvelope
+	if err := json.Unmarshal(bytes.TrimSpace(raw[start:stop]), &env); err != nil {
+		return jupyterEnvelope{}, err
+	}
+	if env.Header.MsgType == "" {
+		return jupyterEnvelope{}, errors.New("默认二进制帧缺少 msg_type")
+	}
+	return env, nil
+}
+
+func decodeJupyterOffsetBinaryFrame(raw []byte, order binary.ByteOrder) (jupyterEnvelope, error) {
 	if len(raw) < 8 {
 		return jupyterEnvelope{}, errors.New("Jupyter 二进制帧过短")
 	}
-	n := int(binary.BigEndian.Uint64(raw[0:8]))
-	if n < 4 || len(raw) < (n+1)*8 {
+	n := int(order.Uint64(raw[0:8]))
+	if n < colabV1BinMinParts || n > 64 || len(raw) < (n+1)*8 {
 		return jupyterEnvelope{}, errors.New("Jupyter 二进制帧偏移表无效")
 	}
 	offsets := make([]int, n+1)
 	for i := 0; i < n; i++ {
-		offsets[i] = int(binary.BigEndian.Uint64(raw[(i+1)*8 : (i+2)*8]))
+		offsets[i] = int(order.Uint64(raw[(i+1)*8 : (i+2)*8]))
+		if offsets[i] < 0 || offsets[i] > len(raw) {
+			return jupyterEnvelope{}, errors.New("Jupyter 二进制帧偏移越界")
+		}
 	}
 	offsets[n] = len(raw)
-	if offsets[0] < (n+1)*8 || offsets[4] > len(raw) {
-		return jupyterEnvelope{}, errors.New("Jupyter 二进制帧边界越界")
+	if offsets[0] < (n+1)*8 {
+		return jupyterEnvelope{}, errors.New("Jupyter 二进制帧起始越界")
 	}
-	// v5 二进制布局：[channel? 或 header, parent_header, metadata, content, ...buffers]
-	// 当第 0 段是通道名字符串（如 "iopub"）且 n >= 5 时顺延 1 位。
+	// v1/v5 分段布局：[channel?, header, parent_header, metadata, content, ...buffers]
 	start := 0
 	var channel string
-	first := bytes.TrimSpace(raw[offsets[0]:offsets[1]])
-	if len(first) > 0 && first[0] != '{' && n >= 5 {
-		channel = string(first)
-		start = 1
+	if offsets[1] > offsets[0] {
+		first := bytes.TrimSpace(raw[offsets[0]:offsets[1]])
+		if len(first) > 0 && first[0] != '{' && n >= 5 {
+			channel = string(first)
+			start = 1
+		}
+	}
+	if start+4 > n || offsets[start] >= offsets[start+1] || offsets[start+3] > offsets[start+4] {
+		return jupyterEnvelope{}, errors.New("Jupyter 二进制帧分段越界")
 	}
 	var env jupyterEnvelope
 	env.Channel = channel
@@ -444,6 +530,9 @@ func decodeJupyterBinaryFrame(raw []byte) (jupyterEnvelope, error) {
 		return jupyterEnvelope{}, err
 	}
 	_ = json.Unmarshal(raw[offsets[start+1]:offsets[start+2]], &env.ParentHeader)
+	if offsets[start+2] <= offsets[start+3] {
+		env.Metadata = append([]byte(nil), raw[offsets[start+2]:offsets[start+3]]...)
+	}
 	env.Content = append([]byte(nil), raw[offsets[start+3]:offsets[start+4]]...)
 	return env, nil
 }
@@ -469,8 +558,11 @@ func buildJupyterWSURL(runtimeBaseURL, kernelID, sessionID, proxyToken string) (
 }
 
 type jupyterOutputCallbacks struct {
-	onLine  func(string)
-	onImage func(string)
+	allowStdin     bool
+	onLine         func(string)
+	onImage        func(string)
+	onColabRequest func(context.Context, jupyterEnvelope) error
+	onInputRequest func(ctx context.Context, prompt string, password bool) (string, error)
 }
 
 func executeColabJupyterCode(
@@ -514,14 +606,18 @@ func executeColabJupyterRich(
 	stopPing := startColabWSPinger(ctx, ws)
 	defer stopPing()
 
-	reqBytes, err := marshalJupyterExecuteReq(msgID, sessID, code)
+	if err := waitForJupyterKernelReady(ctx, ws, sessID); err != nil {
+		return err
+	}
+	allowStdin := cb.allowStdin || cb.onColabRequest != nil || cb.onInputRequest != nil
+	reqBytes, err := marshalJupyterExecuteReq(msgID, sessID, code, allowStdin)
 	if err != nil {
 		return err
 	}
 	if err := ws.writeFrame(0x1, reqBytes); err != nil {
 		return fmt.Errorf("%w：%v", errColabKernelDisconnected, err)
 	}
-	return readJupyterExecutionLoop(ctx, ws, msgID, cb)
+	return readJupyterExecutionLoop(ctx, ws, sessID, msgID, cb)
 }
 
 func startColabWSPinger(ctx context.Context, ws *wsConn) func() {
@@ -550,43 +646,223 @@ func startColabWSPinger(ctx context.Context, ws *wsConn) func() {
 	}
 }
 
-func marshalJupyterExecuteReq(msgID, sessID, code string) ([]byte, error) {
+func marshalJupyterMsg(channel, msgType, msgID, sessID string, parent any, content map[string]any) ([]byte, error) {
+	if parent == nil {
+		parent = map[string]any{}
+	}
+	if content == nil {
+		content = map[string]any{}
+	}
 	payload := map[string]any{
-		"channel": "shell",
+		"channel":  channel,
+		"msg_id":   msgID,
+		"msg_type": msgType,
 		"header": map[string]any{
 			"msg_id":   msgID,
 			"username": "colab",
 			"session":  sessID,
 			"date":     time.Now().UTC().Format(time.RFC3339Nano),
-			"msg_type": "execute_request",
+			"msg_type": msgType,
 			"version":  colabJupyterProtocolVer,
 		},
-		"parent_header": map[string]any{},
+		"parent_header": parent,
 		"metadata":      map[string]any{},
-		"content": map[string]any{
-			"code":             code,
-			"silent":           false,
-			"store_history":    true,
-			"user_expressions": map[string]any{},
-			"allow_stdin":      false,
-			"stop_on_error":    true,
-		},
-		"buffers": []any{},
+		"content":       content,
 	}
 	return json.Marshal(payload)
 }
 
-func readJupyterExecutionLoop(ctx context.Context, ws *wsConn, msgID string, cb jupyterOutputCallbacks) error {
+func marshalJupyterExecuteReq(msgID, sessID, code string, allowStdin bool) ([]byte, error) {
+	return marshalJupyterMsg("shell", "execute_request", msgID, sessID, map[string]any{}, map[string]any{
+		"code":             code,
+		"silent":           false,
+		"store_history":    true,
+		"user_expressions": map[string]any{},
+		"allow_stdin":      allowStdin,
+		"stop_on_error":    true,
+	})
+}
+
+func marshalJupyterKernelInfoReq(msgID, sessID string) ([]byte, error) {
+	return marshalJupyterMsg("shell", "kernel_info_request", msgID, sessID, map[string]any{}, map[string]any{})
+}
+
+func marshalJupyterColabReply(sessID string, parent jupyterHeader, colabMsgID any) ([]byte, error) {
+	replyID, err := newRandomUUIDv4()
+	if err != nil {
+		return nil, err
+	}
+	return marshalJupyterMsg("stdin", "input_reply", replyID, sessID, parent, map[string]any{
+		"value": map[string]any{
+			"type":         "colab_reply",
+			"colab_msg_id": colabMsgID,
+		},
+	})
+}
+
+func marshalJupyterStdinReply(sessID string, parent jupyterHeader, value string) ([]byte, error) {
+	replyID, err := newRandomUUIDv4()
+	if err != nil {
+		return nil, err
+	}
+	return marshalJupyterMsg("stdin", "input_reply", replyID, sessID, parent, map[string]any{
+		"value": value,
+	})
+}
+
+func isNetTimeoutErr(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func isKernelGoneState(content json.RawMessage) bool {
+	return isKernelState(content, "dead") || isKernelState(content, "restarting")
+}
+
+// waitForJupyterKernelReady 对齐官方 jupyter-kernel-client wait_for_ready：
+// 冷启动 POST /api/kernels 后先通过 kernel_info_request 确认 Tornado ZMQChannelsHandler.nudge() 已完成订阅，
+// 避免首条 execute_request 在订阅前发出而永久丢失回复。
+func waitForJupyterKernelReady(ctx context.Context, ws *wsConn, sessID string) error {
+	deadline := time.Now().Add(colabKernelReadyTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	defer func() { _ = ws.conn.SetReadDeadline(time.Time{}) }()
+
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		probeID, err := newRandomUUIDv4()
+		if err != nil {
+			return err
+		}
+		reqBytes, err := marshalJupyterKernelInfoReq(probeID, sessID)
+		if err != nil {
+			return err
+		}
+		if err := ws.writeFrame(0x1, reqBytes); err != nil {
+			return fmt.Errorf("%w：%v", errColabKernelDisconnected, err)
+		}
+		probeDeadline := time.Now().Add(colabKernelReadyProbeWait)
+		if deadline.Before(probeDeadline) {
+			probeDeadline = deadline
+		}
+		_ = ws.conn.SetReadDeadline(probeDeadline)
+		ready, err := readKernelInfoProbeReply(ctx, ws, probeID)
+		if err != nil {
+			return err
+		}
+		if ready {
+			drainKernelProbeIdle(ws, probeID)
+			return nil
+		}
+	}
+	return fmt.Errorf("%w（内核启动就绪握手超时）", errColabKernelDisconnected)
+}
+
+func readKernelInfoProbeReply(ctx context.Context, ws *wsConn, probeID string) (bool, error) {
+	for {
+		raw, err := ws.readMessage()
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			if isNetTimeoutErr(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("%w：%v", errColabKernelDisconnected, err)
+		}
+		env, err := decodeJupyterFrame(raw)
+		if err != nil {
+			continue
+		}
+		if env.Header.MsgType == "status" && isKernelGoneState(env.Content) {
+			return false, errColabKernelDisconnected
+		}
+		if env.Header.MsgType == "kernel_info_reply" && env.ParentHeader.MsgID == probeID {
+			return true, nil
+		}
+	}
+}
+
+func drainKernelProbeIdle(ws *wsConn, probeID string) {
+	_ = ws.conn.SetReadDeadline(time.Now().Add(colabKernelIdleDrainWait))
+	for {
+		raw, err := ws.readMessage()
+		if err != nil {
+			return
+		}
+		env, err := decodeJupyterFrame(raw)
+		if err != nil {
+			continue
+		}
+		if env.ParentHeader.MsgID == probeID && env.Header.MsgType == "status" && isKernelState(env.Content, "idle") {
+			return
+		}
+	}
+}
+
+func handleColabKernelRequest(
+	ctx context.Context,
+	ws *wsConn,
+	sessID string,
+	env jupyterEnvelope,
+	handler func(context.Context, jupyterEnvelope) error,
+) {
+	if handler != nil {
+		_ = handler(ctx, env)
+	}
+	var meta map[string]any
+	_ = json.Unmarshal(env.Metadata, &meta)
+	replyBytes, err := marshalJupyterColabReply(sessID, env.Header, meta["colab_msg_id"])
+	if err == nil {
+		_ = ws.writeFrame(0x1, replyBytes)
+	}
+}
+
+func handleJupyterInputRequest(
+	ctx context.Context,
+	ws *wsConn,
+	sessID string,
+	env jupyterEnvelope,
+	handler func(context.Context, string, bool) (string, error),
+) error {
+	var req struct {
+		Prompt   string `json:"prompt"`
+		Password bool   `json:"password"`
+	}
+	_ = json.Unmarshal(env.Content, &req)
+	val, err := handler(ctx, req.Prompt, req.Password)
+	if err != nil {
+		return err
+	}
+	replyBytes, err := marshalJupyterStdinReply(sessID, env.Header, val)
+	if err != nil {
+		return err
+	}
+	if err := ws.writeFrame(0x1, replyBytes); err != nil {
+		return fmt.Errorf("%w：%v", errColabKernelDisconnected, err)
+	}
+	return nil
+}
+
+func readJupyterExecutionLoop(ctx context.Context, ws *wsConn, sessID, msgID string, cb jupyterOutputCallbacks) error {
 	var (
 		gotReply bool
 		gotIdle  bool
+		graceSet bool
 		execErr  error
 	)
+	defer func() { _ = ws.conn.SetReadDeadline(time.Time{}) }()
 	for {
 		raw, err := ws.readMessage()
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if graceSet && (gotIdle || gotReply) && isNetTimeoutErr(err) {
+				return execErr
 			}
 			return fmt.Errorf("%w：%v", errColabKernelDisconnected, err)
 		}
@@ -594,10 +870,20 @@ func readJupyterExecutionLoop(ctx context.Context, ws *wsConn, msgID string, cb 
 		if err != nil {
 			continue
 		}
-		if env.Header.MsgType == "status" && isKernelState(env.Content, "dead") {
+		if env.Header.MsgType == "status" && isKernelGoneState(env.Content) {
 			return errColabKernelDisconnected
 		}
+		if env.Header.MsgType == "colab_request" && cb.onColabRequest != nil {
+			handleColabKernelRequest(ctx, ws, sessID, env, cb.onColabRequest)
+			continue
+		}
 		if env.ParentHeader.MsgID != msgID {
+			continue
+		}
+		if env.Header.MsgType == "input_request" && cb.onInputRequest != nil {
+			if err := handleJupyterInputRequest(ctx, ws, sessID, env, cb.onInputRequest); err != nil {
+				return err
+			}
 			continue
 		}
 		switch env.Header.MsgType {
@@ -619,6 +905,10 @@ func readJupyterExecutionLoop(ctx context.Context, ws *wsConn, msgID string, cb 
 		}
 		if gotIdle && gotReply {
 			return execErr
+		}
+		if (gotIdle || gotReply) && !graceSet {
+			graceSet = true
+			_ = ws.conn.SetReadDeadline(time.Now().Add(colabExecCompanionGrace))
 		}
 	}
 }

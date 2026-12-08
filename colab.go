@@ -138,6 +138,10 @@ func (a *App) registerColabRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/colab/sessions/{id}/interrupt", a.interruptColabSessionHandler)
 	mux.HandleFunc("POST /api/colab/sessions/{id}/stop", a.stopColabSessionHandler)
 	mux.HandleFunc("POST /api/colab/sessions/{id}/exec", a.execColabSessionHandler)
+	mux.HandleFunc("POST /api/colab/sessions/{id}/inspect", a.inspectColabSessionHandler)
+	mux.HandleFunc("POST /api/colab/sessions/{id}/switch-runtime", a.switchColabRuntimeEndpointHandler)
+	mux.HandleFunc("POST /api/colab/sessions/{id}/input", a.submitColabSessionInputHandler)
+	mux.HandleFunc("POST /api/colab/sessions/{id}/release-runtime", a.releaseColabRuntimeEndpointHandler)
 	mux.HandleFunc("POST /api/colab/sessions/{id}/open-browser", a.openColabSessionBrowserHandler)
 	mux.HandleFunc("DELETE /api/colab/sessions/{id}", a.deleteColabSessionHandler)
 }

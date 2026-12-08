@@ -2,11 +2,12 @@ import { AppWindow, ChevronDown, FileCode2, Moon, Sun } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import {
-  app, isColabSessionActive, loadAll, runColabCell, saveColabCells, visibleAccounts,
+  app, isColabSessionActive, loadAll, pickPreferredColabAccount, runColabCell, saveColabCells,
+  setLastColabAccountId, visibleAccounts,
 } from "../lib/app";
 import { bindTitlebar, isNativeMac, post } from "../lib/bridge";
 import {
-  COLAB_MULTI_CELL_TEMPLATE, detectUnsafeColabSnippet, formatColabRuntimeEst, hasColabGPU, pickBestColabAccount,
+  COLAB_MULTI_CELL_TEMPLATE, detectUnsafeColabSnippet, formatColabRuntimeEst, hasColabGPU,
 } from "../lib/colab";
 import { effectiveTier } from "../lib/format";
 import { useStore } from "../lib/store";
@@ -137,17 +138,19 @@ function StudioHeader({
   );
 }
 
-function resolveStudioTarget(accounts: readonly Account[], sessions: readonly ColabSessionView[], pickedId: number): Account | null {
-  if (pickedId > 0) {
-    const hit = accounts.find((a) => a.id === pickedId && !a.service_disabled);
-    if (hit) return hit;
-  }
-  const active = sessions.find(isColabSessionActive);
-  if (active) {
-    const hit = accounts.find((a) => a.id === active.account_id && !a.service_disabled);
-    if (hit) return hit;
-  }
-  return pickBestColabAccount(accounts, 0, "A100");
+function useStudioAccountPicker() {
+  const [pickedId, setPickedId] = useState<number>(parseInitialAccountId);
+  const pickAccount = (id: number) => {
+    setPickedId(id);
+    if (id > 0) setLastColabAccountId(id);
+  };
+  useEffect(() => {
+    document.title = "Colab A100 工作台 — 谷歌账号管理";
+    void loadAll();
+    window.gamColabSelect = (id: number) => { if (id > 0) pickAccount(id); };
+    return () => { delete window.gamColabSelect; };
+  }, []);
+  return { pickedId, pickAccount };
 }
 
 /** 独立原生窗口版 Colab 多单元格 Notebook 工作台（与主控制台并排互不打断，自动防丢保存草稿）。 */
@@ -155,23 +158,18 @@ export function ColabStudioWindow() {
   const accounts = useStore(app, visibleAccounts);
   const loaded = useStore(app, (s) => s.loaded);
   const sessions = useStore(app, (s) => s.colabSessions);
+  const sessionsLoaded = useStore(app, (s) => s.colabSessionsLoaded);
   const awaitingIds = useStore(app, (s) => s.awaitingColabAuthIds);
-  const [pickedId, setPickedId] = useState<number>(parseInitialAccountId);
+  const { pickedId, pickAccount } = useStudioAccountPicker();
   const [busyRun, setBusyRun] = useState(false);
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cellRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
 
-  useEffect(() => {
-    document.title = "Colab A100 工作台 — 谷歌账号管理";
-    void loadAll();
-    window.gamColabSelect = (id: number) => { if (id > 0) setPickedId(id); };
-    return () => { delete window.gamColabSelect; };
-  }, []);
-
-  const target = useMemo(() => resolveStudioTarget(accounts, sessions, pickedId), [accounts, sessions, pickedId]);
+  const ready = loaded && sessionsLoaded;
+  const target = useMemo(() => (ready ? pickPreferredColabAccount(accounts, sessions, pickedId, 0) : null), [ready, accounts, sessions, pickedId]);
   const session = useMemo(() => (target ? sessions.find((x) => x.account_id === target.id) ?? null : null), [sessions, target]);
-  const { cfg, setCfg, cells, setCells, importIpynbFile, payload, moveCell, insertCellAt, autoSavedAt } = useNotebookEditor(true, target, session);
+  const { cfg, setCfg, cells, setCells, importIpynbFile, payload, moveCell, insertCellAt, autoSavedAt } = useNotebookEditor(ready, target, session);
   const liveById = useMemo(() => new Map((session?.cells ?? []).map((c) => [c.id, c])), [session?.cells]);
   const unsafeAny = useMemo(() => cells.some((c) => Boolean(detectUnsafeColabSnippet(c.code))), [cells]);
   const focusCell = (id: string) => cellRefs.current[id]?.focus();
@@ -190,7 +188,7 @@ export function ColabStudioWindow() {
 
   return (
     <div className="flex h-full flex-col bg-tray">
-      <StudioHeader accounts={accounts} sessions={sessions} target={target} onPick={setPickedId} />
+      <StudioHeader accounts={accounts} sessions={sessions} target={target} onPick={pickAccount} />
       <input ref={fileInputRef} type="file" accept=".ipynb,.json" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) void importIpynbFile(f); e.target.value = ""; }} />
       <main className="flex min-h-0 flex-1 flex-col px-2 pb-2">
         <div className="flex min-h-0 flex-1 flex-col rounded-[20px] bg-tray-deep p-1.5 shadow-tray">
@@ -206,7 +204,7 @@ export function ColabStudioWindow() {
                   onDropFile={(e) => { e.preventDefault(); setDragging(false); const f = e.dataTransfer?.files?.[0]; if (f) void importIpynbFile(f); }}
                 />
               ) : (
-                <p className="py-12 text-center text-sm text-ink-3">{loaded ? "请先在主控制台添加至少 1 个账号" : "正在加载账号与托管会话…"}</p>
+                <p className="py-12 text-center text-sm text-ink-3">{ready ? "请先在主控制台添加至少 1 个账号" : "正在加载账号与已保存单元格…"}</p>
               )}
             </div>
             {target && (
