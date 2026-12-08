@@ -20,7 +20,9 @@ import type {
 import { Button, IconButton, cx } from "../ui/button";
 import { Switch } from "../ui/form";
 import { ConfirmPop, Sheet } from "../ui/overlay";
-import { CellStdinPromptBar, fmtMemGiB, NotebookTargetRuntimeBar } from "./ColabRuntimeBars";
+import {
+  CellStdinPromptBar, fmtMemGiB, FollowBottomButton, NotebookTargetRuntimeBar, useAutoFollowLogScroll,
+} from "./ColabRuntimeBars";
 import { ColabWorkloadCard } from "./ColabWorkloadCard";
 
 const MAX_CKPT_DIR = 64;
@@ -34,12 +36,16 @@ export function makeCellId(): string {
   return `cell-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function defaultCells(session: ColabSessionView | null): ColabCellSpec[] {
+function defaultCells(session: ColabSessionView | null, allSessions?: readonly ColabSessionView[]): ColabCellSpec[] {
   if (session?.cells && session.cells.length > 0) {
     return session.cells.map((c) => ({ id: c.id, title: c.title, code: c.code }));
   }
   if (session?.startup_code?.trim()) {
     return [{ id: "cell-1", title: "单元格 1", code: session.startup_code }];
+  }
+  const latest = allSessions?.find((s) => s.cells && s.cells.length > 0);
+  if (latest?.cells && latest.cells.length > 0) {
+    return latest.cells.map((c) => ({ id: c.id, title: c.title, code: c.code }));
   }
   return COLAB_MULTI_CELL_TEMPLATE.map((c) => ({ ...c }));
 }
@@ -97,21 +103,18 @@ export function DriveCheckpointInput({
   );
 }
 
-function CellOutputPane({
-  outputs,
-  images,
-  error,
-  collapsed,
-  onToggle,
-}: {
+interface CellOutputPaneProps {
   outputs: readonly string[];
   images?: readonly string[];
   error?: string;
+  isRunning?: boolean;
   collapsed: boolean;
   onToggle: () => void;
-}) {
-  const hasAny = outputs.length > 0 || Boolean(images?.length) || Boolean(error);
-  if (!hasAny) return null;
+}
+
+function CellOutputPane({ outputs, images, error, isRunning, collapsed, onToggle }: CellOutputPaneProps) {
+  const { boxRef, isAtBottom, onScroll, scrollToBottom } = useAutoFollowLogScroll<HTMLPreElement>(outputs, !collapsed);
+  if (outputs.length === 0 && !images?.length && !error && !isRunning) return null;
 
   return (
     <div className="border-t border-line bg-surface px-3 py-2">
@@ -128,12 +131,15 @@ function CellOutputPane({
           </span>
         </button>
         {outputs.length > 0 && (
-          <IconButton
-            icon={Copy}
-            size="xs"
-            label="复制该单元格全部输出"
-            onClick={() => void copyPlain(outputs.join("\n"), "已复制单元格输出")}
-          />
+          <div className="flex items-center gap-1.5">
+            <FollowBottomButton visible={!collapsed && !isAtBottom} onClick={scrollToBottom} />
+            <IconButton
+              icon={Copy}
+              size="xs"
+              label="复制该单元格全部输出"
+              onClick={() => void copyPlain(outputs.join("\n"), "已复制单元格输出")}
+            />
+          </div>
         )}
       </div>
       {!collapsed && (
@@ -143,11 +149,19 @@ function CellOutputPane({
               {error}
             </div>
           )}
-          {outputs.length > 0 && (
-            <pre className="max-h-72 overflow-y-auto thin-scroll rounded-[8px] bg-tray-deep px-3 py-2 font-mono text-xs leading-relaxed text-ink shadow-[inset_0_0_0_0.5px_var(--line-strong)] whitespace-pre-wrap break-words selectable">
+          {outputs.length > 0 ? (
+            <pre
+              ref={boxRef}
+              onScroll={onScroll}
+              className="max-h-72 overflow-y-auto thin-scroll rounded-[8px] bg-tray-deep px-3 py-2 font-mono text-xs leading-relaxed text-ink shadow-[inset_0_0_0_0.5px_var(--line-strong)] whitespace-pre-wrap break-words selectable"
+            >
               {outputs.join("\n")}
             </pre>
-          )}
+          ) : isRunning && !images?.length && !error ? (
+            <div className="rounded-[8px] bg-tray-deep px-3 py-2 font-mono text-xs text-ink-3 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
+              云端内核正在执行此单元格，等待新日志输出…
+            </div>
+          ) : null}
           {images && images.length > 0 && (
             <div className="flex flex-wrap gap-2">
               {images.map((src, i) => (
@@ -311,6 +325,7 @@ function NotebookCellCard({
         outputs={live?.outputs ?? []}
         images={live?.images}
         error={live?.error}
+        isRunning={isRunning}
         collapsed={collapsed}
         onToggle={() => setCollapsed((v) => !v)}
       />
@@ -415,12 +430,8 @@ function NotebookRuntimeDiagnostics({
   session: ColabSessionView | null;
   logsOpen: boolean;
 }) {
-  const logBoxRef = useRef<HTMLDivElement>(null);
   const logs = session?.logs ?? [];
-  useEffect(() => {
-    const el = logBoxRef.current;
-    if (logsOpen && el) el.scrollTop = el.scrollHeight;
-  }, [logsOpen, logs.length]);
+  const { boxRef, isAtBottom, onScroll, scrollToBottom } = useAutoFollowLogScroll<HTMLDivElement>(logs, logsOpen);
 
   const showErr = session?.status === "error" && Boolean(session.last_error);
   if (!showErr && (!logsOpen || logs.length === 0)) return null;
@@ -446,14 +457,21 @@ function NotebookRuntimeDiagnostics({
         <div className="rounded-[8px] bg-tray-deep p-2 shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
           <div className="mb-1 flex items-center justify-between gap-2 text-2xs text-ink-3">
             <span>云端连接与调度日志</span>
-            <IconButton
-              icon={Copy}
-              size="xs"
-              label="复制全部连接日志"
-              onClick={() => void copyPlain(logs.join("\n"), "已复制连接日志")}
-            />
+            <div className="flex items-center gap-1.5">
+              <FollowBottomButton visible={!isAtBottom} onClick={scrollToBottom} />
+              <IconButton
+                icon={Copy}
+                size="xs"
+                label="复制全部连接日志"
+                onClick={() => void copyPlain(logs.join("\n"), "已复制连接日志")}
+              />
+            </div>
           </div>
-          <div ref={logBoxRef} className="max-h-36 overflow-y-auto thin-scroll font-mono text-xs leading-relaxed text-ink-2">
+          <div
+            ref={boxRef}
+            onScroll={onScroll}
+            className="max-h-36 overflow-y-auto thin-scroll font-mono text-xs leading-relaxed text-ink-2"
+          >
             {logs.map((line, i) => (
               <div key={i} className="selectable break-all whitespace-pre-wrap">
                 {line}
@@ -671,47 +689,82 @@ function useNotebookAutoSave(
   buildPayload: () => Parameters<typeof saveColabCells>[1],
   onSaved: (ts: number) => void,
 ) {
+  const pendingRef = useRef<{ accountId: number; req: Parameters<typeof saveColabCells>[1] } | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flush = () => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const job = pendingRef.current;
+    if (!job) return;
+    pendingRef.current = null;
+    dirtyRef.current = false;
+    void saveColabCells(job.accountId, job.req, true).then((saved) => {
+      if (saved) onSaved(Date.now());
+    });
+  };
+
   useEffect(() => {
     if (!open || !targetId || !dirtyRef.current) return;
     if (cells.some((c) => Boolean(detectUnsafeColabSnippet(c.code)))) return;
-    const t = setTimeout(() => {
-      dirtyRef.current = false;
-      void saveColabCells(targetId, buildPayload(), true).then((saved) => {
-        if (saved) onSaved(Date.now());
-      });
-    }, AUTOSAVE_DEBOUNCE_MS);
-    return () => clearTimeout(t);
+    pendingRef.current = { accountId: targetId, req: buildPayload() };
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(flush, AUTOSAVE_DEBOUNCE_MS);
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
   }, [open, targetId, cfg, cells]);
+
+  useEffect(() => {
+    const onHide = () => { if (document.visibilityState === "hidden") flush(); };
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", flush);
+    document.addEventListener("visibilitychange", onHide);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("beforeunload", flush);
+      document.removeEventListener("visibilitychange", onHide);
+    };
+  }, []);
+
+  return flush;
+}
+
+function buildInitialEditorCfg(target: Account, session: ColabSessionView | null): NotebookEditorCfg {
+  return {
+    name: session?.name || `${target.email.split("@")[0]}-a100`,
+    gpu: asGpu(session?.gpu),
+    highRAM: session?.high_ram ?? true,
+    mountDrive: session?.mount_drive ?? true,
+    ckptDir: session?.checkpoint_dir || "colab_checkpoints",
+    autoResume: session?.auto_resume ?? true,
+  };
+}
+
+function moveCellItem(cur: ColabCellSpec[], idx: number, delta: -1 | 1): ColabCellSpec[] {
+  const next = idx + delta;
+  if (next < 0 || next >= cur.length) return cur;
+  const copy = [...cur];
+  const [picked] = copy.splice(idx, 1);
+  copy.splice(next, 0, picked);
+  return copy;
 }
 
 export function useNotebookEditor(open: boolean, target: Account | null, session: ColabSessionView | null, initialFile?: File) {
+  const sessionsLoaded = useStore(app, (s) => s.colabSessionsLoaded);
+  const allSessions = useStore(app, (s) => s.colabSessions);
   const [cfg, setCfg] = useState<NotebookEditorCfg>({
     name: "a100-notebook", gpu: "A100", highRAM: true, mountDrive: true, ckptDir: "colab_checkpoints", autoResume: true,
   });
   const [cells, setCells] = useState<ColabCellSpec[]>(() => COLAB_MULTI_CELL_TEMPLATE.map((c) => ({ ...c })));
   const [autoSavedAt, setAutoSavedAt] = useState<number>(0);
-  const loadedAccRef = useRef<number>(0);
+  const hydratedRef = useRef<{ accId: number; fromSaved: boolean }>({ accId: 0, fromSaved: false });
   const dirtyRef = useRef<boolean>(false);
-
-  useEffect(() => {
-    if (!open || !target) {
-      loadedAccRef.current = 0;
-      dirtyRef.current = false;
-      return;
-    }
-    if (loadedAccRef.current === target.id) return;
-    loadedAccRef.current = target.id;
-    dirtyRef.current = false;
-    setCfg({
-      name: session?.name || `${target.email.split("@")[0]}-a100`,
-      gpu: asGpu(session?.gpu),
-      highRAM: session?.high_ram ?? true,
-      mountDrive: session?.mount_drive ?? true,
-      ckptDir: session?.checkpoint_dir || "colab_checkpoints",
-      autoResume: session?.auto_resume ?? true,
-    });
-    setCells(defaultCells(session));
-  }, [open, target, session]);
 
   const updateCfg = (u: React.SetStateAction<NotebookEditorCfg>) => { dirtyRef.current = true; setCfg(u); };
   const updateCells = (u: React.SetStateAction<ColabCellSpec[]>) => { dirtyRef.current = true; setCells(u); };
@@ -720,13 +773,33 @@ export function useNotebookEditor(open: boolean, target: Account | null, session
     checkpoint_dir: cfg.ckptDir.trim() || "colab_checkpoints", auto_resume: cfg.autoResume, cells,
   });
 
-  useNotebookAutoSave(open, target?.id, cfg, cells, dirtyRef, payload, setAutoSavedAt);
+  const flushAutoSave = useNotebookAutoSave(open, target?.id, cfg, cells, dirtyRef, payload, setAutoSavedAt);
+
+  useEffect(() => {
+    if (!open || !target) {
+      flushAutoSave();
+      hydratedRef.current = { accId: 0, fromSaved: false };
+      dirtyRef.current = false;
+      return;
+    }
+    if (!sessionsLoaded && !session) return;
+    const hasSaved = Boolean(session?.cells?.length || session?.startup_code?.trim());
+    const switching = hydratedRef.current.accId !== target.id;
+    const lateArrived = !switching && !hydratedRef.current.fromSaved && hasSaved && !dirtyRef.current;
+    if (!switching && !lateArrived) return;
+    if (switching && hydratedRef.current.accId > 0) flushAutoSave();
+    hydratedRef.current = { accId: target.id, fromSaved: hasSaved };
+    dirtyRef.current = false;
+    setCfg(buildInitialEditorCfg(target, session));
+    setCells(defaultCells(session, allSessions));
+  }, [open, target, session, sessionsLoaded, allSessions]);
 
   const importIpynbFile = async (file: File) => {
     try {
       const parsed = parseIpynbToNotebook(await file.text(), file.name);
       const nextCfg = { ...cfg, name: parsed.name || cfg.name, gpu: parsed.gpu || cfg.gpu, highRAM: parsed.highRAM ?? cfg.highRAM };
       dirtyRef.current = false;
+      if (target) hydratedRef.current = { accId: target.id, fromSaved: true };
       setCfg(nextCfg);
       setCells(parsed.cells);
       if (target) {
@@ -744,15 +817,7 @@ export function useNotebookEditor(open: boolean, target: Account | null, session
 
   useEffect(() => { if (open && initialFile) void importIpynbFile(initialFile); }, [open, initialFile]);
 
-  const moveCell = (idx: number, delta: -1 | 1) => updateCells((cur) => {
-    const next = idx + delta;
-    if (next < 0 || next >= cur.length) return cur;
-    const copy = [...cur];
-    const [picked] = copy.splice(idx, 1);
-    copy.splice(next, 0, picked);
-    return copy;
-  });
-
+  const moveCell = (idx: number, delta: -1 | 1) => updateCells((cur) => moveCellItem(cur, idx, delta));
   const insertCellAt = (afterIdx: number, focusFn?: (id: string) => void) => {
     const id = makeCellId();
     updateCells((cur) => [...cur.slice(0, afterIdx + 1), { id, title: `单元格 ${cur.length + 1}`, code: "" }, ...cur.slice(afterIdx + 1)]);

@@ -1,10 +1,68 @@
-import { ArrowRightLeft, Cpu, KeyRound, Send, Terminal } from "lucide-react";
-import { useState } from "react";
+import { ArrowDown, ArrowRightLeft, Cpu, KeyRound, Send, Terminal } from "lucide-react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { ColabPendingInput, ColabSessionView } from "../lib/types";
 import { Button, cx } from "../ui/button";
 
+const STICK_BOTTOM_THRESHOLD_PX = 36;
+
 export function fmtMemGiB(mib: number): string {
   return `${(mib / 1024).toFixed(1)} GB`;
+}
+
+/**
+ * 日志输出框智能贴底跟随滚动：
+ * - 默认贴底自动滚动（含环形缓冲区满行滚动更新与 \r 末行原地刷新）；
+ * - 用户手动向上翻阅历史日志（距底部 > 36px）时暂停自动拉回，滚回底部或点击「最新输出」即恢复跟随。
+ */
+export function useAutoFollowLogScroll<T extends HTMLElement>(lines: readonly string[], open = true) {
+  const boxRef = useRef<T>(null);
+  const stickRef = useRef(true);
+  const [isAtBottom, setIsAtBottom] = useState(true);
+  const lastLine = lines.length > 0 ? lines[lines.length - 1] : "";
+
+  const onScroll = () => {
+    const el = boxRef.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_BOTTOM_THRESHOLD_PX;
+    stickRef.current = near;
+    setIsAtBottom((prev) => (prev === near ? prev : near));
+  };
+
+  const scrollToBottom = () => {
+    stickRef.current = true;
+    setIsAtBottom(true);
+    const el = boxRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  };
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    if (lines.length === 0) {
+      stickRef.current = true;
+      setIsAtBottom(true);
+      return;
+    }
+    const el = boxRef.current;
+    if (el && stickRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [open, lines, lines.length, lastLine]);
+
+  return { boxRef, isAtBottom, onScroll, scrollToBottom };
+}
+
+export function FollowBottomButton({ visible, onClick }: { visible: boolean; onClick: () => void }) {
+  if (!visible) return null;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="inline-flex items-center gap-1 rounded-[5px] bg-accent-soft px-1.5 py-0.5 text-2xs font-medium text-accent transition-colors duration-[120ms] hover:bg-fill"
+    >
+      <ArrowDown size={10} strokeWidth={2.3} />
+      <span>最新输出</span>
+    </button>
+  );
 }
 
 /** 紧贴单元格 1 上方的「执行目标实例锚点条」：明确展示下方单元格当前绑定哪台云端实例，支持多实例一键切换。 */

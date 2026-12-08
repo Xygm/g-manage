@@ -6,7 +6,7 @@
 
 `g-manage`（谷歌账号管理）是一款面向百号级 Google / Antigravity 账号池的跨平台原生桌面工具（macOS Cocoa WebView + Windows WebView2），采用 **Go 单体后端 + 内嵌前端静态资源** 架构：
 
-- 根目录 `*.go` / `*.m`：Go 后端、SQLite 存储（`store.go`）、系统保险箱（`vault.go`）、OAuth 与额度检测（`google.go` / `service.go`）、本地无依赖 CDP 会员权益同步（`cdp.go` / `perks_sync.go`）、Colab A100 官方协议多单元格托管、云端运行实况探测与零注入安全辅助（`colab.go` / `colab_client.go` / `colab_jupyter.go` / `colab_runtime.go` / `colab_cells.go` / `colab_inspect.go` / `colab_inspect_tail.go`）及原生窗口外壳（`ui_darwin.*` / `ui_windows.go`）。
+- 根目录 `*.go` / `*.m`：Go 后端、SQLite 存储（`store.go`）、系统保险箱（`vault.go`）、OAuth 与额度检测（`google.go` / `service.go`）、本地无依赖 CDP 会员权益同步（`cdp.go` / `perks_sync.go`）、Colab A100 官方协议多单元格托管、云端运行实况探测与零注入安全辅助（`colab.go` / `colab_client.go` / `colab_jupyter.go` / `colab_runtime.go` / `colab_cells.go` / `colab_persist.go` / `colab_inspect.go` / `colab_inspect_tail.go`）及原生窗口外壳（`ui_darwin.*` / `ui_windows.go`）。
 - `frontend/`：React 19 + TypeScript + Tailwind CSS v4 双入口前端（主窗口 `index.html` + 托盘迷你窗 `mini.html`），编译产物直接输出至根目录 `web/`。
 - `web/`：由 `npm --prefix frontend run build` 生成并通过 `embed.FS` 编入 Go 二进制的静态资源。**严禁手动编辑 `web/` 下的文件**；凡修改 `frontend/`，提交前必须重新构建并一并提交 `web/`。
 - `docs/DESIGN.md`：**UI 视觉美学与交互设计宪法**。凡涉及前端界面、样式、文案、动画或列表布局改动，**必须先阅读 `docs/DESIGN.md` 与 `frontend/AGENTS.md`**。

@@ -16,11 +16,12 @@ import (
 )
 
 const (
-	colabInspectHTTPTimeout  = 45 * time.Second
-	colabInspectProbeTimeout = 28 * time.Second
-	colabWorkloadPrefix      = "__GAM_WORKLOAD__:"
-	maxColabWorkloadProcs    = 16
-	maxColabWorkloadFiles    = 24
+	colabInspectHTTPTimeout      = 45 * time.Second
+	colabInspectProbeBootTimeout = 10 * time.Second
+	colabInspectProbeTimeout     = 14 * time.Second
+	colabWorkloadPrefix          = "__GAM_WORKLOAD__:"
+	maxColabWorkloadProcs        = 16
+	maxColabWorkloadFiles        = 24
 )
 
 var (
@@ -37,6 +38,7 @@ type ColabRemoteNotebook struct {
 	ExecutionState string `json:"execution_state"`
 	Connections    int    `json:"connections"`
 	LastActivity   string `json:"last_activity,omitempty"`
+	Headless       bool   `json:"headless,omitempty"`
 }
 
 type ColabRemoteProcess struct {
@@ -192,7 +194,7 @@ try:
     hdb = "/root/.ipython/profile_default/history.sqlite"
     if os.path.exists(hdb):
         con = sqlite3.connect(f"file:{hdb}?mode=ro", uri=True, timeout=1.0)
-        for row in con.execute("SELECT source_raw FROM history ORDER BY session DESC, line DESC LIMIT 3"):
+        for row in con.execute("SELECT source_raw FROM history ORDER BY session DESC, line DESC LIMIT 6"):
             src = (row[0] or "").strip()
             if src and "__GAM_WORKLOAD__" not in src and "nvidia-smi --query-gpu" not in src:
                 out["cells"].append({"source": "history", "code": mask(src)[:400]})
@@ -474,9 +476,13 @@ func (m *colabRuntimeManager) probeRuntimeWorkload(
 	baseURL string,
 	asgn colabAssignment,
 	preferredKernelID string,
-) (*ColabWorkloadSnapshot, string, []string) {
+	managedKernelID string,
+) (*ColabWorkloadSnapshot, string, []string, []jupyterKernelInfo) {
 	ownKernels := map[string]bool{}
 	if kid := strings.TrimSpace(preferredKernelID); kid != "" {
+		ownKernels[kid] = true
+	}
+	if kid := strings.TrimSpace(managedKernelID); kid != "" {
 		ownKernels[kid] = true
 	}
 	m.mu.Lock()
@@ -496,14 +502,17 @@ func (m *colabRuntimeManager) probeRuntimeWorkload(
 		LiveOutputs:    []string{},
 		InspectedAt:    time.Now().Unix(),
 	}
-	populateColabHTTPTelemetry(ctx, g, asgn.RuntimeProxyInfo.URL, asgn.RuntimeProxyInfo.Token, snap, ownKernels)
+	kernels := populateColabHTTPTelemetry(ctx, g, asgn.RuntimeProxyInfo.URL, asgn.RuntimeProxyInfo.Token, snap, ownKernels)
 
 	kid := strings.TrimSpace(preferredKernelID)
 	if kid == "" {
 		kid = cachedKid
 	}
 	if kid == "" {
-		if created, err := ensureColabJupyterKernel(ctx, g, asgn.RuntimeProxyInfo.URL, asgn.RuntimeProxyInfo.Token); err == nil {
+		bootCtx, bootCancel := context.WithTimeout(ctx, colabInspectProbeBootTimeout)
+		created, err := ensureColabJupyterKernel(bootCtx, g, asgn.RuntimeProxyInfo.URL, asgn.RuntimeProxyInfo.Token)
+		bootCancel()
+		if err == nil {
 			kid = created
 			ownKernels[kid] = true
 			m.mu.Lock()
@@ -513,7 +522,7 @@ func (m *colabRuntimeManager) probeRuntimeWorkload(
 	}
 	if kid == "" {
 		snap.ProbePartial = true
-		return snap, "", nil
+		return snap, "", nil, kernels
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, colabInspectProbeTimeout)
 	defer cancel()
@@ -535,7 +544,7 @@ func (m *colabRuntimeManager) probeRuntimeWorkload(
 			m.mu.Unlock()
 		}
 	}
-	return snap, kid, recentLogs
+	return snap, kid, recentLogs, kernels
 }
 
 func buildColabRuntimeItems(baseURL string, items []colabAssignment, managedEndpoint string) []ColabRuntimeItem {
@@ -585,7 +594,9 @@ func (m *colabRuntimeManager) inspectAccountWorkload(ctx context.Context, accoun
 	}
 	m.mu.Lock()
 	var managedEndpoint, managedKid, preferredKid string
+	var hasActiveLive bool
 	if live := m.sessions[accountID]; live != nil {
+		hasActiveLive = isColabSessionActiveStatus(live.status)
 		managedEndpoint = live.endpoint
 		managedKid = live.kernelID
 		if live.status == colabStatusRunning {
@@ -603,6 +614,7 @@ func (m *colabRuntimeManager) inspectAccountWorkload(ctx context.Context, accoun
 			live.workload = nil
 		}
 		m.mu.Unlock()
+		m.clearDeadPersistedRuntime(accountID)
 		return false, m.viewForAccount(acc), nil
 	}
 	if chosen.Endpoint != managedEndpoint {
@@ -610,7 +622,14 @@ func (m *colabRuntimeManager) inspectAccountWorkload(ctx context.Context, accoun
 	}
 
 	proxyRaw := proxyFor(acc, st)
-	snap, inspKid, recentLogs := m.probeRuntimeWorkload(ctx, g, proxyRaw, cli.baseURL, *chosen, preferredKid)
+	snap, inspKid, recentLogs, kernels := m.probeRuntimeWorkload(ctx, g, proxyRaw, cli.baseURL, *chosen, preferredKid, managedKid)
+	if !hasActiveLive {
+		if reattachedKid := m.tryAutoReattachAfterRestart(g, acc, *chosen, snap, kernels, inspKid); reattachedKid != "" {
+			managedEndpoint = chosen.Endpoint
+			managedKid = reattachedKid
+			snap.Notebooks = filterOutNotebookByKernel(snap.Notebooks, reattachedKid)
+		}
+	}
 	snap.AllRuntimes = buildColabRuntimeItems(cli.baseURL, items, managedEndpoint)
 	ownKernels := map[string]bool{}
 	if managedKid != "" {
@@ -670,7 +689,7 @@ func (m *colabRuntimeManager) refreshLiveWorkload(ctx context.Context, live *col
 	if asgn.Endpoint == "" || asgn.RuntimeProxyInfo.URL == "" {
 		return
 	}
-	snap, inspKid, recentLogs := m.probeRuntimeWorkload(ctx, g, proxyRaw, cli.baseURL, asgn, kid)
+	snap, inspKid, recentLogs, _ := m.probeRuntimeWorkload(ctx, g, proxyRaw, cli.baseURL, asgn, kid, kid)
 	if items, err := cli.listAssignments(ctx, accessToken); err == nil {
 		snap.AllRuntimes = buildColabRuntimeItems(cli.baseURL, items, asgn.Endpoint)
 	}

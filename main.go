@@ -80,6 +80,7 @@ func main() {
 	}()
 	go app.monitorServiceLogs()
 	go app.autoRefreshLoop()
+	go app.resumePersistedColabSessions()
 	log.Printf("已启动，数据目录：%s", dir)
 
 	runUI("http://"+*listenAddr+"/", dir, func() UIPrefs {

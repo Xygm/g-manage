@@ -2,7 +2,7 @@ import {
   Activity, ArrowRightLeft, ChevronDown, ChevronRight, Clock, Copy, Cpu, ExternalLink, FileCode2, Folder, Plus,
   Radio, RefreshCw, Server, Terminal, Trash2,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { copyPlain } from "../lib/app";
 import type {
   ColabRemoteCellInput, ColabRemoteFile, ColabRemoteNotebook, ColabRemoteProcess, ColabRuntimeItem,
@@ -10,7 +10,7 @@ import type {
 } from "../lib/types";
 import { Button, IconButton, cx } from "../ui/button";
 import { ConfirmPop } from "../ui/overlay";
-import { fmtMemGiB } from "./ColabRuntimeBars";
+import { fmtMemGiB, FollowBottomButton, useAutoFollowLogScroll } from "./ColabRuntimeBars";
 
 const VRAM_WARN_RATIO = 0.75;
 const VRAM_DANGER_RATIO = 0.92;
@@ -239,11 +239,7 @@ function WorkloadLiveOutputsSection({
   lines: readonly string[];
   busyNotebookName?: string;
 }) {
-  const boxRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const el = boxRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [lines.length]);
+  const { boxRef, isAtBottom, onScroll, scrollToBottom } = useAutoFollowLogScroll<HTMLDivElement>(lines, true);
   if (lines.length === 0 && !busyNotebookName) return null;
   return (
     <div className="flex flex-col gap-1">
@@ -259,7 +255,10 @@ function WorkloadLiveOutputsSection({
           )}
         </span>
         {lines.length > 0 && (
-          <IconButton icon={Copy} size="xs" label="复制实时输出" onClick={() => void copyPlain(lines.join("\n"), "已复制实时输出")} />
+          <div className="flex items-center gap-1.5">
+            <FollowBottomButton visible={!isAtBottom} onClick={scrollToBottom} />
+            <IconButton icon={Copy} size="xs" label="复制实时输出" onClick={() => void copyPlain(lines.join("\n"), "已复制实时输出")} />
+          </div>
         )}
       </div>
       {lines.length === 0 ? (
@@ -267,7 +266,11 @@ function WorkloadLiveOutputsSection({
           已挂载 {busyNotebookName} 只读实时输出通道，正在等待新日志输出…（接入前浏览器已打印的旧日志仅保存在网页端，后续新产生的 stdout / stderr 将在此每 2.5s 自动滚动）
         </div>
       ) : (
-        <div ref={boxRef} className="max-h-48 overflow-y-auto thin-scroll rounded-[8px] bg-tray-deep p-2 font-mono text-xs leading-relaxed text-ink shadow-[inset_0_0_0_0.5px_var(--line-strong)]">
+        <div
+          ref={boxRef}
+          onScroll={onScroll}
+          className="max-h-48 overflow-y-auto thin-scroll rounded-[8px] bg-tray-deep p-2 font-mono text-xs leading-relaxed text-ink shadow-[inset_0_0_0_0.5px_var(--line-strong)]"
+        >
           {lines.map((ln, i) => (
             <div key={i} className="selectable break-all whitespace-pre-wrap">{ln}</div>
           ))}

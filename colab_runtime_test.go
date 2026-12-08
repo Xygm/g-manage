@@ -42,6 +42,9 @@ type mockColabServer struct {
 	existingKernels     []jupyterKernelInfo
 	createdKernelCount  int
 	failCreateKernel    bool
+	noBrowserSessions   bool
+	reattachKernelID    string
+	reattachFinishCh    chan struct{}
 }
 
 func newMockColabServer(t *testing.T) *mockColabServer {
@@ -239,9 +242,10 @@ func (m *mockColabServer) handleDrivePropagation(w http.ResponseWriter, r *http.
 
 func (m *mockColabServer) handleJupyterSessions(w http.ResponseWriter) {
 	m.mu.Lock()
+	noSess := m.noBrowserSessions
 	kernels := append([]jupyterKernelInfo(nil), m.existingKernels...)
 	m.mu.Unlock()
-	if len(kernels) == 0 {
+	if noSess || len(kernels) == 0 {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
@@ -334,6 +338,30 @@ func (m *mockColabServer) handleKernelWS(w http.ResponseWriter, r *http.Request)
 			"name": "stdout",
 			"text": "worker heartbeat token=st_live_secret_9999\n",
 		}))
+	}
+	m.mu.Lock()
+	reattachKid := m.reattachKernelID
+	reattachDone := m.reattachFinishCh
+	m.mu.Unlock()
+	if reattachKid != "" && strings.Contains(r.URL.Path, reattachKid) {
+		_ = writeUnmaskedServerFrame(conn, 0x1, mockJupyterJSON("iopub", "stream", "prev-cell", map[string]any{
+			"name": "stdout",
+			"text": "REATTACHED_WORKER_LIVE_LINE\n",
+		}))
+		if reattachDone != nil {
+			<-reattachDone
+		}
+		m.mu.Lock()
+		for i := range m.existingKernels {
+			if m.existingKernels[i].ID == reattachKid {
+				m.existingKernels[i].ExecutionState = "idle"
+			}
+		}
+		m.mu.Unlock()
+		_ = writeUnmaskedServerFrame(conn, 0x1, mockJupyterJSON("iopub", "status", "prev-cell", map[string]any{
+			"execution_state": "idle",
+		}))
+		return
 	}
 
 	for {
@@ -1230,4 +1258,250 @@ func TestColabCellStdinGetpassAndSwitchRuntimeWithoutAutoRun(t *testing.T) {
 	if !strings.Contains(c2Out, "GOT_SECRET_LEN:21") || strings.Contains(c2Out+strings.Join(done.Logs, "\n"), "hf_super_secret_token") {
 		t.Fatalf("getpass 应拿到 21 字节且不泄漏明文，got out=%q logs=%v", c2Out, done.Logs)
 	}
+}
+
+func TestAppendCellOutputCarriageReturnAndRingCap(t *testing.T) {
+	m := &colabRuntimeManager{}
+	live := &colabLiveSession{
+		cells: []ColabCellView{{ID: "c1", Outputs: []string{}}},
+	}
+
+	m.appendCellOutput(live, "c1", "line-1")
+	m.appendCellOutput(live, "c1", "Downloading 10%\rDownloading 50%")
+	m.appendCellOutput(live, "c1", "\rDownloading 100%")
+	if len(live.cells[0].Outputs) != 1 || live.cells[0].Outputs[0] != "Downloading 100%" {
+		t.Fatalf("回车进度条应原地覆盖末行，got %v", live.cells[0].Outputs)
+	}
+	if len(live.logs) != 1 {
+		t.Fatalf("进度条原地刷新不应重复刷入连接日志，got %v", live.logs)
+	}
+
+	for i := 0; i < maxColabCellOutputLines+25; i++ {
+		m.appendCellOutput(live, "c1", fmt.Sprintf("step-%d", i))
+	}
+	outs := live.cells[0].Outputs
+	if len(outs) != maxColabCellOutputLines {
+		t.Fatalf("单元格输出应限制在 %d 行，got %d", maxColabCellOutputLines, len(outs))
+	}
+	wantLast := fmt.Sprintf("step-%d", maxColabCellOutputLines+24)
+	if outs[len(outs)-1] != wantLast {
+		t.Fatalf("环形滚动末行应为 %q，got %q", wantLast, outs[len(outs)-1])
+	}
+}
+
+func makeAppHarnessFromStore(t *testing.T, st *Store) (*App, http.Handler) {
+	t.Helper()
+	app2 := &App{store: st, dataDir: t.TempDir(), addr: "127.0.0.1:17800", pending: map[string]pendingAuth{}}
+	t.Cleanup(func() {
+		if app2.colabRT != nil {
+			app2.colabRT.mu.Lock()
+			ids := make([]int64, 0, len(app2.colabRT.sessions))
+			for id := range app2.colabRT.sessions {
+				ids = append(ids, id)
+			}
+			app2.colabRT.mu.Unlock()
+			for _, id := range ids {
+				app2.colabRT.stopRunnerOnly(id)
+			}
+		}
+	})
+	return app2, app2.routes()
+}
+
+func TestColabPersistOutputsAndReattachBusyCellAfterRestart(t *testing.T) {
+	mock := newMockColabServer(t)
+	app1, acc, h := setupColabRuntimeTestEnv(t, mock)
+	cells := []ColabCellSpec{
+		{ID: "c1", Title: "单元格 1", Code: "print('INIT_DONE')"},
+		{ID: "c2", Title: "单元格 2", Code: "subprocess.run(['python3', 'studio_colab_worker.py', '--help'], check=True)"},
+		{ID: "c4", Title: "单元格 4", Code: "cmd = ['/content/studio_worker/studio_colab_worker.py', '--api-base', 'https://example.com']\nprint('WORKER_BOOT')"},
+	}
+	// 1. 首次启动并在 c1 执行产生输出，模拟 c4 处于运行态并落盘
+	if rec := doColabReq(h, http.MethodPut, fmt.Sprintf("/api/colab/sessions/%d/cells", acc.ID), map[string]any{
+		"name": "worker-nb", "gpu": "A100", "high_ram": true, "mount_drive": false, "auto_resume": true, "cells": cells,
+	}, true); rec.Code != http.StatusOK {
+		t.Fatalf("保存单元格失败 %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doColabReq(h, http.MethodPost, fmt.Sprintf("/api/colab/sessions/%d/run-cell", acc.ID), map[string]any{
+		"cell_id": "c1", "code": cells[0].Code,
+	}, true); rec.Code != http.StatusOK {
+		t.Fatalf("运行 c1 失败 %d: %s", rec.Code, rec.Body.String())
+	}
+	ran := waitForSessionStatus(t, h, acc.ID, func(v ColabSessionView) bool {
+		return v.Status == colabStatusRunning && len(v.Cells) == 3 && v.Cells[0].Status == colabCellDone
+	})
+	if len(ran.Cells[0].Outputs) == 0 {
+		t.Fatalf("c1 应已有输出，got %+v", ran.Cells[0])
+	}
+	// 写入模拟重启前 c4 正在运行的持久化快照，并停止 app1 本地协程（不销毁云端实例）
+	rtSaved := colabPersistedRuntime{
+		Endpoint: ran.Endpoint, KernelID: "headless-worker-kernel", AssignedGPU: "NVIDIA A100-SXM4-80GB",
+		ActiveCellID: "c4", ExecSeq: 1,
+		Cells: []ColabCellView{
+			ran.Cells[0],
+			ran.Cells[1],
+			{ID: "c4", Title: "单元格 4", Code: cells[2].Code, Status: colabCellRunning, Outputs: []string{"PREV_BOOT_LINE_1"}},
+		},
+		Logs: []string{"[15:40:50] 算力节点已启动"},
+	}
+	rawRT, _ := json.Marshal(rtSaved)
+	app1.colabManager().stopRunnerOnly(acc.ID)
+	if err := app1.store.SaveColabSessionRuntimeJSON(acc.ID, string(rawRT)); err != nil {
+		t.Fatalf("写入 runtime_json 失败: %v", err)
+	}
+
+	// 2. 模拟客户端重启（新建 app2 共享同一 SQLite），冷启动即可见重启前历史输出
+	finishCh := make(chan struct{})
+	mock.mu.Lock()
+	mock.noBrowserSessions = true
+	mock.reattachKernelID = "headless-worker-kernel"
+	mock.reattachFinishCh = finishCh
+	mock.existingKernels = []jupyterKernelInfo{
+		{ID: "headless-worker-kernel", Name: "python3", ExecutionState: "busy", Connections: 0},
+	}
+	mock.mu.Unlock()
+
+	app2, h2 := makeAppHarnessFromStore(t, app1.store)
+	coldList := doColabReq(h2, http.MethodGet, "/api/colab/sessions", nil, false)
+	if coldList.Code != http.StatusOK || !strings.Contains(coldList.Body.String(), "PREV_BOOT_LINE_1") {
+		t.Fatalf("重启后冷启动应立即可见历史输出，code=%d body=%s", coldList.Code, coldList.Body.String())
+	}
+
+	// 3. inspect 自动重连云端忙碌内核到 c4，实时接收新日志并在 idle 后落态完成
+	inspRec := doColabReq(h2, http.MethodPost, fmt.Sprintf("/api/colab/sessions/%d/inspect", acc.ID), map[string]any{}, true)
+	if inspRec.Code != http.StatusOK {
+		t.Fatalf("inspect 失败 %d: %s", inspRec.Code, inspRec.Body.String())
+	}
+	liveView := waitForSessionStatus(t, h2, acc.ID, func(v ColabSessionView) bool {
+		return len(v.Cells) == 3 && strings.Contains(strings.Join(v.Cells[2].Outputs, "\n"), "REATTACHED_WORKER_LIVE_LINE")
+	})
+	c4Joined := strings.Join(liveView.Cells[2].Outputs, "\n")
+	if !strings.Contains(c4Joined, "PREV_BOOT_LINE_1") {
+		t.Fatalf("重连后应保留历史输出再追加新日志，got %q", c4Joined)
+	}
+	close(finishCh)
+	doneView := waitForSessionStatus(t, h2, acc.ID, func(v ColabSessionView) bool {
+		return v.Status == colabStatusRunning && len(v.Cells) == 3 && v.Cells[2].Status == colabCellDone
+	})
+	if doneView.Endpoint != ran.Endpoint {
+		t.Fatalf("重连完成后应保持绑定原实例 %s，got %s", ran.Endpoint, doneView.Endpoint)
+	}
+	app2.colabManager().stopRunnerOnly(acc.ID)
+	assertHeuristicOrphanKernelReattach(t, app1.store, mock, acc.ID, ran.Endpoint, cells)
+}
+
+func assertHeuristicOrphanKernelReattach(t *testing.T, st *Store, mock *mockColabServer, accountID int64, endpoint string, cells []ColabCellSpec) {
+	t.Helper()
+	// 故意写入上一轮误绑到 c2（含 --help 同名脚本）的快照，验证新版自动纠偏改绑回 c4 并清掉 c2 误绑提示
+	wrongRT, _ := json.Marshal(colabPersistedRuntime{
+		Endpoint: endpoint, KernelID: "headless-worker-kernel", ActiveCellID: "c2",
+		Cells: []ColabCellView{
+			{ID: "c1", Title: "单元格 1", Code: cells[0].Code, Status: colabCellIdle},
+			{ID: "c2", Title: "单元格 2", Code: cells[1].Code, Status: colabCellRunning, Outputs: []string{colabReattachBannerPrefix + " (headless)"}},
+			{ID: "c4", Title: "单元格 4", Code: cells[2].Code, Status: colabCellIdle},
+		},
+	})
+	if err := st.SaveColabSessionRuntimeJSON(accountID, string(wrongRT)); err != nil {
+		t.Fatalf("写入误绑 runtime_json 失败: %v", err)
+	}
+	finishCh := make(chan struct{})
+	mock.mu.Lock()
+	mock.reattachFinishCh = finishCh
+	mock.existingKernels = []jupyterKernelInfo{
+		{ID: "headless-worker-kernel", Name: "python3", ExecutionState: "busy", Connections: 0},
+	}
+	mock.mu.Unlock()
+	app3, h3 := makeAppHarnessFromStore(t, st)
+	if rec := doColabReq(h3, http.MethodPost, fmt.Sprintf("/api/colab/sessions/%d/inspect", accountID), map[string]any{}, true); rec.Code != http.StatusOK {
+		t.Fatalf("启发式 inspect 失败 %d: %s", rec.Code, rec.Body.String())
+	}
+	heurView := waitForSessionStatus(t, h3, accountID, func(v ColabSessionView) bool {
+		return len(v.Cells) == 3 && strings.Contains(strings.Join(v.Cells[2].Outputs, "\n"), "REATTACHED_WORKER_LIVE_LINE")
+	})
+	c4Text := strings.Join(heurView.Cells[2].Outputs, "\n")
+	if heurView.KernelID != "headless-worker-kernel" || len(heurView.Cells[1].Outputs) != 0 || !strings.Contains(c4Text, "[云端进程实况] PID 83189") {
+		t.Fatalf("应自动纠偏绑到 c4、清空 c2 误绑提示并回填云端进程实况，got kid=%q c2=%v c4=%q", heurView.KernelID, heurView.Cells[1].Outputs, c4Text)
+	}
+	close(finishCh)
+	waitForSessionStatus(t, h3, accountID, func(v ColabSessionView) bool {
+		return v.Status == colabStatusRunning && len(v.Cells) == 3 && v.Cells[2].Status == colabCellDone
+	})
+	app3.colabManager().stopRunnerOnly(accountID)
+}
+
+func TestColabReattachWorksWhenProbeFailsUnderHeavyLoadAndSupportsInterrupt(t *testing.T) {
+	mock := newMockColabServer(t)
+	finishCh := make(chan struct{})
+	defer close(finishCh)
+	mock.failCreateKernel = true
+	mock.noBrowserSessions = true
+	mock.reattachKernelID = "headless-worker-kernel"
+	mock.reattachFinishCh = finishCh
+	mock.activeAssignments["gpu-a100-heavy-load"] = colabAssignment{
+		Accelerator: colabGPUA100,
+		Endpoint:    "gpu-a100-heavy-load",
+		Variant:     1,
+		RuntimeProxyInfo: colabRuntimeProxyInfo{
+			Token: "tok-heavy", TokenExpiresInSeconds: 3600, URL: mock.srv.URL,
+		},
+	}
+	mock.existingKernels = []jupyterKernelInfo{
+		{ID: "headless-worker-kernel", Name: "python3", ExecutionState: "busy", Connections: 0},
+	}
+
+	app1, acc, h := setupColabRuntimeTestEnv(t, mock)
+	cells := []ColabCellSpec{
+		{ID: "c1", Title: "单元格 1", Code: "print('init')"},
+		{ID: "c4", Title: "单元格 4", Code: "print('worker-heavy')"},
+	}
+	if rec := doColabReq(h, http.MethodPut, fmt.Sprintf("/api/colab/sessions/%d/cells", acc.ID), map[string]any{
+		"name": "heavy-nb", "gpu": "A100", "high_ram": true, "mount_drive": false, "auto_resume": true, "cells": cells,
+	}, true); rec.Code != http.StatusOK {
+		t.Fatalf("保存单元格失败 %d: %s", rec.Code, rec.Body.String())
+	}
+	rtSaved, _ := json.Marshal(colabPersistedRuntime{
+		Endpoint: "gpu-a100-heavy-load", KernelID: "headless-worker-kernel", ActiveCellID: "c4",
+		Cells: []ColabCellView{
+			{ID: "c1", Title: "单元格 1", Code: cells[0].Code, Status: colabCellIdle},
+			{ID: "c4", Title: "单元格 4", Code: cells[1].Code, Status: colabCellRunning, Outputs: []string{"PREV_LINE_BEFORE_RESTART"}},
+		},
+	})
+	if err := app1.store.SaveColabSessionRuntimeJSON(acc.ID, string(rtSaved)); err != nil {
+		t.Fatalf("写入 runtime_json 失败: %v", err)
+	}
+
+	app2, h2 := makeAppHarnessFromStore(t, app1.store)
+	app2.resumePersistedColabSessions()
+
+	liveView := waitForSessionStatus(t, h2, acc.ID, func(v ColabSessionView) bool {
+		return v.Status == colabStatusExecuting &&
+			v.ActiveCellID == "c4" &&
+			len(v.Cells) == 2 &&
+			v.Cells[1].Status == colabCellRunning &&
+			strings.Contains(strings.Join(v.Cells[1].Outputs, "\n"), "REATTACHED_WORKER_LIVE_LINE")
+	})
+	if liveView.Workload == nil || !liveView.Workload.ProbePartial {
+		t.Fatalf("应在高负载探针降级（probe_partial=true）下仍成功接回运行态，got workload=%+v", liveView.Workload)
+	}
+	if !strings.Contains(strings.Join(liveView.Cells[1].Outputs, "\n"), "PREV_LINE_BEFORE_RESTART") {
+		t.Fatalf("接回后应保留重启前日志并追加实时流，got %v", liveView.Cells[1].Outputs)
+	}
+
+	intRec := doColabReq(h2, http.MethodPost, fmt.Sprintf("/api/colab/sessions/%d/interrupt", acc.ID), map[string]any{}, true)
+	if intRec.Code != http.StatusOK {
+		t.Fatalf("一键停止运行中单元格失败 %d: %s", intRec.Code, intRec.Body.String())
+	}
+	mock.mu.Lock()
+	interrupts := mock.interruptCount
+	mock.mu.Unlock()
+	if interrupts < 1 {
+		t.Fatalf("点击停止后应向目标内核发送 /interrupt 指令，got interruptCount=%d", interrupts)
+	}
+	afterStop := waitForSessionStatus(t, h2, acc.ID, func(v ColabSessionView) bool {
+		return v.Status == colabStatusRunning && len(v.Cells) == 2 && v.Cells[1].Status != colabCellRunning
+	})
+	if afterStop.ActiveCellID != "" {
+		t.Fatalf("中断后应退出运行态并保留 GPU 实例，got active=%q status=%q", afterStop.ActiveCellID, afterStop.Status)
+	}
+	app2.colabManager().stopRunnerOnly(acc.ID)
 }

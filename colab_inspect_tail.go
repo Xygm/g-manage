@@ -62,13 +62,14 @@ func populateColabHTTPTelemetry(
 	rtURL, rtToken string,
 	snap *ColabWorkloadSnapshot,
 	ownKernels map[string]bool,
-) {
+) []jupyterKernelInfo {
 	subCtx, cancel := context.WithTimeout(ctx, colabHTTPTelemetryTimeout)
 	defer cancel()
 
 	var (
 		wg        sync.WaitGroup
 		notebooks []ColabRemoteNotebook
+		kernels   []jupyterKernelInfo
 		res       colabHTTPResources
 		uptimeSec int64
 		files     []ColabRemoteFile
@@ -76,7 +77,7 @@ func populateColabHTTPTelemetry(
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
-		notebooks = fetchColabRemoteNotebooksWithFallback(subCtx, g, rtURL, rtToken, ownKernels)
+		notebooks, kernels = fetchColabRemoteNotebooksWithFallback(subCtx, g, rtURL, rtToken, ownKernels)
 	}()
 	go func() {
 		defer wg.Done()
@@ -117,6 +118,7 @@ func populateColabHTTPTelemetry(
 	if len(files) > 0 {
 		snap.WorkspaceFiles = files
 	}
+	return kernels
 }
 
 func fetchColabRemoteNotebooksWithFallback(
@@ -124,7 +126,7 @@ func fetchColabRemoteNotebooksWithFallback(
 	g *googleClient,
 	rtURL, rtToken string,
 	ownKernels map[string]bool,
-) []ColabRemoteNotebook {
+) ([]ColabRemoteNotebook, []jupyterKernelInfo) {
 	notebooks := fetchColabRemoteNotebooks(ctx, g, rtURL, rtToken)
 	seen := make(map[string]bool, len(notebooks))
 	for _, nb := range notebooks {
@@ -135,11 +137,11 @@ func fetchColabRemoteNotebooksWithFallback(
 	endpoint := strings.TrimRight(strings.TrimSpace(rtURL), "/") + "/api/kernels"
 	raw, status, err := doJupyterKernelReq(ctx, g, http.MethodGet, endpoint, rtToken, nil)
 	if err != nil || status/100 != 2 {
-		return notebooks
+		return notebooks, nil
 	}
 	var kernels []jupyterKernelInfo
 	if json.Unmarshal(raw, &kernels) != nil {
-		return notebooks
+		return notebooks, nil
 	}
 	for _, k := range kernels {
 		kid := strings.TrimSpace(k.ID)
@@ -147,7 +149,7 @@ func fetchColabRemoteNotebooksWithFallback(
 			continue
 		}
 		state := strings.ToLower(strings.TrimSpace(k.ExecutionState))
-		if state != "busy" && k.Connections <= 0 {
+		if state != "busy" {
 			continue
 		}
 		shortID := kid
@@ -159,9 +161,10 @@ func fetchColabRemoteNotebooksWithFallback(
 			KernelID:       kid,
 			ExecutionState: strings.TrimSpace(k.ExecutionState),
 			Connections:    k.Connections,
+			Headless:       true,
 		})
 	}
-	return notebooks
+	return notebooks, kernels
 }
 
 func fetchColabHTTPResources(ctx context.Context, g *googleClient, rtURL, rtToken string) colabHTTPResources {

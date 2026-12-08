@@ -60,6 +60,7 @@ type ColabSessionConfig struct {
 	CheckpointDir string          `json:"checkpoint_dir"`
 	StartupCode   string          `json:"startup_code"`
 	Cells         []ColabCellSpec `json:"cells"`
+	RuntimeJSON   string          `json:"-"`
 	AutoResume    bool            `json:"auto_resume"`
 	CreatedAt     int64           `json:"created_at"`
 	UpdatedAt     int64           `json:"updated_at"`
@@ -124,7 +125,7 @@ func scanColabSessionConfig(row interface{ Scan(...any) error }) (ColabSessionCo
 	var cellsJSON string
 	err := row.Scan(
 		&c.ID, &c.AccountID, &c.Name, &c.GPU, &highRAM, &mountDrive,
-		&c.CheckpointDir, &c.StartupCode, &cellsJSON, &autoResume, &c.CreatedAt, &c.UpdatedAt,
+		&c.CheckpointDir, &c.StartupCode, &cellsJSON, &c.RuntimeJSON, &autoResume, &c.CreatedAt, &c.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ColabSessionConfig{}, errColabSessionNotFound
@@ -168,7 +169,7 @@ func (s *Store) UpsertColabSessionConfig(c ColabSessionConfig) (ColabSessionConf
 		return ColabSessionConfig{}, err
 	}
 	return scanColabSessionConfig(s.db.QueryRow(
-		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, auto_resume, created_at, updated_at
+		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, runtime_json, auto_resume, created_at, updated_at
 		 FROM colab_sessions WHERE account_id = ?`, c.AccountID,
 	))
 }
@@ -177,7 +178,7 @@ func (s *Store) GetColabSessionConfigByAccount(accountID int64) (ColabSessionCon
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return scanColabSessionConfig(s.db.QueryRow(
-		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, auto_resume, created_at, updated_at
+		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, runtime_json, auto_resume, created_at, updated_at
 		 FROM colab_sessions WHERE account_id = ?`, accountID,
 	))
 }
@@ -186,7 +187,7 @@ func (s *Store) ListColabSessionConfigs() ([]ColabSessionConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(
-		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, auto_resume, created_at, updated_at
+		`SELECT id, account_id, name, gpu, high_ram, mount_drive, checkpoint_dir, startup_code, cells_json, runtime_json, auto_resume, created_at, updated_at
 		 FROM colab_sessions ORDER BY updated_at DESC, id DESC`,
 	)
 	if err != nil {
@@ -208,6 +209,13 @@ func (s *Store) DeleteColabSessionConfigByAccount(accountID int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`DELETE FROM colab_sessions WHERE account_id = ?`, accountID)
+	return err
+}
+
+func (s *Store) SaveColabSessionRuntimeJSON(accountID int64, runtimeJSON string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE colab_sessions SET runtime_json = ? WHERE account_id = ?`, runtimeJSON, accountID)
 	return err
 }
 
@@ -244,10 +252,15 @@ type colabLiveSession struct {
 	connectOnly      bool
 	forceNew         bool
 	targetEndpoint   string
+	targetKernelID   string
+	reattachCellID   string
 	excludeEndpoints map[string]bool
 	pendingInput     *ColabPendingInput
 	updatedAt        int64
 	cellInterrupted  bool
+	persistDirty     bool
+	persistTimer     *time.Timer
+	lastPersistAt    time.Time
 
 	cancel     context.CancelFunc
 	cellCancel context.CancelFunc
@@ -380,6 +393,7 @@ func (m *colabRuntimeManager) viewFor(acc Account, cfg ColabSessionConfig) Colab
 	if wl != nil {
 		attachURL = wl.AttachURL
 	}
+	cells, logs := restorePersistedCellsAndLogs(cfg)
 	return ColabSessionView{
 		AccountID:     acc.ID,
 		Email:         acc.Email,
@@ -393,8 +407,8 @@ func (m *colabRuntimeManager) viewFor(acc Account, cfg ColabSessionConfig) Colab
 		Status:        colabStatusIdle,
 		StatusText:    "未启动",
 		AttachURL:     attachURL,
-		Cells:         buildInitialCellViews(cfg.Cells),
-		Logs:          []string{},
+		Cells:         cells,
+		Logs:          logs,
 		Workload:      wl,
 		UpdatedAt:     cfg.UpdatedAt,
 	}
@@ -463,6 +477,7 @@ func (m *colabRuntimeManager) startSessionInternal(acc Account, cfg ColabSession
 	m.mu.Lock()
 	prevWorkload := m.workloads[acc.ID]
 	m.mu.Unlock()
+	restoredCells, restoredLogs, restoredSeq := restoreForNewLiveSession(cfg)
 	live := &colabLiveSession{
 		cfg:            cfg,
 		email:          acc.Email,
@@ -474,8 +489,9 @@ func (m *colabRuntimeManager) startSessionInternal(acc Account, cfg ColabSession
 		targetEndpoint: targetEndpoint,
 		startedAt:      now,
 		updatedAt:      now,
-		cells:          buildInitialCellViews(cfg.Cells),
-		logs:           []string{},
+		execSeq:        restoredSeq,
+		cells:          restoredCells,
+		logs:           restoredLogs,
 		workload:       prevWorkload,
 		cancel:         cancel,
 		done:           make(chan struct{}),
@@ -561,9 +577,9 @@ func (m *colabRuntimeManager) stopSession(accountID int64, unassign bool) (Colab
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if live != nil {
 		live.endpoint, live.runtimeURL, live.proxyToken, live.kernelID, live.attachURL = "", "", "", "", ""
+		live.activeCellID = ""
 		live.nextRetryAt = 0
 		if releaseErr != nil {
 			live.status = colabStatusError
@@ -583,16 +599,21 @@ func (m *colabRuntimeManager) stopSession(accountID int64, unassign bool) (Colab
 			}
 			m.appendLogLocked(live, "已彻底销毁云端 GPU 实例，停止扣费")
 		}
-		return m.snapshotLocked(live), releaseErr
+		view := m.snapshotLocked(live)
+		m.mu.Unlock()
+		m.flushPersistedRuntime(live)
+		return view, releaseErr
 	}
+	m.mu.Unlock()
 	if cfgErr != nil {
 		return ColabSessionView{AccountID: acc.ID, Email: acc.Email, Status: colabStatusIdle, StatusText: "未启动", Logs: []string{}}, nil
 	}
+	cells, logs := restorePersistedCellsAndLogs(cfg)
 	return ColabSessionView{
 		AccountID: acc.ID, Email: acc.Email, Name: cfg.Name, GPU: cfg.GPU, HighRAM: cfg.HighRAM,
 		MountDrive: cfg.MountDrive, CheckpointDir: cfg.CheckpointDir, StartupCode: cfg.StartupCode,
 		AutoResume: cfg.AutoResume, Status: colabStatusIdle, StatusText: "已停止",
-		Cells: buildInitialCellViews(cfg.Cells), Logs: []string{}, UpdatedAt: cfg.UpdatedAt,
+		Cells: cells, Logs: logs, UpdatedAt: cfg.UpdatedAt,
 	}, nil
 }
 
@@ -694,6 +715,7 @@ type colabLoopSessionState struct {
 func (m *colabRuntimeManager) runSessionLoop(ctx context.Context, live *colabLiveSession) {
 	defer notePanic("Colab 托管调度")
 	defer close(live.done)
+	defer m.flushPersistedRuntime(live)
 
 	for {
 		if ctx.Err() != nil {
@@ -758,7 +780,7 @@ func (m *colabRuntimeManager) acquireAndPrepareRuntime(ctx context.Context, live
 		}
 		return nil, false, err
 	}
-	kernelID, err := ensureColabJupyterKernel(ctx, g, asgn.RuntimeProxyInfo.URL, asgn.RuntimeProxyInfo.Token)
+	kernelID, err := m.acquireOrEnsureKernel(ctx, live, g, asgn.RuntimeProxyInfo.URL, asgn.RuntimeProxyInfo.Token)
 	if err != nil {
 		_ = cli.unassignRuntime(context.Background(), accessToken, asgn.Endpoint)
 		return nil, true, fmt.Errorf("%w（内核初始化超时：%v）", errColabOutOfStock, err)
@@ -895,6 +917,7 @@ func (m *colabRuntimeManager) recordAssignedRuntime(live *colabLiveSession, asgn
 		m.appendLogLocked(live, fmt.Sprintf("新实例分配成功：%s（内核 %s）", asgn.Endpoint, kernelID))
 	}
 	m.mu.Unlock()
+	m.flushPersistedRuntime(live)
 }
 
 func (m *colabRuntimeManager) waitHuntRetry(ctx context.Context, live *colabLiveSession, cause error) bool {
@@ -967,6 +990,9 @@ func (m *colabRuntimeManager) driveAssignedRuntime(ctx context.Context, live *co
 }
 
 func (m *colabRuntimeManager) runInitialPipeline(ctx context.Context, live *colabLiveSession, st *colabLoopSessionState) error {
+	if reattachID := m.consumeReattachCellID(live); reattachID != "" {
+		return m.watchReattachedLiveCell(ctx, live, st, reattachID)
+	}
 	cfg := m.liveConfig(live)
 	if err := m.runGPUProbeStep(ctx, live, st); err != nil {
 		return err

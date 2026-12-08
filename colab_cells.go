@@ -275,18 +275,18 @@ func (m *colabRuntimeManager) runCellSequence(
 
 func (m *colabRuntimeManager) clearQueuedCells(live *colabLiveSession) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	for i := range live.cells {
 		if live.cells[i].Status == colabCellQueued {
 			live.cells[i].Status = colabCellIdle
 		}
 	}
 	live.activeCellID = ""
+	m.mu.Unlock()
+	m.flushPersistedRuntime(live)
 }
 
 func (m *colabRuntimeManager) beginCellRun(live *colabLiveSession, cellID string, pos, total int) (code, label string, ok bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	for i := range live.cells {
 		if live.cells[i].ID == cellID {
 			c := &live.cells[i]
@@ -302,32 +302,46 @@ func (m *colabRuntimeManager) beginCellRun(live *colabLiveSession, cellID string
 			label = firstNonEmpty(c.Title, fmt.Sprintf("单元格 %d", i+1))
 			live.statusText = fmt.Sprintf("%s 正在执行 %s（%d/%d）...", live.cfg.GPU, label, pos, total)
 			m.appendLogLocked(live, fmt.Sprintf("▶ 开始执行 %s", label))
-			return c.Code, label, true
+			code, ok = c.Code, true
+			break
 		}
 	}
-	return "", "", false
+	m.mu.Unlock()
+	if ok {
+		m.flushPersistedRuntime(live)
+	}
+	return code, label, ok
 }
 
 func (m *colabRuntimeManager) appendCellOutput(live *colabLiveSession, cellID, line string) {
 	trimmed := strings.TrimRight(line, "\r\n")
+	text, overwrite := collapseCarriageReturnSegment(trimmed)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := range live.cells {
 		if live.cells[i].ID == cellID {
 			c := &live.cells[i]
-			c.Outputs = append(c.Outputs, trimmed)
-			if len(c.Outputs) > maxColabCellOutputLines {
-				c.Outputs = append([]string(nil), c.Outputs[len(c.Outputs)-maxColabCellOutputLines:]...)
+			if overwrite && len(c.Outputs) > 0 {
+				c.Outputs[len(c.Outputs)-1] = text
+			} else {
+				c.Outputs = append(c.Outputs, text)
+				if len(c.Outputs) > maxColabCellOutputLines {
+					c.Outputs = append([]string(nil), c.Outputs[len(c.Outputs)-maxColabCellOutputLines:]...)
+				}
 			}
 			break
 		}
 	}
-	m.appendLogLocked(live, trimmed)
+	if overwrite {
+		live.updatedAt = time.Now().Unix()
+	} else {
+		m.appendLogLocked(live, text)
+	}
+	m.scheduleThrottledPersistLocked(live)
 }
 
 func (m *colabRuntimeManager) appendCellImage(live *colabLiveSession, cellID, dataURI string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	for i := range live.cells {
 		if live.cells[i].ID == cellID {
 			c := &live.cells[i]
@@ -338,11 +352,12 @@ func (m *colabRuntimeManager) appendCellImage(live *colabLiveSession, cellID, da
 			break
 		}
 	}
+	m.mu.Unlock()
+	m.flushPersistedRuntime(live)
 }
 
 func (m *colabRuntimeManager) finishCellRun(live *colabLiveSession, cellID, label string, startTime time.Time, runErr error, interrupted bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	live.activeCellID = ""
 	live.cellCancel = nil
 	live.cellInterrupted = false
@@ -371,6 +386,8 @@ func (m *colabRuntimeManager) finishCellRun(live *colabLiveSession, cellID, labe
 		}
 	}
 	live.updatedAt = time.Now().Unix()
+	m.mu.Unlock()
+	m.flushPersistedRuntime(live)
 }
 
 func (m *colabRuntimeManager) executeOneLiveCell(
@@ -421,6 +438,7 @@ func (m *colabRuntimeManager) updateLiveCellsConfig(acc Account, cfg ColabSessio
 		live.updatedAt = time.Now().Unix()
 		return m.snapshotLocked(live)
 	}
+	cells, logs := restorePersistedCellsAndLogs(cfg)
 	return ColabSessionView{
 		AccountID:     acc.ID,
 		Email:         acc.Email,
@@ -433,8 +451,8 @@ func (m *colabRuntimeManager) updateLiveCellsConfig(acc Account, cfg ColabSessio
 		AutoResume:    cfg.AutoResume,
 		Status:        colabStatusIdle,
 		StatusText:    "未启动",
-		Cells:         buildInitialCellViews(cfg.Cells),
-		Logs:          []string{},
+		Cells:         cells,
+		Logs:          logs,
 		UpdatedAt:     cfg.UpdatedAt,
 	}
 }
