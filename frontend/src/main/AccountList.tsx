@@ -6,6 +6,7 @@ import {
   selectAllDisplayed, toggleCheckedId, toggleCollapseFamily, toggleSortBy, visibleAccounts, type DisplayRow,
 } from "../lib/app";
 import { resolveColumns, type ColSpec, type ResolvedLayout } from "../lib/columns";
+import { formatColabRuntimeEst, hasColabGPU } from "../lib/colab";
 import { billingAlertOf, familyAlertOf, healthLabel, healthOf, openFamilySeatsOf, type Health, type LinkedManager, type Sort } from "../lib/health";
 import {
   apiCreditAmountLabel, currentMonthStr, effectiveRegion, effectiveTier, familyCooldownOf, fmtCompactNum, humanQuotaError,
@@ -574,26 +575,190 @@ function PerksShimmer() {
   return <span className="ml-auto block h-2.5 w-8 rounded-full skeleton" />;
 }
 
-function RowCell({
-  colId,
-  width,
-  a,
-  h,
-  label,
-  bill,
-  showBill,
-  awaiting,
-  syncingPerks,
-  paid,
-  tier,
-  curMonth,
-  qerr,
-  g,
-  c,
-  colors,
-  activeTag,
-  linkedMgr,
-}: {
+function ColabCell({ width, a, syncingPerks, paid }: { width: number; a: Account; syncingPerks: boolean; paid: boolean }) {
+  const p = a.perks;
+  const style = { width };
+  if (syncingPerks && p?.colab_cu === undefined) {
+    return <div style={style} className="relative shrink-0"><PerksShimmer /></div>;
+  }
+  if (p?.colab_cu !== undefined) {
+    const gpuTip = p.colab_gpus?.length ? ` · 可用 ${p.colab_gpus.slice(0, 4).join(" / ")}` : "";
+    const a100Est = hasColabGPU(a, "A100") && p.colab_cu > 0 ? `（A100 ${formatColabRuntimeEst(p.colab_cu, "A100")}）` : "";
+    return (
+      <div style={style} className="relative shrink-0">
+        <Tooltip label={`Colab 剩余 ${p.colab_cu} 计算单元（CU）${gpuTip}${a100Est}`}>
+          <span className={cx("block text-right text-sm font-medium tnum", p.colab_cu > 0 ? "text-ink" : "text-ink-3")}>
+            {fmtCompactNum(Math.round(p.colab_cu))}
+          </span>
+        </Tooltip>
+      </div>
+    );
+  }
+  return <div style={style} className="relative shrink-0"><QuietDash hint={paid ? "会员号尚未同步 Colab 算力" : undefined} /></div>;
+}
+
+function ApiCell({ width, a, syncingPerks, paid, tier, curMonth }: { width: number; a: Account; syncingPerks: boolean; paid: boolean; tier: string; curMonth: string }) {
+  const p = a.perks;
+  const style = { width };
+  if (syncingPerks && p?.api_credit_balance === undefined && !p?.api_credit_claimed_month) {
+    return <div style={style} className="relative shrink-0"><PerksShimmer /></div>;
+  }
+  const claimedNow = p?.api_credit_claimed_month === curMonth;
+  if (claimedNow && p?.api_credit_balance !== undefined) {
+    const amt = p.api_credit_balance >= 100 ? `$${Math.round(p.api_credit_balance)}` : `$${p.api_credit_balance.toFixed(1).replace(/\.0$/, "")}`;
+    return (
+      <div style={style} className="relative shrink-0">
+        <Tooltip label={`本月 API 赠金已激活 · 剩余 $${p.api_credit_balance.toFixed(2)}${p.api_credit_total ? ` / $${p.api_credit_total}` : ""}`}>
+          <span className={cx("block text-right text-sm font-medium tnum", p.api_credit_balance > 0 ? "text-ok" : "text-ink-3")}>{amt}</span>
+        </Tooltip>
+      </div>
+    );
+  }
+  if (claimedNow) {
+    return (
+      <div style={style} className="relative shrink-0">
+        <Tooltip label={`已记录 ${curMonth} 开发者赠金已领取`}><span className="block text-right text-xs font-medium text-ok">已领</span></Tooltip>
+      </div>
+    );
+  }
+  if (paid) {
+    return (
+      <div style={style} className="relative shrink-0">
+        <Tooltip label={`本月 ${p?.api_credit_total ? `$${p.api_credit_total}/月` : apiCreditAmountLabel(tier)} 赠金待激活或确认`}>
+          <span className="block text-right text-xs font-medium text-warn">待领</span>
+        </Tooltip>
+      </div>
+    );
+  }
+  return <div style={style} className="relative shrink-0"><QuietDash /></div>;
+}
+
+function FamilyCell({ width, a, syncingPerks, paid, linkedMgr }: { width: number; a: Account; syncingPerks: boolean; paid: boolean; linkedMgr?: LinkedManager }) {
+  const p = a.perks;
+  const style = { width };
+  if (syncingPerks && !p?.family_role && !p?.family_seats?.length) {
+    return <div style={style} className="relative shrink-0"><PerksShimmer /></div>;
+  }
+  const famAlert = familyAlertOf(a);
+  const reg = effectiveRegion(a);
+  const regTip = reg ? ` · ${reg}` : "";
+  if (famAlert) {
+    const short = famAlert.kind === "unshared" ? "未共享" : famAlert.kind === "seat_overdue" ? "车位超期" : "车位临期";
+    return (
+      <div style={style} className="relative shrink-0">
+        <Tooltip label={famAlert.hint}>
+          <span className={cx("block text-right text-xs font-medium", famAlert.tone === "danger" ? "text-danger" : "text-warn")}>{short}</span>
+        </Tooltip>
+      </div>
+    );
+  }
+  if (p?.family_role === "manager") {
+    const openSeats = openFamilySeatsOf(a);
+    const used = Math.max(0, 5 - openSeats);
+    return (
+      <div style={style} className="relative shrink-0">
+        <Tooltip label={`家庭组车头${regTip} · 已占 ${used}/5 席，空余 ${openSeats} 席`}>
+          <span className={cx("block text-right text-xs font-medium tnum", openSeats > 0 ? "text-ok" : "text-ink-3")}>
+            {openSeats > 0 ? `空 ${openSeats}/5` : "满 5/5"}
+          </span>
+        </Tooltip>
+      </div>
+    );
+  }
+  if (p?.family_role === "member" || linkedMgr) {
+    if (linkedMgr && !linkedMgr.isExternal && linkedMgr.manager) {
+      return (
+        <div style={style} className="relative shrink-0">
+          <Tooltip label={`本库家庭组子号 · 归属主号：${linkedMgr.manager.email}${regTip}`}>
+            <span className="block text-right text-xs font-medium text-accent">本库子号</span>
+          </Tooltip>
+        </div>
+      );
+    }
+    const extDesc = linkedMgr?.managerEmail && linkedMgr?.managerName ? `${linkedMgr.managerEmail}（${linkedMgr.managerName}）` : linkedMgr?.managerEmail || linkedMgr?.managerName || "主号不在本库";
+    return (
+      <div style={style} className="relative shrink-0">
+        <Tooltip label={`外部家庭组 · 主号：${extDesc}${regTip}`}><span className="block text-right text-xs font-medium text-warn">外部组</span></Tooltip>
+      </div>
+    );
+  }
+  const cd = familyCooldownOf(p?.family_left_date);
+  if (cd?.active) {
+    return (
+      <div style={style} className="relative shrink-0">
+        <Tooltip label={`12 个月换组冷却中 · 还剩 ${cd.daysLeft} 天（至 ${cd.untilDate}）`}><span className="block text-right text-xs font-medium text-warn">冷却中</span></Tooltip>
+      </div>
+    );
+  }
+  if (p?.family_role === "none" && paid) {
+    return (
+      <div style={style} className="relative shrink-0">
+        <Tooltip label={`未建家庭组${regTip} · 可拉 5 个成员共享会员`}><span className="block text-right text-xs text-ink-3">未建组</span></Tooltip>
+      </div>
+    );
+  }
+  return <div style={style} className="relative shrink-0"><QuietDash /></div>;
+}
+
+function RenewalCell({ width, a, bill, syncingPerks, paid }: { width: number; a: Account; bill: ReturnType<typeof billingAlertOf>; syncingPerks: boolean; paid: boolean }) {
+  const p = a.perks;
+  const style = { width };
+  if (syncingPerks && !p?.renewal_date) {
+    return <div style={style} className="relative shrink-0"><PerksShimmer /></div>;
+  }
+  if (p?.renewal_date) {
+    const auto = p.billing_state === "auto_renew";
+    const suffix = auto ? "续" : p.billing_state === "cancelled" ? "止" : "";
+    const toneCls = bill?.urgent && bill.tone === "danger" ? "font-semibold text-danger" : bill ? "font-medium text-warn" : "text-ink-2";
+    const tip = `${p.renewal_date} ${auto ? "自动扣费" : "到期"}${bill ? `（${bill.text}）` : ""}`;
+    return (
+      <div style={style} className="relative shrink-0">
+        <Tooltip label={tip}>
+          <span className={cx("flex items-baseline justify-end gap-0.5 font-mono text-xs tnum", toneCls)}>
+            <span>{p.renewal_date.slice(5)}</span>
+            {suffix && <span className={cx("font-sans text-2xs", bill?.urgent ? "opacity-90" : "text-ink-3")}>{suffix}</span>}
+          </span>
+        </Tooltip>
+      </div>
+    );
+  }
+  if (p?.billing_state === "expired") {
+    return <div style={style} className="relative shrink-0 text-right text-xs text-ink-3">已到期</div>;
+  }
+  return <div style={style} className="relative shrink-0"><QuietDash hint={paid ? "尚未记录订阅到期或扣费日" : undefined} /></div>;
+}
+
+function QuotaCell({ width, a, qerr, g, c }: { width: number; a: Account; qerr: ReturnType<typeof humanQuotaError> | null; g: number | null; c: number | null }) {
+  const style = { width };
+  if (a.has_token && a.quota && !(a.service_disabled && a.appeal_at > 0)) {
+    const gp = g === null ? null : pct(g);
+    const cp = c === null ? null : pct(c);
+    const minP = gp !== null && cp !== null ? Math.min(gp, cp) : gp ?? cp;
+    return (
+      <div style={style} className={cx("relative shrink-0", qerr && "opacity-50")}>
+        <Tooltip label={`Gemini ${gp === null ? "—" : gp + "%"} · Claude / GPT ${cp === null ? "—" : cp + "%"}（右侧显示较低池百分比）`}>
+          <QuotaSlots
+            left={<><QuotaBar fraction={g} thin label="Gemini 剩余" /><QuotaBar fraction={c} thin label="Claude 剩余" className="[--bar-ok:var(--violet)]" /></>}
+            right={minP === null ? "—" : `${minP}%`}
+            rightCls={cx("font-medium", minP === null ? "text-ink-3" : minP <= 0 ? "text-danger" : minP < 20 ? "text-warn" : "text-ink-2")}
+          />
+        </Tooltip>
+      </div>
+    );
+  }
+  if (qerr && !qerr.revoked && !(a.service_disabled && a.appeal_at > 0)) {
+    return (
+      <div style={style} className="relative shrink-0">
+        <Tooltip label={qerr.text}>
+          <QuotaSlots left={<AlertTriangle size={11} strokeWidth={2.1} className="self-end text-danger" />} right="异常" rightCls="text-danger" />
+        </Tooltip>
+      </div>
+    );
+  }
+  return <div style={style} className="relative shrink-0"><QuotaSlots right="—" rightCls="select-none text-ink-3/45" /></div>;
+}
+
+interface RowCellProps {
   colId: ListColId;
   width: number;
   a: Account;
@@ -612,7 +777,10 @@ function RowCell({
   colors: Record<string, string> | undefined;
   activeTag: string;
   linkedMgr?: LinkedManager;
-}) {
+}
+
+function RowCell(props: RowCellProps) {
+  const { colId, width, a, h, label, bill, showBill, awaiting, syncingPerks, paid, tier, curMonth, qerr, g, c, colors, activeTag, linkedMgr } = props;
   const p = a.perks;
   const style = { width };
 
@@ -636,304 +804,49 @@ function RowCell({
           {a.tags.length > 2 && <span className="shrink-0 text-2xs text-ink-3">+{a.tags.length - 2}</span>}
         </div>
       );
-
     case "status":
       return (
         <div style={style} className="relative shrink-0">
           {awaiting ? (
-            <Pill tone="accent" dot className="[&>span:first-child]:breathe">
-              等待授权…
-            </Pill>
+            <Pill tone="accent" dot className="[&>span:first-child]:breathe">等待授权…</Pill>
           ) : showBill && bill ? (
-            <Pill tone={bill.tone} dot title={bill.hint}>
-              {bill.text}
-            </Pill>
+            <Pill tone={bill.tone} dot title={bill.hint}>{bill.text}</Pill>
           ) : h === "changed" ? (
-            /* 健康常态不再用无边框漂浮胶囊，圆点与上方各行胶囊严格穿成一条垂直线 */
             <span title={label.hint} className="inline-flex h-[22px] max-w-full items-center gap-1.5 pl-2 text-xs text-ink-3">
               <span className="size-1.5 shrink-0 rounded-full bg-ok-dot/75" />
               <span className="truncate">已改密</span>
             </span>
           ) : (
-            <Pill tone={toneOf[h]} dot={h !== "risk"} progress={h === "risk" && a.risk_days ? a.login_days / a.risk_days : undefined} title={label.hint}>
-              {label.text}
-            </Pill>
+            <Pill tone={toneOf[h]} dot={h !== "risk"} progress={h === "risk" && a.risk_days ? a.login_days / a.risk_days : undefined} title={label.hint}>{label.text}</Pill>
           )}
         </div>
       );
-
-    case "flow": {
-      if (syncingPerks && p?.flow_credits === undefined) {
-        return (
-          <div style={style} className="relative shrink-0">
-            <PerksShimmer />
-          </div>
-        );
-      }
+    case "flow":
+      if (syncingPerks && p?.flow_credits === undefined) return <div style={style} className="relative shrink-0"><PerksShimmer /></div>;
       if (p?.flow_credits !== undefined) {
         const tip = `Flow 剩余 ${p.flow_credits.toLocaleString("en-US")} 积分${p.flow_next_grant_at ? ` · 下次到账 ${p.flow_next_grant_at}` : ""}`;
         return (
           <div style={style} className="relative shrink-0">
             <Tooltip label={tip}>
-              <span className={cx("block text-right text-sm font-medium tnum", p.flow_credits > 0 ? "text-ink" : "text-ink-3")}>
-                {fmtCompactNum(p.flow_credits)}
-              </span>
+              <span className={cx("block text-right text-sm font-medium tnum", p.flow_credits > 0 ? "text-ink" : "text-ink-3")}>{fmtCompactNum(p.flow_credits)}</span>
             </Tooltip>
           </div>
         );
       }
-      return (
-        <div style={style} className="relative shrink-0">
-          <QuietDash hint={paid ? "会员号尚未同步 Flow 积分，可在右侧卡片点 ↻ 读取" : undefined} />
-        </div>
-      );
-    }
-
-    case "colab": {
-      if (syncingPerks && p?.colab_cu === undefined) {
-        return (
-          <div style={style} className="relative shrink-0">
-            <PerksShimmer />
-          </div>
-        );
-      }
-      if (p?.colab_cu !== undefined) {
-        const gpuTip = p.colab_gpus?.length ? ` · 可用 ${p.colab_gpus.slice(0, 4).join(" / ")}` : "";
-        // 列宽有限，整数显示（1,000 / 2,495）不带单位；精确值和单位在悬停提示里
-        return (
-          <div style={style} className="relative shrink-0">
-            <Tooltip label={`Colab 剩余 ${p.colab_cu} 计算单元（CU）${gpuTip}`}>
-              <span className={cx("block text-right text-sm font-medium tnum", p.colab_cu > 0 ? "text-ink" : "text-ink-3")}>
-                {fmtCompactNum(Math.round(p.colab_cu))}
-              </span>
-            </Tooltip>
-          </div>
-        );
-      }
-      return (
-        <div style={style} className="relative shrink-0">
-          <QuietDash hint={paid ? "会员号尚未同步 Colab 算力" : undefined} />
-        </div>
-      );
-    }
-
-    case "api": {
-      if (syncingPerks && p?.api_credit_balance === undefined && !p?.api_credit_claimed_month) {
-        return (
-          <div style={style} className="relative shrink-0">
-            <PerksShimmer />
-          </div>
-        );
-      }
-      const claimedNow = p?.api_credit_claimed_month === curMonth;
-      if (claimedNow && p?.api_credit_balance !== undefined) {
-        const amt = p.api_credit_balance >= 100 ? `$${Math.round(p.api_credit_balance)}` : `$${p.api_credit_balance.toFixed(1).replace(/\.0$/, "")}`;
-        return (
-          <div style={style} className="relative shrink-0">
-            <Tooltip label={`本月 API 赠金已激活 · 剩余 $${p.api_credit_balance.toFixed(2)}${p.api_credit_total ? ` / $${p.api_credit_total}` : ""}`}>
-              <span className={cx("block text-right text-sm font-medium tnum", p.api_credit_balance > 0 ? "text-ok" : "text-ink-3")}>{amt}</span>
-            </Tooltip>
-          </div>
-        );
-      }
-      if (claimedNow) {
-        return (
-          <div style={style} className="relative shrink-0">
-            <Tooltip label={`已记录 ${curMonth} 开发者赠金已领取`}>
-              <span className="block text-right text-xs font-medium text-ok">已领</span>
-            </Tooltip>
-          </div>
-        );
-      }
-      if (paid) {
-        return (
-          <div style={style} className="relative shrink-0">
-            <Tooltip label={`本月 ${p?.api_credit_total ? `$${p.api_credit_total}/月` : apiCreditAmountLabel(tier)} 赠金待激活或确认`}>
-              <span className="block text-right text-xs font-medium text-warn">待领</span>
-            </Tooltip>
-          </div>
-        );
-      }
-      return (
-        <div style={style} className="relative shrink-0">
-          <QuietDash />
-        </div>
-      );
-    }
-
-    case "family": {
-      if (syncingPerks && !p?.family_role && !p?.family_seats?.length) {
-        return (
-          <div style={style} className="relative shrink-0">
-            <PerksShimmer />
-          </div>
-        );
-      }
-      const famAlert = familyAlertOf(a);
-      const reg = effectiveRegion(a);
-      const regTip = reg ? ` · ${reg}` : "";
-      if (famAlert) {
-        const short = famAlert.kind === "unshared" ? "未共享" : famAlert.kind === "seat_overdue" ? "车位超期" : "车位临期";
-        return (
-          <div style={style} className="relative shrink-0">
-            <Tooltip label={famAlert.hint}>
-              <span className={cx("block text-right text-xs font-medium", famAlert.tone === "danger" ? "text-danger" : "text-warn")}>
-                {short}
-              </span>
-            </Tooltip>
-          </div>
-        );
-      }
-      if (p?.family_role === "manager") {
-        const openSeats = openFamilySeatsOf(a);
-        const used = Math.max(0, 5 - openSeats);
-        return (
-          <div style={style} className="relative shrink-0">
-            <Tooltip label={`家庭组车头${regTip} · 已占 ${used}/5 席，空余 ${openSeats} 席`}>
-              <span className={cx("block text-right text-xs font-medium tnum", openSeats > 0 ? "text-ok" : "text-ink-3")}>
-                {openSeats > 0 ? `空 ${openSeats}/5` : "满 5/5"}
-              </span>
-            </Tooltip>
-          </div>
-        );
-      }
-      if (p?.family_role === "member" || linkedMgr) {
-        if (linkedMgr && !linkedMgr.isExternal && linkedMgr.manager) {
-          return (
-            <div style={style} className="relative shrink-0">
-              <Tooltip label={`本库家庭组子号 · 归属主号：${linkedMgr.manager.email}${regTip}`}>
-                <span className="block text-right text-xs font-medium text-accent">本库子号</span>
-              </Tooltip>
-            </div>
-          );
-        }
-        const extDesc =
-          linkedMgr?.managerEmail && linkedMgr?.managerName
-            ? `${linkedMgr.managerEmail}（${linkedMgr.managerName}）`
-            : linkedMgr?.managerEmail || linkedMgr?.managerName || "主号不在本库";
-        return (
-          <div style={style} className="relative shrink-0">
-            <Tooltip label={`外部家庭组 · 主号：${extDesc}${regTip}`}>
-              <span className="block text-right text-xs font-medium text-warn">外部组</span>
-            </Tooltip>
-          </div>
-        );
-      }
-      const cd = familyCooldownOf(p?.family_left_date);
-      if (cd?.active) {
-        return (
-          <div style={style} className="relative shrink-0">
-            <Tooltip label={`12 个月换组冷却中 · 还剩 ${cd.daysLeft} 天（至 ${cd.untilDate}）`}>
-              <span className="block text-right text-xs font-medium text-warn">冷却中</span>
-            </Tooltip>
-          </div>
-        );
-      }
-      if (p?.family_role === "none" && paid) {
-        return (
-          <div style={style} className="relative shrink-0">
-            <Tooltip label={`未建家庭组${regTip} · 可拉 5 个成员共享会员`}>
-              <span className="block text-right text-xs text-ink-3">未建组</span>
-            </Tooltip>
-          </div>
-        );
-      }
-      return (
-        <div style={style} className="relative shrink-0">
-          <QuietDash />
-        </div>
-      );
-    }
-
-    case "renewal": {
-      if (syncingPerks && !p?.renewal_date) {
-        return (
-          <div style={style} className="relative shrink-0">
-            <PerksShimmer />
-          </div>
-        );
-      }
-      if (p?.renewal_date) {
-        const auto = p.billing_state === "auto_renew";
-        const suffix = auto ? "续" : p.billing_state === "cancelled" ? "止" : "";
-        const toneCls =
-          bill?.urgent && bill.tone === "danger"
-            ? "font-semibold text-danger"
-            : bill
-              ? "font-medium text-warn"
-              : "text-ink-2";
-        const tip = `${p.renewal_date} ${auto ? "自动扣费" : "到期"}${bill ? `（${bill.text}）` : ""}`;
-        return (
-          <div style={style} className="relative shrink-0">
-            <Tooltip label={tip}>
-              <span className={cx("flex items-baseline justify-end gap-0.5 font-mono text-xs tnum", toneCls)}>
-                <span>{p.renewal_date.slice(5)}</span>
-                {suffix && <span className={cx("font-sans text-2xs", bill?.urgent ? "opacity-90" : "text-ink-3")}>{suffix}</span>}
-              </span>
-            </Tooltip>
-          </div>
-        );
-      }
-      if (p?.billing_state === "expired") {
-        return (
-          <div style={style} className="relative shrink-0 text-right text-xs text-ink-3">
-            已到期
-          </div>
-        );
-      }
-      return (
-        <div style={style} className="relative shrink-0">
-          <QuietDash hint={paid ? "尚未记录订阅到期或扣费日" : undefined} />
-        </div>
-      );
-    }
-
-    case "quota": {
-      if (a.has_token && a.quota && !(a.service_disabled && a.appeal_at > 0)) {
-        const gp = g === null ? null : pct(g);
-        const cp = c === null ? null : pct(c);
-        const minP = gp !== null && cp !== null ? Math.min(gp, cp) : gp ?? cp;
-        return (
-          <div style={style} className={cx("relative shrink-0", qerr && "opacity-50")}>
-            <Tooltip label={`Gemini ${gp === null ? "—" : gp + "%"} · Claude / GPT ${cp === null ? "—" : cp + "%"}（右侧显示较低池百分比）`}>
-              <QuotaSlots
-                left={
-                  <>
-                    <QuotaBar fraction={g} thin label="Gemini 剩余" />
-                    <QuotaBar fraction={c} thin label="Claude 剩余" className="[--bar-ok:var(--violet)]" />
-                  </>
-                }
-                right={minP === null ? "—" : `${minP}%`}
-                rightCls={cx("font-medium", minP === null ? "text-ink-3" : minP <= 0 ? "text-danger" : minP < 20 ? "text-warn" : "text-ink-2")}
-              />
-            </Tooltip>
-          </div>
-        );
-      }
-      if (qerr && !qerr.revoked && !(a.service_disabled && a.appeal_at > 0)) {
-        return (
-          <div style={style} className="relative shrink-0">
-            <Tooltip label={qerr.text}>
-              <QuotaSlots
-                left={<AlertTriangle size={11} strokeWidth={2.1} className="self-end text-danger" />}
-                right="异常"
-                rightCls="text-danger"
-              />
-            </Tooltip>
-          </div>
-        );
-      }
-      return (
-        <div style={style} className="relative shrink-0">
-          <QuotaSlots right="—" rightCls="select-none text-ink-3/45" />
-        </div>
-      );
-    }
-
+      return <div style={style} className="relative shrink-0"><QuietDash hint={paid ? "会员号尚未同步 Flow 积分，可在右侧卡片点 ↻ 读取" : undefined} /></div>;
+    case "colab":
+      return <ColabCell width={width} a={a} syncingPerks={syncingPerks} paid={paid} />;
+    case "api":
+      return <ApiCell width={width} a={a} syncingPerks={syncingPerks} paid={paid} tier={tier} curMonth={curMonth} />;
+    case "family":
+      return <FamilyCell width={width} a={a} syncingPerks={syncingPerks} paid={paid} linkedMgr={linkedMgr} />;
+    case "renewal":
+      return <RenewalCell width={width} a={a} bill={bill} syncingPerks={syncingPerks} paid={paid} />;
+    case "quota":
+      return <QuotaCell width={width} a={a} qerr={qerr} g={g} c={c} />;
     case "totp":
       return (
         <div style={style} className="relative flex shrink-0 justify-end">
-          {/* 空值的 — 与验证码按钮内文字右缘对齐（按钮有 4px 内边距） */}
           {a.has_totp ? <TotpButton a={a} /> : <span className="pr-1"><QuietDash /></span>}
         </div>
       );

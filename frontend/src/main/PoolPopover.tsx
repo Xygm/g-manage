@@ -7,6 +7,7 @@ import {
   app, canIdeSandbox, canSwitch, CLIENTS, clientRestartsOnSwitch, isNextCandidate, jumpToAccount, openIdeSandbox, refreshAll,
   select, switchClient, visibleAccounts,
 } from "../lib/app";
+import { formatColabRuntimeEst, isColabA100Ready } from "../lib/colab";
 import {
   currentMonthStr, effectiveTier, fmtCompactNum, fmtCountdown, isPaidTier, level, pct, poolOf, poolRemaining, shortGroupName,
   toDate, windowLabel, type Pool,
@@ -60,6 +61,8 @@ export interface AssetTotals {
   topFlowId: number;
   colabTotal: number;
   colabAccounts: number;
+  colabA100Count: number;
+  colabA100Total: number;
   topColabId: number;
   apiBalanceTotal: number;
   apiClaimedCount: number;
@@ -201,7 +204,7 @@ function computeAssetTotals(accounts: readonly Account[], now: number): AssetTot
   const curMonth = currentMonthStr(now);
   const out: AssetTotals = {
     flowTotal: 0, flowAccounts: 0, topFlowId: 0,
-    colabTotal: 0, colabAccounts: 0, topColabId: 0,
+    colabTotal: 0, colabAccounts: 0, colabA100Count: 0, colabA100Total: 0, topColabId: 0,
     apiBalanceTotal: 0, apiClaimedCount: 0, apiUnclaimedPaidCount: 0, topApiId: 0,
     openSeatsTotal: 0, openSeatHosts: 0, urgentBillingCount: 0, familyDueCount: 0,
   };
@@ -222,6 +225,10 @@ function computeAssetTotals(accounts: readonly Account[], now: number): AssetTot
     if (p?.colab_cu !== undefined && p.colab_cu > 0) {
       out.colabTotal += p.colab_cu;
       out.colabAccounts++;
+      if (isColabA100Ready(a)) {
+        out.colabA100Count++;
+        out.colabA100Total += p.colab_cu;
+      }
       if (p.colab_cu > bestColab) {
         bestColab = p.colab_cu;
         out.topColabId = a.id;
@@ -628,9 +635,27 @@ function AssetGridSection({ assets, onClose }: { assets: AssetTotals; onClose: (
         icon={Cpu}
         label="Colab 总算力"
         value={`${fmtCompactNum(Math.round(assets.colabTotal))} CU`}
-        sub={assets.colabAccounts > 0 ? `${assets.colabAccounts} 号有 CU 余量` : "暂无同步算力"}
-        title={`Colab 合计 ${assets.colabTotal.toLocaleString("en-US", { maximumFractionDigits: 1 })} CU · 点击按 Colab 排序`}
-        onClick={() => applySortView("colab", assets.topColabId)}
+        sub={
+          assets.colabA100Count > 0
+            ? `${assets.colabA100Count} 号可开 A100 · ${formatColabRuntimeEst(assets.colabA100Total, "A100")}`
+            : assets.colabAccounts > 0
+              ? `${assets.colabAccounts} 号有 CU 余量`
+              : "暂无同步算力"
+        }
+        title={
+          assets.colabA100Count > 0
+            ? `Colab 合计 ${assets.colabTotal.toLocaleString("en-US", { maximumFractionDigits: 1 })} CU · ${assets.colabA100Count} 号可开 A100 · 点击筛选 A100 账号`
+            : `Colab 合计 ${assets.colabTotal.toLocaleString("en-US", { maximumFractionDigits: 1 })} CU · 点击按 Colab 排序`
+        }
+        onClick={() => {
+          if (assets.colabA100Count > 0) {
+            app.set({ filter: "all", scope: "colab_a100", tag: "", query: "", sort: "colab", sortDesc: true });
+            if (assets.topColabId > 0) select(assets.topColabId);
+            onClose();
+          } else {
+            applySortView("colab", assets.topColabId);
+          }
+        }}
       />
       <AssetTile
         icon={DollarSign}

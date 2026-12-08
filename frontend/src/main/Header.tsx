@@ -8,6 +8,7 @@ import { fade, spring } from "../lib/motion";
 import { Button, IconButton, Tooltip, cx } from "../ui/button";
 import { Menu, Popover } from "../ui/overlay";
 import { ActivityButton } from "./ActivityPopover";
+import { ColabButton } from "./ColabPopover";
 import { PoolPulseButton } from "./PoolPopover";
 import { SandboxButton } from "./SandboxPopover";
 
@@ -21,6 +22,7 @@ export const Header = forwardRef<HTMLElement>(function Header(_, ref) {
     <header ref={ref} className={cx("flex h-[52px] shrink-0 items-center gap-2 pr-3", isNativeMac ? "pl-[84px]" : "pl-4")}>
       <PoolPulseButton />
       <SandboxButton />
+      <ColabButton />
       <VaultPill />
       <div className="flex-1" />
       <Tooltip label="搜索账号或执行命令" kbd={modLabel("K")}>

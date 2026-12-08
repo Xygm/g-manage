@@ -14,8 +14,9 @@ func runUI(pageURL, dataDir string, _ func() UIPrefs) {
 	select {}
 }
 
-func uiShowMain()   {}
-func uiApplyPrefs() {}
+func uiShowMain()             {}
+func uiShowColab(_ int64) bool { return false }
+func uiApplyPrefs()           {}
 
 func showError(msg string) { fmt.Fprintln(os.Stderr, msg) }
 

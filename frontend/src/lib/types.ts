@@ -61,6 +61,8 @@ export interface AccountPerks {
   flow_credits?: number;
   flow_next_grant_at?: string;
   colab_cu?: number;
+  colab_burn_rate?: number;
+  colab_active_runtimes?: number;
   colab_gpus?: string[];
   colab_observed_at?: string;
   colab_note_date?: string;
@@ -131,6 +133,7 @@ export interface Account {
   status: AccountStatus;
   profile_path: string;
   has_token: boolean;
+  has_colab_auth: boolean;
   has_avatar: boolean;
   has_password: boolean;
   has_totp: boolean;
@@ -294,7 +297,7 @@ export interface AccountEvent {
   id: number;
   account_id: number;
   email: string;
-  kind: "switch" | "sandbox" | "alert" | "auth" | "perks" | "password" | string;
+  kind: "switch" | "sandbox" | "colab" | "alert" | "auth" | "perks" | "password" | string;
   level: "ok" | "info" | "warn" | "danger" | string;
   title: string;
   detail: string;
@@ -330,6 +333,150 @@ export interface SandboxSlotSwitchResult {
   slot: SandboxSlot;
   previous_email?: string;
   warning?: string;
+}
+
+export type ColabGpuType = "A100" | "H100" | "G4" | "L4" | "T4";
+
+export interface ColabBookmark {
+  id: number;
+  name: string;
+  url: string;
+  gpu: ColabGpuType | string;
+  high_ram: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ColabBookmarkInput {
+  name: string;
+  url: string;
+  gpu: ColabGpuType;
+  high_ram: boolean;
+}
+
+export interface ColabOpenRequest {
+  bookmark_id?: number;
+  url?: string;
+  create_new?: boolean;
+}
+
+export interface ColabNotebookExportRequest {
+  name?: string;
+  gpu: ColabGpuType;
+  high_ram: boolean;
+  mount_drive: boolean;
+  checkpoint_dir?: string;
+  custom_code?: string;
+  reveal?: boolean;
+  open_account_id?: number;
+}
+
+export interface ColabNotebookExportResponse {
+  path: string;
+  filename: string;
+  gpu: ColabGpuType | string;
+  high_ram: boolean;
+  warning?: string;
+}
+
+export type ColabSessionStatus =
+  | "idle"
+  | "starting"
+  | "hunting"
+  | "executing"
+  | "running"
+  | "reconnecting"
+  | "stopping"
+  | "error";
+
+export type ColabCellStatus = "idle" | "queued" | "running" | "done" | "error";
+
+export interface ColabCellSpec {
+  id: string;
+  title?: string;
+  code: string;
+}
+
+export interface ColabCellView {
+  id: string;
+  title?: string;
+  code: string;
+  exec_count?: number;
+  status: ColabCellStatus;
+  started_at?: number;
+  finished_at?: number;
+  elapsed_ms?: number;
+  error?: string;
+  outputs: string[];
+  images?: string[];
+}
+
+export interface ColabSessionView {
+  account_id: number;
+  email: string;
+  name: string;
+  gpu: ColabGpuType | string;
+  high_ram: boolean;
+  mount_drive: boolean;
+  checkpoint_dir: string;
+  startup_code: string;
+  auto_resume: boolean;
+  status: ColabSessionStatus;
+  status_text: string;
+  endpoint?: string;
+  kernel_id?: string;
+  assigned_gpu?: string;
+  attach_url?: string;
+  active_cell_id?: string;
+  started_at?: number;
+  next_retry_at?: number;
+  attempt_count: number;
+  reconnect_count: number;
+  last_error?: string;
+  cells?: ColabCellView[];
+  logs: string[];
+  updated_at: number;
+}
+
+export interface ColabSessionStartRequest {
+  account_id: number;
+  name?: string;
+  gpu: ColabGpuType;
+  high_ram: boolean;
+  mount_drive: boolean;
+  checkpoint_dir?: string;
+  startup_code?: string;
+  cells?: ColabCellSpec[];
+  auto_resume: boolean;
+}
+
+export interface ColabSaveCellsRequest {
+  name?: string;
+  gpu?: ColabGpuType;
+  high_ram?: boolean;
+  mount_drive?: boolean;
+  checkpoint_dir?: string;
+  auto_resume?: boolean;
+  cells: ColabCellSpec[];
+}
+
+export interface ColabRunCellRequest {
+  cell_id?: string;
+  code?: string;
+  run_all?: boolean;
+  name?: string;
+  gpu?: ColabGpuType;
+  high_ram?: boolean;
+  mount_drive?: boolean;
+  checkpoint_dir?: string;
+  auto_resume?: boolean;
+  cells?: ColabCellSpec[];
+}
+
+export interface ColabSessionStartResponse {
+  needs_auth: boolean;
+  warning?: string;
+  session: ColabSessionView;
 }
 
 export interface BatchRequest {

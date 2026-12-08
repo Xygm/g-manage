@@ -1,3 +1,4 @@
+import { isColabA100Ready } from "./colab";
 import type { Account, ClientStatus, FamilySeat } from "./types";
 import { calendarDaysUntil, canonicalGmail, currentMonthStr, effectiveTier, humanQuotaError, isPaidTier, isUltraTier } from "./format";
 
@@ -283,8 +284,8 @@ export function tierGroupOf(a: Account): TierGroup | null {
   return null;
 }
 
-/** 列表范围：全部、待退订、有空车位、车位待处理、外部家庭组，或某个订阅档位。 */
-export type Scope = "all" | "billing" | "family_open" | "family_due" | "family_external" | TierGroup;
+/** 列表范围：全部、待退订、有空车位、车位待处理、外部家庭组、可开 Colab A100，或某个订阅档位。 */
+export type Scope = "all" | "billing" | "family_open" | "family_due" | "family_external" | "colab_a100" | TierGroup;
 export type Sort = "smart" | "email" | "days" | "quota" | "renewal" | "flow" | "colab" | "api" | "family";
 
 function minQuota(a: Account): number {
@@ -390,6 +391,7 @@ export function matchesScope(a: Account, scope: Scope, topo?: FamilyTopology): b
   if (scope === "family_external") {
     return topo ? isExternalFamilyMember(a, topo) : Boolean(a.perks?.family_role === "member" || a.perks?.family_manager);
   }
+  if (scope === "colab_a100") return isColabA100Ready(a);
   return tierGroupOf(a) === scope;
 }
 

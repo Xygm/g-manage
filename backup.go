@@ -39,9 +39,10 @@ type backupAccount struct {
 	Proxy            string          `json:"proxy,omitempty"`
 	ProfileDir       string          `json:"profile_dir,omitempty"`
 	ChromeProfile    string          `json:"chrome_profile,omitempty"`
-	CreatedAt        int64           `json:"created_at"`
-	RefreshToken     string          `json:"refresh_token,omitempty"`
-	Password         string          `json:"password,omitempty"`
+	CreatedAt         int64           `json:"created_at"`
+	RefreshToken      string          `json:"refresh_token,omitempty"`
+	ColabRefreshToken string          `json:"colab_refresh_token,omitempty"`
+	Password          string          `json:"password,omitempty"`
 	TotpSecret       string          `json:"totp_secret,omitempty"`
 	PendingPassword  string          `json:"pending_password,omitempty"`
 	PreviousPassword string          `json:"previous_password,omitempty"`
@@ -63,7 +64,7 @@ func toBackup(a Account) backupAccount {
 	return backupAccount{
 		Email: a.Email, Note: a.Note, Tags: a.Tags, LoginDate: a.LoginDate, RiskDays: a.RiskDays, PwdChangedDate: a.PwdChangedDate,
 		Proxy: a.Proxy, ProfileDir: a.ProfileDir, ChromeProfile: a.ChromeProfile, CreatedAt: a.CreatedAt,
-		RefreshToken: a.RefreshToken, Password: a.Password, TotpSecret: a.TotpSecret,
+		RefreshToken: a.RefreshToken, ColabRefreshToken: a.ColabRefreshToken, Password: a.Password, TotpSecret: a.TotpSecret,
 		PendingPassword: a.PendingPassword, PreviousPassword: a.PreviousPassword,
 		DeviceProfile: rawJSON(a.DeviceProfile), Perks: rawJSON(a.PerksJSON),
 		ServiceDisabled: a.ServiceDisabled, ServiceErrorID: a.ServiceErrorID, AppealAt: a.AppealAt,
@@ -74,7 +75,7 @@ func (b backupAccount) account() Account {
 	return Account{
 		Email: b.Email, Note: b.Note, Tags: b.Tags, LoginDate: b.LoginDate, RiskDays: b.RiskDays, PwdChangedDate: b.PwdChangedDate,
 		Proxy: b.Proxy, ProfileDir: b.ProfileDir, ChromeProfile: b.ChromeProfile, CreatedAt: b.CreatedAt,
-		RefreshToken: b.RefreshToken, Password: b.Password, TotpSecret: b.TotpSecret,
+		RefreshToken: b.RefreshToken, ColabRefreshToken: b.ColabRefreshToken, Password: b.Password, TotpSecret: b.TotpSecret,
 		PendingPassword: b.PendingPassword, PreviousPassword: b.PreviousPassword,
 		DeviceProfile: string(b.DeviceProfile), PerksJSON: string(b.Perks),
 		ServiceDisabled: b.ServiceDisabled, ServiceErrorID: b.ServiceErrorID, AppealAt: b.AppealAt,

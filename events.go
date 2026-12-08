@@ -23,6 +23,7 @@ const (
 
 	eventSwitch   = "switch"
 	eventSandbox  = "sandbox"
+	eventColab    = "colab"
 	eventAlert    = "alert"
 	eventAuth     = "auth"
 	eventPerks    = "perks"

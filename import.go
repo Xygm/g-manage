@@ -27,6 +27,7 @@ func fillBlanks(cur *Account, b Account) bool {
 	fill(&cur.PwdChangedDate, b.PwdChangedDate)
 	fill(&cur.Proxy, b.Proxy)
 	fill(&cur.RefreshToken, b.RefreshToken)
+	fill(&cur.ColabRefreshToken, b.ColabRefreshToken)
 	fill(&cur.Password, b.Password)
 	fill(&cur.TotpSecret, b.TotpSecret)
 	fill(&cur.PendingPassword, b.PendingPassword)

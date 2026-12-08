@@ -52,10 +52,12 @@ type AccountPerks struct {
 	FlowNextGrantAt string `json:"flow_next_grant_at,omitempty"`
 
 	// 3. Colab 计算单元（CU）
-	ColabCU         *float64 `json:"colab_cu,omitempty"`
-	ColabGPUs       []string `json:"colab_gpus,omitempty"`        // 可用高端 GPU，如 ["H100","A100","L4"]
-	ColabObservedAt string   `json:"colab_observed_at,omitempty"` // 首次观察到正余额的日期 YYYY-MM-DD
-	ColabNoteDate   string   `json:"colab_note_date,omitempty"`   // 用户可选手填的过期提醒日 YYYY-MM-DD
+	ColabCU             *float64 `json:"colab_cu,omitempty"`
+	ColabBurnRate       *float64 `json:"colab_burn_rate,omitempty"`       // 当前活跃运行时每小时消耗 CU 速率
+	ColabActiveRuntimes *int     `json:"colab_active_runtimes,omitempty"` // 当前后端活跃 Colab 实例数
+	ColabGPUs           []string `json:"colab_gpus,omitempty"`            // 可用高端 GPU，如 ["H100","A100","L4"]
+	ColabObservedAt     string   `json:"colab_observed_at,omitempty"`     // 首次观察到正余额的日期 YYYY-MM-DD
+	ColabNoteDate       string   `json:"colab_note_date,omitempty"`       // 用户可选手填的过期提醒日 YYYY-MM-DD
 
 	// 4. API 月度美金赠金（按 YYYY-MM 记录，跨月前端自动复位为本月待领）
 	APICreditClaimedMonth string   `json:"api_credit_claimed_month,omitempty"`
@@ -90,6 +92,8 @@ func (p AccountPerks) isEmpty() bool {
 		p.FlowCredits == nil &&
 		p.FlowNextGrantAt == "" &&
 		p.ColabCU == nil &&
+		p.ColabBurnRate == nil &&
+		p.ColabActiveRuntimes == nil &&
 		len(p.ColabGPUs) == 0 &&
 		p.ColabObservedAt == "" &&
 		p.ColabNoteDate == "" &&
@@ -149,6 +153,19 @@ var (
 )
 
 func applyPerksPatch(p *AccountPerks, patch PerksPatch) error {
+	if err := applyPerksBillingPatch(p, patch); err != nil {
+		return err
+	}
+	if err := applyPerksCreditsPatch(p, patch); err != nil {
+		return err
+	}
+	if err := applyPerksFamilyPatch(p, patch); err != nil {
+		return err
+	}
+	return applyPerksRegionPatch(p, patch)
+}
+
+func applyPerksBillingPatch(p *AccountPerks, patch PerksPatch) error {
 	if patch.TierOverride != nil {
 		v := strings.ToUpper(strings.TrimSpace(*patch.TierOverride))
 		if !validTierOverrides[v] {
@@ -181,7 +198,10 @@ func applyPerksPatch(p *AccountPerks, patch PerksPatch) error {
 	} else if billingTouched {
 		p.BillingManual = p.BillingState != "" || p.RenewalDate != ""
 	}
+	return nil
+}
 
+func applyPerksCreditsPatch(p *AccountPerks, patch PerksPatch) error {
 	if patch.ClearFlowCredits {
 		p.FlowCredits = nil
 	} else if patch.FlowCredits != nil {
@@ -202,6 +222,8 @@ func applyPerksPatch(p *AccountPerks, patch PerksPatch) error {
 
 	if patch.ClearColabCU {
 		p.ColabCU = nil
+		p.ColabBurnRate = nil
+		p.ColabActiveRuntimes = nil
 		p.ColabObservedAt = ""
 	} else if patch.ColabCU != nil {
 		v := *patch.ColabCU
@@ -210,6 +232,8 @@ func applyPerksPatch(p *AccountPerks, patch PerksPatch) error {
 		}
 		if v < 0 {
 			p.ColabCU = nil
+			p.ColabBurnRate = nil
+			p.ColabActiveRuntimes = nil
 			p.ColabObservedAt = ""
 		} else {
 			rounded := math.Round(v*100) / 100
@@ -230,7 +254,6 @@ func applyPerksPatch(p *AccountPerks, patch PerksPatch) error {
 		}
 		p.ColabNoteDate = v
 	}
-
 	if patch.APICreditClaimedMonth != nil {
 		v := strings.TrimSpace(*patch.APICreditClaimedMonth)
 		if v != "" {
@@ -240,7 +263,10 @@ func applyPerksPatch(p *AccountPerks, patch PerksPatch) error {
 		}
 		p.APICreditClaimedMonth = v
 	}
+	return nil
+}
 
+func applyPerksFamilyPatch(p *AccountPerks, patch PerksPatch) error {
 	if patch.FamilyRole != nil {
 		v := strings.ToLower(strings.TrimSpace(*patch.FamilyRole))
 		if !validFamilyRoles[v] {
@@ -280,6 +306,10 @@ func applyPerksPatch(p *AccountPerks, patch PerksPatch) error {
 			}
 		}
 	}
+	return applyPerksFamilyCountsAndMeta(p, patch)
+}
+
+func applyPerksFamilyCountsAndMeta(p *AccountPerks, patch PerksPatch) error {
 	if patch.FamilyMembers != nil {
 		if *patch.FamilyMembers < 0 || *patch.FamilyMembers > 6 {
 			return errors.New("家庭组成员数应在 0–6 之间")
@@ -337,6 +367,10 @@ func applyPerksPatch(p *AccountPerks, patch PerksPatch) error {
 		v := *patch.FamilyOneShared
 		p.FamilyOneShared = &v
 	}
+	return nil
+}
+
+func applyPerksRegionPatch(p *AccountPerks, patch PerksPatch) error {
 	if patch.AccountRegion != nil {
 		v := strings.ToUpper(strings.TrimSpace(*patch.AccountRegion))
 		if v != "" {

@@ -1,11 +1,12 @@
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
-import { AppWindow, ArrowLeft, Clock, CopyPlus, Globe, KeyRound, Lock, Maximize2, MoreHorizontal, Pin, Power, RefreshCw, Search, ShieldCheck, Shuffle, SkipForward, Terminal, X, Zap } from "lucide-react";
+import { AppWindow, ArrowLeft, Clock, CopyPlus, FileCode2, Globe, KeyRound, Lock, Maximize2, MoreHorizontal, Pin, Power, RefreshCw, Search, ShieldCheck, Shuffle, SkipForward, Terminal, X, Zap } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../lib/api";
 import {
   appealAccount, app, canIdeSandbox, canSwitch, canWslSandbox, checkAccountService, CLIENTS, clientRestartsOnSwitch, copyPlain, copyTotp,
-  createSandboxSlot, isNextCandidate, isUnlocked, launchSandboxSlot, loadAll, loadClients, openIdeSandbox, openIdeSandboxClone, openTarget,
-  openWslSandbox, reloadAccounts, switchClient, switchNext, switchSandboxSlotAccount, syncVaultQuiet, unlock, visibleAccounts,
+  createSandboxSlot, isColabSessionActive, isNextCandidate, isUnlocked, launchSandboxSlot, loadAll, loadClients, openColabWorkspace,
+  openIdeSandbox, openIdeSandboxClone, openTarget, openWslSandbox, reloadAccounts, switchClient, switchNext, switchSandboxSlotAccount,
+  syncVaultQuiet, unlock, visibleAccounts,
 } from "../lib/app";
 import { effectiveTier, fmtCountdown, fmtTime, fromNow, fuzzyScore, humanQuotaError, isUltraTier, pct, poolRemaining, shortGroupName, tierLabel, toDate, windowLabel } from "../lib/format";
 import { accountNeedsAuth, comparer, healthLabel, healthOf } from "../lib/health";
@@ -178,7 +179,13 @@ interface MiniHeaderProps {
   onPrefs: (next: UIPrefs) => void;
 }
 
+function openColabFromMini(miniPinned: boolean): void {
+  if (!miniPinned) post("mini:hide");
+  void openColabWorkspace();
+}
+
 function MiniHeader({ input, q, setQ, pickingFor, setPickingFor, showResults, setActiveIdx, switchable, refreshing, onRefresh, prefs, onPrefs }: MiniHeaderProps) {
+  const colabRunning = useStore(app, (s) => s.colabSessions.some(isColabSessionActive));
   const onSearchKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (!showResults) return;
     if (e.key === "ArrowDown") { e.preventDefault(); setActiveIdx((x) => x + 1); }
@@ -214,6 +221,13 @@ function MiniHeader({ input, q, setQ, pickingFor, setPickingFor, showResults, se
         </AnimatePresence>
       </label>
       {switchable && <IconButton icon={RefreshCw} label="刷新正在用的号的额度" busy={refreshing} onClick={onRefresh} />}
+      <IconButton
+        icon={FileCode2}
+        label={colabRunning ? "打开 Colab A100 工作台（有实例运行中）" : "打开 Colab A100 工作台"}
+        active={colabRunning}
+        className={cx(colabRunning ? "!text-ok" : "!text-accent")}
+        onClick={() => openColabFromMini(prefs.mini_pinned)}
+      />
       <IconButton icon={Pin} label={prefs.mini_pinned ? "已固定：置顶且不自动收起" : "固定：置顶且不自动收起"} active={prefs.mini_pinned} className={cx(prefs.mini_pinned && "!text-accent")} onClick={() => onPrefs({ ...prefs, mini_pinned: !prefs.mini_pinned })} />
       <MoreMenu prefs={prefs} onPrefs={onPrefs} />
     </header>
@@ -373,6 +387,7 @@ function MoreMenu({ prefs, onPrefs }: { prefs: UIPrefs; onPrefs: (p: UIPrefs) =>
           onClose={() => setOpen(false)}
           items={[
             { icon: Maximize2, label: "打开主控制台", onSelect: () => post("main:show") },
+            { icon: FileCode2, label: "打开 Colab A100 工作台", onSelect: () => openColabFromMini(prefs.mini_pinned) },
             { label: "轻量模式", hint: "关主窗口时释放内存", checked: prefs.lightweight, onSelect: () => onPrefs({ ...prefs, lightweight: !prefs.lightweight }) },
             "sep",
             { icon: Power, label: "退出程序", danger: true, onSelect: () => post("app:quit") },

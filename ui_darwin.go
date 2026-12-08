@@ -12,6 +12,7 @@ package main
 
 void gamRun(const char *pageURL, int devtools);
 void gamShowMainAsync(void);
+void gamShowColabAsync(long long accountID);
 void gamApplyPrefsAsync(void);
 void gamShowMain(void);
 void gamHideMini(void);
@@ -65,6 +66,15 @@ func runUI(pageURL, dataDir string, loadPrefs func() UIPrefs) {
 
 // uiShowMain 可在任意线程调用：让主线程把主控制台调到前台。
 func uiShowMain() { C.gamShowMainAsync() }
+
+// uiShowColab 可在任意线程调用：让主线程打开或置顶 Colab 多单元格独立工作台窗口。
+func uiShowColab(accountID int64) bool {
+	if os.Getenv("GAM_HEADLESS") == "1" {
+		return false
+	}
+	C.gamShowColabAsync(C.longlong(accountID))
+	return true
+}
 
 // uiApplyPrefs 可在任意线程调用：小窗偏好改了，让主线程重新读取并生效。
 func uiApplyPrefs() { C.gamApplyPrefsAsync() }

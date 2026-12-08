@@ -2,7 +2,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { FileUp } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
-  app, clearMultiSelection, deleteWithUndo, displayRows, loadAll, moveSelection, openTarget, accountById, copyTotp,
+  app, clearMultiSelection, deleteWithUndo, displayRows, loadAll, moveSelection, openColabWorkspace, openTarget, accountById, copyTotp,
   copyPassword, refreshAll, refreshOne, reloadAccounts, select, selectAllDisplayed, visibleAccounts,
 } from "../lib/app";
 import { bindTitlebar, isNativeMac } from "../lib/bridge";
@@ -23,6 +23,7 @@ import { Palette } from "./Palette";
 import { AccountSheet, BulkImportSheet, ImportSheet, SettingsSheet } from "./Sheets";
 import { RtUnlockSheet, ShareExportSheet, ShareImportSheet } from "./ShareSheets";
 import { ShortcutsSheet } from "./ShortcutsSheet";
+import { ColabNotebookSheet } from "./ColabNotebookSheet";
 import { ChromeBanner } from "./ChromeBanner";
 
 const FOCUS_RELOAD_DEBOUNCE_MS = 3000;
@@ -32,13 +33,17 @@ function isShareFile(f: File): boolean {
   return n.endsWith(".gam") || n.endsWith(".json") || f.type === "application/json";
 }
 
+function isIpynbFile(f: File): boolean {
+  return f.name.toLowerCase().endsWith(".ipynb");
+}
+
 function useShareFileDrop(): boolean {
   const [droppingShare, setDroppingShare] = useState(false);
   useEffect(() => {
     let depth = 0;
     const shouldYield = () => {
       const k = app.get().sheet?.kind;
-      return k === "add" || k === "edit" || k === "share_import";
+      return k === "add" || k === "edit" || k === "share_import" || k === "colab_notebook";
     };
     const onEnter = (e: DragEvent) => {
       if (shouldYield() || !transferHasFiles(e.dataTransfer)) return;
@@ -66,8 +71,12 @@ function useShareFileDrop(): boolean {
       setDroppingShare(false);
       const file = e.dataTransfer?.files?.[0];
       if (!file) return;
+      if (isIpynbFile(file)) {
+        app.set({ palette: false, sheet: { kind: "colab_notebook", initialFile: file } });
+        return;
+      }
       if (!isShareFile(file)) {
-        toast.err("请拖入 .gam 分享包或 .json 备份文件");
+        toast.err("请拖入 .ipynb Notebook、.gam 分享包或 .json 备份文件");
         return;
       }
       app.set({ palette: false, sheet: { kind: "share_import", initialFile: file } });
@@ -115,6 +124,11 @@ function handleMainKeydown(e: KeyboardEvent, wide: boolean): void {
   if (mod && e.key.toLowerCase() === "f") {
     e.preventDefault();
     document.getElementById("list-search")?.focus();
+    return;
+  }
+  if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+    e.preventDefault();
+    void openColabWorkspace(s.selectedId || undefined);
     return;
   }
   if (typing()) return;
@@ -181,7 +195,7 @@ function ShareDropOverlay({ visible }: { visible: boolean }) {
               <FileUp size={24} strokeWidth={2} />
             </span>
             <p className="text-lg font-semibold text-ink">松开即可预览并导入分享包</p>
-            <p className="text-sm text-ink-3">支持 .gam 加密/普通分享包与 .json 备份文件</p>
+            <p className="text-sm text-ink-3">支持 .ipynb Colab Notebook、.gam 分享包与 .json 备份文件</p>
           </div>
         </motion.div>
       )}
@@ -276,6 +290,7 @@ export function MainApp() {
       <ShareExportSheet />
       <ShareImportSheet />
       <RtUnlockSheet />
+      <ColabNotebookSheet />
       <ShareDropOverlay visible={droppingShare} />
       <Toaster />
     </>

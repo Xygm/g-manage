@@ -77,6 +77,7 @@ function buildGlobalGroup(mac: boolean): ShortcutGroup {
     icon: SlidersHorizontal,
     items: [
       { id: "shortcuts", label: "打开快捷键全览面板", combos: [["?"]] },
+      { id: "colab-studio", label: "独立窗口打开 Colab A100 多单元格工作台", hint: "关窗保现场，支持拖入 .ipynb", combos: [modCombo(mac, "B")] },
       { id: "add", label: "添加新账号", hint: "弹窗内支持组合键回车快速保存", combos: [modCombo(mac, "N")] },
       { id: "settings", label: "打开应用设置", combos: [modCombo(mac, ",")] },
       { id: "multi-click", label: "多选 / 连选账号进入批量栏", combos: [[mac ? "⌘" : "Ctrl", "点击"], ["Shift", "点击"]] },

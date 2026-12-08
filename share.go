@@ -73,9 +73,10 @@ type shareAccount struct {
 	RiskDays         int             `json:"risk_days"`
 	PwdChangedDate   string          `json:"pwd_changed_date,omitempty"`
 	Proxy            string          `json:"proxy,omitempty"`
-	CreatedAt        int64           `json:"created_at,omitempty"`
-	RefreshToken     string          `json:"refresh_token,omitempty"`
-	Quota            json.RawMessage `json:"quota,omitempty"`
+	CreatedAt         int64           `json:"created_at,omitempty"`
+	RefreshToken      string          `json:"refresh_token,omitempty"`
+	ColabRefreshToken string          `json:"colab_refresh_token,omitempty"`
+	Quota             json.RawMessage `json:"quota,omitempty"`
 	QuotaAt          int64           `json:"quota_at,omitempty"`
 	Password         string          `json:"password,omitempty"`
 	TotpSecret       string          `json:"totp_secret,omitempty"`
@@ -111,9 +112,10 @@ func (sa shareAccount) account(nowDate string, defaultRisk int) Account {
 		RiskDays:         riskDays,
 		PwdChangedDate:   pwdChanged,
 		Proxy:            sa.Proxy,
-		CreatedAt:        sa.CreatedAt,
-		RefreshToken:     sa.RefreshToken,
-		QuotaJSON:        string(sa.Quota),
+		CreatedAt:         sa.CreatedAt,
+		RefreshToken:      sa.RefreshToken,
+		ColabRefreshToken: sa.ColabRefreshToken,
+		QuotaJSON:         string(sa.Quota),
 		QuotaAt:          sa.QuotaAt,
 		Password:         sa.Password,
 		TotpSecret:       sa.TotpSecret,
@@ -438,6 +440,7 @@ func (a *App) exportShare(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.IncludeAuth {
 			sa.RefreshToken = acc.RefreshToken
+			sa.ColabRefreshToken = acc.ColabRefreshToken
 			sa.DeviceProfile = rawJSON(acc.DeviceProfile)
 			sa.Quota = rawJSON(acc.QuotaJSON)
 			sa.QuotaAt = acc.QuotaAt
@@ -610,7 +613,7 @@ func (a *App) previewShare(w http.ResponseWriter, r *http.Request) {
 		tier, famRole := shareTierAndRole(sa)
 		pw := sa.Password != ""
 		totp := sa.TotpSecret != ""
-		tok := sa.RefreshToken != ""
+		tok := sa.RefreshToken != "" || sa.ColabRefreshToken != ""
 		pk := len(sa.Perks) > 0
 		px := sa.Proxy != ""
 		if pw {
@@ -707,6 +710,7 @@ func overwriteShareFields(cur *Account, b Account) bool {
 	setStr(&cur.PwdChangedDate, b.PwdChangedDate)
 	setStr(&cur.Proxy, b.Proxy)
 	setStr(&cur.RefreshToken, b.RefreshToken)
+	setStr(&cur.ColabRefreshToken, b.ColabRefreshToken)
 	setStr(&cur.Password, b.Password)
 	setStr(&cur.TotpSecret, b.TotpSecret)
 	setStr(&cur.PendingPassword, b.PendingPassword)
