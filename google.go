@@ -531,13 +531,19 @@ func canonicalGmail(email string) string {
 	return strings.ReplaceAll(local, ".", "") + "@gmail.com"
 }
 
+func isSandboxServiceLockdown(err error) bool {
+	var ge *googleError
+	return errors.As(err, &ge) && ge.status == http.StatusForbidden &&
+		strings.Contains(ge.body, "Sandbox Service Lockdown")
+}
+
 // postInternal 依次尝试多个等价端点，返回第一个成功的结果。
 func (g *googleClient) postInternal(ctx context.Context, urls []string, accessToken string, payload, out any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	var lastErr error
+	var lastErr, firstRegularErr error
 	for _, u := range urls {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 		if err != nil {
@@ -549,6 +555,12 @@ func (g *googleClient) postInternal(ctx context.Context, urls []string, accessTo
 		if lastErr = g.do(req, out); lastErr == nil {
 			return nil
 		}
+		if firstRegularErr == nil && !isSandboxServiceLockdown(lastErr) {
+			firstRegularErr = lastErr
+		}
+	}
+	if isSandboxServiceLockdown(lastErr) && firstRegularErr != nil {
+		return firstRegularErr
 	}
 	return lastErr
 }

@@ -170,6 +170,38 @@ func TestSummarizeGoogleError_3501(t *testing.T) {
 	}
 }
 
+func TestPostInternalSandboxLockdownDoesNotHideDailyError(t *testing.T) {
+	var sandboxCalled atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/daily":
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"error":{"code":403,"message":"You do not have a valid license of this product. (#3501)","status":"PERMISSION_DENIED","details":[{"reason":"SUBSCRIPTION_REQUIRED"}]}}`))
+		case "/sandbox":
+			sandboxCalled.Store(true)
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`<html><b>Error Code 69:</b> Access to this sandbox service has been restricted to Google-internal users under Sandbox Service Lockdown.</html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	g := &googleClient{http: srv.Client()}
+	var out map[string]any
+	err := g.postInternal(context.Background(), []string{srv.URL + "/daily", srv.URL + "/sandbox"}, "fake-access-token", map[string]string{}, &out)
+	if err == nil {
+		t.Fatal("expected quota error, got nil")
+	}
+	if !sandboxCalled.Load() {
+		t.Fatal("sandbox fallback was not called")
+	}
+	got := err.Error()
+	if !strings.Contains(got, "#3501") || strings.Contains(got, "Sandbox Service Lockdown") {
+		t.Fatalf("expected daily endpoint error, got: %s", got)
+	}
+}
+
 func TestAllowGoogleURL(t *testing.T) {
 	if _, ok := allowGoogleURL("https://accounts.google.com/verify?x=1"); !ok {
 		t.Fatal("expected accounts.google.com https URL to be allowed")

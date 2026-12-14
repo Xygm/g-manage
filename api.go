@@ -642,7 +642,7 @@ func (a *App) authorize(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	now := time.Now()
 	for s, p := range a.pending {
-		if now.After(p.expires) {
+		if now.After(p.expires) || p.accountID == id {
 			delete(a.pending, s)
 		}
 	}

@@ -307,7 +307,30 @@ func chromeTime(t time.Time) int64 {
 }
 
 func retireDirtyChrome(userDataDir string) {
-	if userDataDir != "" && !chromeRunning(userDataDir) {
+	if userDataDir == "" {
+		return
+	}
+	if !chromeRunning(userDataDir) {
+		_ = os.Remove(filepath.Join(userDataDir, "DevToolsActivePort"))
+		return
+	}
+	if _, _, err := readDevToolsEndpoint(userDataDir); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	cli, err := dialCDPFromDir(ctx, userDataDir)
+	cancel()
+	if err != nil {
+		return
+	}
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	_ = cli.call(closeCtx, "", "Browser.close", nil, nil)
+	closeCancel()
+	_ = cli.Close()
+	for deadline := time.Now().Add(3 * time.Second); chromeRunning(userDataDir) && time.Now().Before(deadline); {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !chromeRunning(userDataDir) {
 		_ = os.Remove(filepath.Join(userDataDir, "DevToolsActivePort"))
 	}
 }
