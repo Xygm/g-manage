@@ -6,7 +6,8 @@ import {
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   app, authorizeColabAccount, createColabBookmark, deleteColabBookmark, exportColabNotebook, isColabSessionActive,
-  openAccountColab, openColabWorkspace, refreshColabOne, setColabPopoverOpen, updateColabBookmark, visibleAccounts,
+  openAccountColab, openColabWorkspace, pickPreferredColabAccount, refreshColabOne, setColabPopoverOpen,
+  updateColabBookmark, visibleAccounts,
 } from "../lib/app";
 import { modLabel } from "../lib/bridge";
 import {
@@ -797,6 +798,10 @@ export function ColabButton({ className }: { className?: string }) {
     () => resolveColabTarget(accounts, activeSessions, pickedId, selectedId),
     [accounts, activeSessions, pickedId, selectedId],
   );
+  const workspaceTarget = useMemo(
+    () => pickPreferredColabAccount(accounts, sessions, pickedId, selectedId),
+    [accounts, sessions, pickedId, selectedId],
+  );
 
   useEffect(() => {
     setColabPopoverOpen(open);
@@ -818,7 +823,7 @@ export function ColabButton({ className }: { className?: string }) {
         className={className}
         onOpenWorkspace={() => {
           closePopover();
-          void openColabWorkspace(target?.id);
+          void openColabWorkspace(workspaceTarget?.id);
         }}
         onTogglePopover={() => setOpen((v) => !v)}
       />

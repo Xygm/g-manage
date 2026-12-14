@@ -411,6 +411,74 @@ export interface ColabCellView {
   images?: string[];
 }
 
+export interface ColabRemoteNotebook {
+  name: string;
+  path?: string;
+  kernel_id: string;
+  execution_state: string;
+  connections: number;
+  last_activity?: string;
+}
+
+export interface ColabRemoteProcess {
+  pid: number;
+  elapsed?: string;
+  cpu_pct?: string;
+  vram_mib?: number;
+  command: string;
+}
+
+export interface ColabRemoteFile {
+  name: string;
+  is_dir: boolean;
+  size?: number;
+}
+
+export interface ColabRemoteCellInput {
+  notebook?: string;
+  kernel_id?: string;
+  source?: string;
+  code: string;
+}
+
+export interface ColabRuntimeItem {
+  endpoint: string;
+  accelerator?: string;
+  attach_url?: string;
+  is_managed: boolean;
+}
+
+export interface ColabWorkloadSnapshot {
+  endpoint: string;
+  accelerator?: string;
+  attach_url?: string;
+  gpu_name?: string;
+  gpu_util_pct: number;
+  vram_used_mib: number;
+  vram_total_mib: number;
+  ram_used_mib?: number;
+  ram_total_mib?: number;
+  disk_used_gb?: number;
+  disk_total_gb?: number;
+  temp_c?: number;
+  power_w?: string;
+  uptime_sec?: number;
+  probe_partial?: boolean;
+  notebooks: ColabRemoteNotebook[];
+  active_cells?: ColabRemoteCellInput[];
+  processes: ColabRemoteProcess[];
+  workspace_files: ColabRemoteFile[];
+  live_outputs: string[];
+  all_runtimes?: ColabRuntimeItem[];
+  inspected_at: number;
+}
+
+export interface ColabPendingInput {
+  cell_id?: string;
+  prompt: string;
+  password: boolean;
+}
+
 export interface ColabSessionView {
   account_id: number;
   email: string;
@@ -435,6 +503,8 @@ export interface ColabSessionView {
   last_error?: string;
   cells?: ColabCellView[];
   logs: string[];
+  workload?: ColabWorkloadSnapshot;
+  pending_input?: ColabPendingInput;
   updated_at: number;
 }
 
@@ -448,6 +518,8 @@ export interface ColabSessionStartRequest {
   startup_code?: string;
   cells?: ColabCellSpec[];
   auto_resume: boolean;
+  connect_only?: boolean;
+  force_new?: boolean;
 }
 
 export interface ColabSaveCellsRequest {

@@ -13,6 +13,7 @@ import { Button, IconButton, cx } from "../ui/button";
 import { Switch } from "../ui/form";
 import { ConfirmPop } from "../ui/overlay";
 import { DriveCheckpointInput } from "./ColabNotebookSheet";
+import { FollowBottomButton, useAutoFollowLogScroll } from "./ColabRuntimeBars";
 
 const COLAB_RESUME_EXAMPLE = [
   "import time, torch",
@@ -91,11 +92,7 @@ function SessionStatusHeader({
 }
 
 function SessionConsoleBox({ logs }: { logs: readonly string[] }) {
-  const boxRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const el = boxRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [logs.length]);
+  const { boxRef, isAtBottom, onScroll, scrollToBottom } = useAutoFollowLogScroll<HTMLDivElement>(logs, true);
 
   return (
     <div className="flex flex-col gap-1">
@@ -105,16 +102,20 @@ function SessionConsoleBox({ logs }: { logs: readonly string[] }) {
           实时内核输出
         </span>
         {logs.length > 0 && (
-          <IconButton
-            icon={Copy}
-            size="xs"
-            label="复制全部控制台日志"
-            onClick={() => void copyPlain(logs.join("\n"), "已复制 Colab 控制台日志")}
-          />
+          <div className="flex items-center gap-1.5">
+            <FollowBottomButton visible={!isAtBottom} onClick={scrollToBottom} />
+            <IconButton
+              icon={Copy}
+              size="xs"
+              label="复制全部控制台日志"
+              onClick={() => void copyPlain(logs.join("\n"), "已复制 Colab 控制台日志")}
+            />
+          </div>
         )}
       </div>
       <div
         ref={boxRef}
+        onScroll={onScroll}
         className="max-h-40 min-h-[84px] overflow-y-auto thin-scroll rounded-[8px] bg-tray-deep px-2.5 py-2 font-mono text-2xs leading-relaxed text-ink-2 shadow-[inset_0_0_0_0.5px_var(--line-strong)]"
       >
         {logs.length === 0 ? (

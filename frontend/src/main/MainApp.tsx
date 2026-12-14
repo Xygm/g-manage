@@ -3,7 +3,7 @@ import { FileUp } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   app, clearMultiSelection, deleteWithUndo, displayRows, loadAll, moveSelection, openColabWorkspace, openTarget, accountById, copyTotp,
-  copyPassword, refreshAll, refreshOne, reloadAccounts, select, selectAllDisplayed, visibleAccounts,
+  copyPassword, pickPreferredColabAccount, refreshAll, refreshOne, reloadAccounts, select, selectAllDisplayed, visibleAccounts,
 } from "../lib/app";
 import { bindTitlebar, isNativeMac } from "../lib/bridge";
 import { hasTextSelection, typing, useMedia } from "../lib/hooks";
@@ -128,7 +128,8 @@ function handleMainKeydown(e: KeyboardEvent, wide: boolean): void {
   }
   if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
     e.preventDefault();
-    void openColabWorkspace(s.selectedId || undefined);
+    const target = pickPreferredColabAccount(visibleAccounts(s), s.colabSessions, 0, s.selectedId);
+    void openColabWorkspace(target?.id);
     return;
   }
   if (typing()) return;

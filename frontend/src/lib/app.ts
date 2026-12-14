@@ -1,5 +1,6 @@
 import { api, ApiError } from "./api";
 import { copyText } from "./bridge";
+import { pickBestColabAccount } from "./colab";
 import { DEFAULT_CUSTOM_COLS, loadLocalListView, saveLocalListView, type ListViewPrefs } from "./columns";
 import {
   buildFamilyTopology, comparer, hasFamilyAttention, hasUrgentBilling, isExternalFamilyMember, matchesFilter, matchesScope,
@@ -38,6 +39,7 @@ export interface AppState {
   busySandboxSlotId: number | null;
   colabBookmarks: ColabBookmark[];
   colabSessions: ColabSessionView[];
+  colabSessionsLoaded: boolean;
   colabPopoverOpen: boolean;
   awaitingColabAuthIds: number[];
   refreshingColabIds: number[];
@@ -107,6 +109,7 @@ export const app = createStore<AppState>({
   busySandboxSlotId: null,
   colabBookmarks: [],
   colabSessions: [],
+  colabSessionsLoaded: false,
   colabPopoverOpen: false,
   awaitingColabAuthIds: [],
   refreshingColabIds: [],
@@ -324,12 +327,13 @@ export const clientRestartsOnSwitch = (t: ClientTarget) => t === "ide" || t === 
 
 export async function loadAll() {
   try {
-    const [info, st, accounts, vault, uiPrefs] = await Promise.all([
+    const [info, st, accounts, vault, uiPrefs, colabSessions] = await Promise.all([
       api.app(),
       api.settings(),
       api.accounts(),
       api.vault(),
       api.uiPrefs().catch(() => null),
+      api.listColabSessions().catch(() => null),
     ]);
     const patch: Partial<AppState> = {
       app: info,
@@ -342,6 +346,10 @@ export async function loadAll() {
       vaultUnlocked: vault.unlocked,
       osUser: vault.user || info.os_user,
     };
+    if (Array.isArray(colabSessions)) {
+      patch.colabSessions = colabSessions;
+      patch.colabSessionsLoaded = true;
+    }
     if (uiPrefs && (uiPrefs.list_mode === "auto" || uiPrefs.list_mode === "custom")) {
       const lv: ListViewPrefs = {
         mode: uiPrefs.list_mode,
@@ -354,11 +362,12 @@ export async function loadAll() {
     if (info.capabilities.switch_clients) loadClients();
     if (info.capabilities.ide_sandbox) loadSandboxes();
     void loadColabBookmarks();
-    void loadColabSessions();
+    if (Array.isArray(colabSessions)) syncColabPollingTimer();
+    else void loadColabSessions();
     loadTotp();
     startBackgroundSync();
   } catch (e) {
-    app.set({ loaded: true, loadError: errText(e) });
+    app.set({ loaded: true, colabSessionsLoaded: true, loadError: errText(e) });
   }
 }
 
@@ -1782,8 +1791,11 @@ function syncColabPollingTimer() {
   const sheetOpen = s.sheet?.kind === "colab_notebook" || isStandaloneColabView();
   const hasActive = s.colabSessions.some(isColabSessionActive);
   const hasExecuting = s.colabSessions.some((x) => x.status === "executing" || Boolean(x.active_cell_id));
+  const hasBusyExternal = s.colabSessions.some((x) =>
+    x.workload?.notebooks?.some((n) => n.execution_state.toLowerCase() === "busy"),
+  );
   const need = s.colabPopoverOpen || sheetOpen || hasActive || s.awaitingColabAuthIds.length > 0;
-  const targetMs = !need ? 0 : hasExecuting || (sheetOpen && hasActive) ? COLAB_POLL_FAST_MS : COLAB_POLL_MS;
+  const targetMs = !need ? 0 : hasExecuting || (sheetOpen && (hasActive || hasBusyExternal)) ? COLAB_POLL_FAST_MS : COLAB_POLL_MS;
   if (targetMs === colabPollIntervalMs) return;
   if (colabPollTimer) {
     clearInterval(colabPollTimer);
@@ -1842,12 +1854,58 @@ export function setColabPopoverOpen(open: boolean) {
   syncColabPollingTimer();
 }
 
+const COLAB_LAST_ACCOUNT_KEY = "gam-colab-last-account";
+
+export function getLastColabAccountId(): number {
+  try {
+    const raw = localStorage.getItem(COLAB_LAST_ACCOUNT_KEY);
+    const n = raw ? Number.parseInt(raw, 10) : 0;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setLastColabAccountId(accountId: number) {
+  if (!Number.isFinite(accountId) || accountId <= 0) return;
+  try {
+    localStorage.setItem(COLAB_LAST_ACCOUNT_KEY, String(accountId));
+  } catch (e) {
+    console.warn("保存最近 Colab 工作台账号失败:", e);
+  }
+}
+
+export function pickPreferredColabAccount(
+  accounts: readonly Account[],
+  sessions: readonly ColabSessionView[],
+  explicitId = 0,
+  selectedId = 0,
+): Account | null {
+  const valid = (id: number) => (id > 0 ? accounts.find((a) => a.id === id && !a.service_disabled) ?? null : null);
+  const direct = valid(explicitId);
+  if (direct) return direct;
+  const active = sessions.find(isColabSessionActive);
+  if (active) {
+    const hit = valid(active.account_id);
+    if (hit) return hit;
+  }
+  const last = valid(getLastColabAccountId());
+  if (last) return last;
+  const saved = sessions.find((s) => (s.cells?.length ?? 0) > 0 || Boolean(s.startup_code?.trim()));
+  if (saved) {
+    const hit = valid(saved.account_id);
+    if (hit) return hit;
+  }
+  return pickBestColabAccount(accounts, selectedId, "A100");
+}
+
 export async function loadColabSessions() {
   try {
     const items = await api.listColabSessions();
-    app.set({ colabSessions: Array.isArray(items) ? items : [] });
+    app.set({ colabSessions: Array.isArray(items) ? items : [], colabSessionsLoaded: true });
     syncColabPollingTimer();
   } catch (e) {
+    app.set({ colabSessionsLoaded: true });
     console.warn("加载 Colab 托管会话失败:", e);
   }
 }
@@ -1876,6 +1934,7 @@ export async function authorizeColabAccount(a: Account): Promise<boolean> {
 
 export async function startColabSession(req: ColabSessionStartRequest) {
   try {
+    setLastColabAccountId(req.account_id);
     const res = await api.startColabSession(req);
     upsertColabSessionInStore(res.session);
     notifyEventsChanged();
@@ -1884,7 +1943,13 @@ export async function startColabSession(req: ColabSessionStartRequest) {
       launched(res, "请在独立浏览器完成 1 次 Colab 授权，通过后将自动开卡并执行");
     } else {
       syncColabPollingTimer();
-      toast.ok(`已启动 ${req.gpu} 自动托管任务（单号模式）`);
+      toast.ok(
+        req.force_new
+          ? `正在同号另开全新 ${req.gpu} 实例（抢到后待命，不自动跑单元格）`
+          : req.connect_only
+            ? `正在连接 ${req.gpu} 实例（就绪后可手动点单元格运行）`
+            : `已启动 ${req.gpu} 自动托管任务（单号模式）`,
+      );
     }
     return res;
   } catch (e) {
@@ -1920,15 +1985,57 @@ export async function execColabSession(accountId: number, code: string) {
   }
 }
 
-export async function openColabSessionBrowser(accountId: number) {
+export async function openColabSessionBrowser(accountId: number, endpoint?: string) {
   try {
-    const res = await api.openColabSessionBrowser(accountId);
+    const res = await api.openColabSessionBrowser(accountId, endpoint);
     notifyEventsChanged();
     launched(res, "已用独立浏览器直连当前运行中的云端 GPU 实例");
     return true;
   } catch (e) {
     toast.err(errText(e));
     return false;
+  }
+}
+
+export async function releaseColabRuntimeEndpoint(accountId: number, endpoint: string) {
+  try {
+    const view = await api.releaseColabRuntimeEndpoint(accountId, endpoint);
+    upsertColabSessionInStore(view);
+    notifyEventsChanged();
+    await reloadAccountsQuiet();
+    syncColabPollingTimer();
+    toast.ok("已单独释放旧实例并停表");
+    return view;
+  } catch (e) {
+    toast.err(errText(e));
+    return null;
+  }
+}
+
+export async function switchColabRuntimeEndpoint(accountId: number, endpoint: string) {
+  try {
+    setLastColabAccountId(accountId);
+    const view = await api.switchColabRuntimeEndpoint(accountId, endpoint);
+    upsertColabSessionInStore(view);
+    notifyEventsChanged();
+    syncColabPollingTimer();
+    toast.ok(`已将下方单元格绑定到实例 ${endpoint}`);
+    return view;
+  } catch (e) {
+    toast.err(errText(e));
+    return null;
+  }
+}
+
+export async function submitColabSessionInput(accountId: number, value: string) {
+  try {
+    const view = await api.submitColabSessionInput(accountId, value);
+    upsertColabSessionInStore(view);
+    syncColabPollingTimer();
+    return view;
+  } catch (e) {
+    toast.err(errText(e));
+    return null;
   }
 }
 
@@ -1979,6 +2086,7 @@ export function closeColabNotebookSheet() {
 
 export async function saveColabCells(accountId: number, req: ColabSaveCellsRequest, silent = false) {
   try {
+    setLastColabAccountId(accountId);
     const view = await api.saveColabCells(accountId, req);
     upsertColabSessionInStore(view);
     if (!silent) toast.ok("Notebook 单元格已保存");
@@ -1991,6 +2099,7 @@ export async function saveColabCells(accountId: number, req: ColabSaveCellsReque
 
 export async function runColabCell(accountId: number, req: ColabRunCellRequest) {
   try {
+    setLastColabAccountId(accountId);
     const res = await api.runColabCell(accountId, req);
     upsertColabSessionInStore(res.session);
     notifyEventsChanged();
@@ -2016,6 +2125,23 @@ export async function interruptColabSession(accountId: number) {
     return view;
   } catch (e) {
     toast.err(errText(e));
+    return null;
+  }
+}
+
+export async function inspectColabRuntime(accountId: number, silent = false) {
+  try {
+    const res = await api.inspectColabSession(accountId);
+    if (res.session) upsertColabSessionInStore(res.session);
+    await reloadAccountsQuiet();
+    if (!silent) {
+      if (res.has_runtime) toast.ok("已刷新云端实例运行实况");
+      else toast.info("该账号云端当前没有运行中的 GPU 实例");
+    }
+    return res;
+  } catch (e) {
+    if (!silent) toast.err(errText(e));
+    else console.warn("探测 Colab 云端实例实况失败:", e);
     return null;
   }
 }

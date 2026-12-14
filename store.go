@@ -299,6 +299,7 @@ CREATE TABLE IF NOT EXISTS colab_sessions (
 	checkpoint_dir TEXT    NOT NULL DEFAULT 'colab_checkpoints',
 	startup_code   TEXT    NOT NULL DEFAULT '',
 	cells_json     TEXT    NOT NULL DEFAULT '',
+	runtime_json   TEXT    NOT NULL DEFAULT '',
 	auto_resume    INTEGER NOT NULL DEFAULT 1,
 	created_at     INTEGER NOT NULL,
 	updated_at     INTEGER NOT NULL
@@ -339,6 +340,10 @@ func OpenStore(path string) (*Store, error) {
 		}
 	}
 	if err := addColumnIfMissing(db, "colab_sessions", "cells_json", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("升级数据库：%w", err)
+	}
+	if err := addColumnIfMissing(db, "colab_sessions", "runtime_json", `TEXT NOT NULL DEFAULT ''`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("升级数据库：%w", err)
 	}
