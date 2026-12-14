@@ -45,6 +45,7 @@ var (
 
 	// 可在单测中调小以毫秒级确定性验证蹲卡重试、心跳保活与断线自动续跑。
 	colabHuntRetryInterval = 75 * time.Second
+	colabNetRetryInterval  = 15 * time.Second
 	colabHeartbeatInterval = 45 * time.Second
 	colabReconnectDelay    = 5 * time.Second
 	minColabAutoResumeCU   = 2.0
@@ -757,7 +758,7 @@ func (m *colabRuntimeManager) acquireAndPrepareRuntime(ctx context.Context, live
 	cfg := m.liveConfig(live)
 	acc, st, g, accessToken, err := m.prepareAccountAuth(ctx, cfg.AccountID)
 	if err != nil {
-		return nil, false, err
+		return nil, isColabRetryableNetError(err), err
 	}
 	cli := newColabTunnelClient(g)
 	if detail, err := cli.fetchCCUInfo(ctx, accessToken); err == nil {
@@ -775,15 +776,15 @@ func (m *colabRuntimeManager) acquireAndPrepareRuntime(ctx context.Context, live
 	}
 	asgn, err := m.acquireTargetOrAssign(ctx, live, cli, accessToken, nbh, cfg)
 	if err != nil {
-		if errors.Is(err, errColabOutOfStock) {
+		if errors.Is(err, errColabOutOfStock) || isColabRetryableNetError(err) {
 			return nil, true, err
 		}
 		return nil, false, err
 	}
 	kernelID, err := m.acquireOrEnsureKernel(ctx, live, g, asgn.RuntimeProxyInfo.URL, asgn.RuntimeProxyInfo.Token)
 	if err != nil {
-		_ = cli.unassignRuntime(context.Background(), accessToken, asgn.Endpoint)
-		return nil, true, fmt.Errorf("%w（内核初始化超时：%v）", errColabOutOfStock, err)
+		// 绝不因内核握手超时或唤醒瞬时断网自动销毁已分配/已有 GPU，保留云端实例待下轮温和重连。
+		return nil, true, fmt.Errorf("云端实例 %s 内核暂未就绪，已保留 GPU 稍后自动重连（%v）", asgn.Endpoint, err)
 	}
 	attachURL := buildColabDirectAttachURL(cli.baseURL, asgn.Endpoint)
 	m.recordAssignedRuntime(live, asgn, kernelID, attachURL)
@@ -808,12 +809,14 @@ func (m *colabRuntimeManager) acquireTargetOrAssign(
 	if targetEp != "" {
 		m.setStatus(live, colabStatusStarting, fmt.Sprintf("正在绑定并接入指定实例 %s...", targetEp))
 		m.appendLog(live, "正在切换到指定云端实例："+targetEp)
-		if items, err := cli.listAssignments(ctx, accessToken); err == nil {
-			for _, it := range items {
-				if it.Endpoint == targetEp && it.RuntimeProxyInfo.URL != "" {
-					it.Adopted = true
-					return it, nil
-				}
+		items, err := cli.listAssignments(ctx, accessToken)
+		if err != nil {
+			return colabAssignment{}, err
+		}
+		for _, it := range items {
+			if it.Endpoint == targetEp && it.RuntimeProxyInfo.URL != "" {
+				it.Adopted = true
+				return it, nil
 			}
 		}
 		m.mu.Lock()
@@ -921,21 +924,30 @@ func (m *colabRuntimeManager) recordAssignedRuntime(live *colabLiveSession, asgn
 }
 
 func (m *colabRuntimeManager) waitHuntRetry(ctx context.Context, live *colabLiveSession, cause error) bool {
-	nextAt := time.Now().Add(colabHuntRetryInterval)
+	delay := colabHuntRetryInterval
+	isStock := errors.Is(cause, errColabOutOfStock)
+	if !isStock {
+		delay = colabNetRetryInterval
+	}
+	nextAt := time.Now().Add(delay)
 	m.mu.Lock()
 	live.attemptCount++
 	attempt := live.attemptCount
 	live.status = colabStatusHunting
 	live.nextRetryAt = nextAt.Unix()
 	live.lastError = cause.Error()
-	live.statusText = fmt.Sprintf("%s 暂缺，单号第 %d 次温和蹲卡重试中", live.cfg.GPU, attempt)
-	m.appendLogLocked(live, fmt.Sprintf("%s（第 %d 次重试，%s 后再试）", cause.Error(), attempt, colabHuntRetryInterval.Round(time.Second)))
+	if isStock {
+		live.statusText = fmt.Sprintf("%s 暂缺，单号第 %d 次温和蹲卡重试中", live.cfg.GPU, attempt)
+	} else {
+		live.statusText = fmt.Sprintf("网络/内核暂未就绪，第 %d 次自动重连中（保留 GPU）", attempt)
+	}
+	m.appendLogLocked(live, fmt.Sprintf("%s（第 %d 次重试，%s 后再试）", cause.Error(), attempt, delay.Round(time.Second)))
 	m.mu.Unlock()
 
 	select {
 	case <-ctx.Done():
 		return false
-	case <-time.After(colabHuntRetryInterval):
+	case <-time.After(delay):
 		return true
 	}
 }
@@ -1234,6 +1246,32 @@ func (m *colabRuntimeManager) runIdleHeartbeatLoop(ctx context.Context, live *co
 	}
 }
 
+func needsColabTokenRefresh(tokenFetched time.Time) bool {
+	if tokenFetched.IsZero() {
+		return true
+	}
+	if time.Since(tokenFetched) >= colabTokenRefreshAge {
+		return true
+	}
+	// 系统休眠期间单调时钟会暂停，Round(0) 剥离单调时钟以核对真实墙钟差值。
+	return time.Since(tokenFetched.Round(0)) >= colabTokenRefreshAge
+}
+
+func (m *colabRuntimeManager) refreshLoopAccessToken(ctx context.Context, st *colabLoopSessionState) (string, error) {
+	fresh, err := refreshColabAccessToken(ctx, st.g, st.acc.ColabRefreshToken)
+	if err != nil {
+		if errors.Is(err, ErrTokenRevoked) {
+			_ = m.app.store.SetColabRefreshToken(st.acc.ID, "")
+		}
+		return "", err
+	}
+	st.mu.Lock()
+	st.accessToken = fresh
+	st.tokenFetched = time.Now()
+	st.mu.Unlock()
+	return fresh, nil
+}
+
 func (m *colabRuntimeManager) heartbeatOnce(ctx context.Context, live *colabLiveSession, st *colabLoopSessionState) (bool, error) {
 	st.mu.Lock()
 	accessToken := st.accessToken
@@ -1241,21 +1279,29 @@ func (m *colabRuntimeManager) heartbeatOnce(ctx context.Context, live *colabLive
 	endpoint := st.assignment.Endpoint
 	st.mu.Unlock()
 
-	if time.Since(tokenFetched) >= colabTokenRefreshAge {
-		fresh, err := refreshColabAccessToken(ctx, st.g, st.acc.ColabRefreshToken)
+	if needsColabTokenRefresh(tokenFetched) {
+		fresh, err := m.refreshLoopAccessToken(ctx, st)
 		if err != nil {
 			if errors.Is(err, ErrTokenRevoked) {
-				_ = m.app.store.SetColabRefreshToken(st.acc.ID, "")
+				return false, err
 			}
 			return true, err
 		}
 		accessToken = fresh
-		st.mu.Lock()
-		st.accessToken = fresh
-		st.tokenFetched = time.Now()
-		st.mu.Unlock()
 	}
 	items, err := st.cli.listAssignments(ctx, accessToken)
+	if err != nil && errors.Is(err, ErrTokenRevoked) {
+		// 休眠唤醒后 access_token 可能先于本地计时过期，收到 401 时先用 refresh_token 刷新重试一次。
+		fresh, rerr := m.refreshLoopAccessToken(ctx, st)
+		if rerr != nil {
+			if errors.Is(rerr, ErrTokenRevoked) {
+				return false, rerr
+			}
+			return true, rerr
+		}
+		accessToken = fresh
+		items, err = st.cli.listAssignments(ctx, accessToken)
+	}
 	if err != nil {
 		if errors.Is(err, ErrTokenRevoked) {
 			return false, err
@@ -1269,9 +1315,15 @@ func (m *colabRuntimeManager) heartbeatOnce(ctx context.Context, live *colabLive
 			if it.RuntimeProxyInfo.Token != "" {
 				st.mu.Lock()
 				st.assignment.RuntimeProxyInfo.Token = it.RuntimeProxyInfo.Token
+				if it.RuntimeProxyInfo.URL != "" {
+					st.assignment.RuntimeProxyInfo.URL = it.RuntimeProxyInfo.URL
+				}
 				st.mu.Unlock()
 				m.mu.Lock()
 				live.proxyToken = it.RuntimeProxyInfo.Token
+				if it.RuntimeProxyInfo.URL != "" {
+					live.runtimeURL = it.RuntimeProxyInfo.URL
+				}
 				m.mu.Unlock()
 			}
 			break

@@ -396,6 +396,39 @@ func isColabTimeoutError(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+func isColabRetryableNetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrTokenRevoked) ||
+		errors.Is(err, errColabChallengeBlocked) ||
+		errors.Is(err, errColabTooManyAssignments) ||
+		errors.Is(err, errColabConcurrentLimit) {
+		return false
+	}
+	var he *colabHTTPError
+	if errors.As(err, &he) {
+		return he.status >= http.StatusInternalServerError || he.status == http.StatusTooManyRequests
+	}
+	var ge *googleError
+	if errors.As(err, &ge) {
+		return ge.status >= http.StatusInternalServerError || ge.status == http.StatusTooManyRequests
+	}
+	if isColabTimeoutError(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "连不上 Google") || strings.Contains(msg, "连接 Colab 失败")
+}
+
 func (c *colabTunnelClient) tryAdoptExistingGPU(ctx context.Context, accessToken, wantGPU string) (colabAssignment, bool) {
 	return c.tryAdoptExistingGPUExcluding(ctx, accessToken, wantGPU, nil)
 }

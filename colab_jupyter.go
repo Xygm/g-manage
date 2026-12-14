@@ -28,21 +28,21 @@ import (
 )
 
 const (
-	colabTCPDialTimeout      = 20 * time.Second
-	colabWSHandshakeTimeout  = 20 * time.Second
-	colabWSPingInterval      = 25 * time.Second
-	colabKernelBootRetries   = 3
-	colabKernelBootRetryWait = 1500 * time.Millisecond
-	colabKernelReadyTimeout  = 25 * time.Second
-	colabJupyterProtocolVer  = "5.3"
-	colabKernelNamePython3   = "python3"
-	colabDefaultBinMinBufs   = 2
-	colabV1BinMinParts       = 4
+	colabTCPDialTimeout     = 20 * time.Second
+	colabWSHandshakeTimeout = 20 * time.Second
+	colabWSPingInterval     = 25 * time.Second
+	colabKernelBootRetries  = 3
+	colabKernelReadyTimeout = 25 * time.Second
+	colabJupyterProtocolVer = "5.3"
+	colabKernelNamePython3  = "python3"
+	colabDefaultBinMinBufs  = 2
+	colabV1BinMinParts      = 4
 )
 
 var (
 	errColabKernelDisconnected = errors.New("Colab 云端内核连接已断开")
 	ansiEscapeRe               = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	colabKernelBootRetryWait   = 1500 * time.Millisecond
 	colabKernelReadyProbeWait  = 1500 * time.Millisecond
 	colabKernelIdleDrainWait   = 150 * time.Millisecond
 	colabExecCompanionGrace    = 10 * time.Second

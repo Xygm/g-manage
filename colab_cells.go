@@ -409,7 +409,7 @@ func (m *colabRuntimeManager) executeOneLiveCell(
 	m.mu.Unlock()
 	defer cellCancel()
 
-	err := m.execRichWithHeartbeat(cellCtx, live, st, code, jupyterOutputCallbacks{
+	cb := jupyterOutputCallbacks{
 		allowStdin:     true,
 		onLine:         func(line string) { m.appendCellOutput(live, cellID, line) },
 		onImage:        func(uri string) { m.appendCellImage(live, cellID, uri) },
@@ -417,10 +417,17 @@ func (m *colabRuntimeManager) executeOneLiveCell(
 		onInputRequest: func(reqCtx context.Context, prompt string, password bool) (string, error) {
 			return m.awaitCellInput(reqCtx, live, cellID, label, prompt, password)
 		},
-	})
+	}
+	err := m.execRichWithHeartbeat(cellCtx, live, st, code, cb)
 	m.mu.Lock()
 	interrupted := live.cellInterrupted
 	m.mu.Unlock()
+	if errors.Is(err, errColabKernelDisconnected) && cellCtx.Err() == nil && !interrupted {
+		err = m.recoverCellWatchLoop(cellCtx, live, st, label, cb)
+		m.mu.Lock()
+		interrupted = live.cellInterrupted
+		m.mu.Unlock()
+	}
 	m.finishCellRun(live, cellID, label, startTime, err, interrupted)
 	if interrupted && ctx.Err() == nil {
 		return errors.New("已手动中断当前单元格执行")

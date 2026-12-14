@@ -36,7 +36,11 @@ const (
 	colabReattachProcPrefix     = "[云端进程实况]"
 )
 
-var colabScriptPathRe = regexp.MustCompile(`[A-Za-z0-9_./-]+\.(?:py|sh)\b`)
+var (
+	colabScriptPathRe         = regexp.MustCompile(`[A-Za-z0-9_./-]+\.(?:py|sh)\b`)
+	colabSocketRecoverWait    = 3 * time.Second
+	colabSocketRecoverMaxWait = 30 * time.Second
+)
 
 type colabPersistedRuntime struct {
 	Endpoint     string          `json:"endpoint,omitempty"`
@@ -230,11 +234,32 @@ func (m *colabRuntimeManager) acquireOrEnsureKernel(
 	return ensureColabJupyterKernel(ctx, g, rtURL, rtToken)
 }
 
-func isColabKernelExplicitlyIdle(g *googleClient, runtimeBaseURL, proxyToken, kernelID string) bool {
+func probeColabKernelState(g *googleClient, runtimeBaseURL, proxyToken, kernelID string) string {
+	want := strings.TrimSpace(kernelID)
+	if want == "" {
+		return "gone"
+	}
 	checkCtx, cancel := context.WithTimeout(context.Background(), colabReattachIdleCheckWait)
 	defer cancel()
-	k, ok := findColabJupyterKernel(checkCtx, g, runtimeBaseURL, proxyToken, kernelID)
-	return ok && strings.EqualFold(strings.TrimSpace(k.ExecutionState), "idle")
+	endpoint := strings.TrimRight(strings.TrimSpace(runtimeBaseURL), "/") + "/api/kernels"
+	raw, status, err := doJupyterKernelReq(checkCtx, g, http.MethodGet, endpoint, proxyToken, nil)
+	if err != nil || status/100 != 2 {
+		return "unknown"
+	}
+	var list []jupyterKernelInfo
+	if json.Unmarshal(raw, &list) != nil {
+		return "unknown"
+	}
+	for _, k := range list {
+		if strings.TrimSpace(k.ID) == want {
+			return strings.ToLower(strings.TrimSpace(k.ExecutionState))
+		}
+	}
+	return "gone"
+}
+
+func isColabKernelExplicitlyIdle(g *googleClient, runtimeBaseURL, proxyToken, kernelID string) bool {
+	return probeColabKernelState(g, runtimeBaseURL, proxyToken, kernelID) == "idle"
 }
 
 func watchColabJupyterBusyKernel(
@@ -256,7 +281,10 @@ func watchColabJupyterBusyKernel(
 		colabClientAgentHeader: colabClientAgentValue,
 	})
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w：%v", errColabKernelDisconnected, err)
 	}
 	defer ws.Close()
 	stopCancel := context.AfterFunc(ctx, func() { _ = ws.Close() })
@@ -363,6 +391,58 @@ func (m *colabRuntimeManager) watchBusyKernelWithHeartbeat(
 	return err
 }
 
+func (m *colabRuntimeManager) recoverCellWatchLoop(
+	ctx context.Context,
+	live *colabLiveSession,
+	st *colabLoopSessionState,
+	label string,
+	cb jupyterOutputCallbacks,
+) error {
+	m.setStatus(live, colabStatusExecuting, fmt.Sprintf("本地连接中断，正在确认云端实例并重连 %s 原内核...", label))
+	m.appendLog(live, fmt.Sprintf("本地连接中断（可能由电脑休眠或网络切换导致），保留云端 GPU 并尝试重连 %s 原内核...", label))
+	wait := colabSocketRecoverWait
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		alive, hbErr := m.heartbeatOnce(ctx, live, st)
+		if errors.Is(hbErr, ErrTokenRevoked) {
+			return hbErr
+		}
+		if !alive {
+			return errColabKernelDisconnected
+		}
+		if hbErr == nil {
+			st.mu.Lock()
+			g, rtURL, rtToken, kid := st.g, st.assignment.RuntimeProxyInfo.URL, st.assignment.RuntimeProxyInfo.Token, st.kernelID
+			st.mu.Unlock()
+			switch probeColabKernelState(g, rtURL, rtToken, kid) {
+			case "idle":
+				m.appendLog(live, fmt.Sprintf("✓ 重连成功：%s 在休眠或断网期间已执行完成", label))
+				return nil
+			case "gone":
+				m.appendLog(live, fmt.Sprintf("云端原内核已退出或重启（GPU 实例仍保留），正在准备重新接入 %s...", label))
+				return errColabKernelDisconnected
+			}
+			m.setStatus(live, colabStatusExecuting, fmt.Sprintf("已重连云端运行中内核，正在继续接收 %s 实时输出...", label))
+			m.appendLog(live, fmt.Sprintf("↺ 已重新连回云端原内核，继续接收 %s 实时输出", label))
+			err := m.watchBusyKernelWithHeartbeat(ctx, live, st, cb)
+			if err == nil || ctx.Err() != nil || !errors.Is(err, errColabKernelDisconnected) {
+				return err
+			}
+			wait = colabSocketRecoverWait
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+		if wait < colabSocketRecoverMaxWait {
+			wait = min(wait*2, colabSocketRecoverMaxWait)
+		}
+	}
+}
+
 func (m *colabRuntimeManager) watchReattachedLiveCell(
 	ctx context.Context,
 	live *colabLiveSession,
@@ -397,7 +477,7 @@ func (m *colabRuntimeManager) watchReattachedLiveCell(
 	m.mu.Unlock()
 	m.flushPersistedRuntime(live)
 
-	err := m.watchBusyKernelWithHeartbeat(cellCtx, live, st, jupyterOutputCallbacks{
+	cb := jupyterOutputCallbacks{
 		allowStdin:     true,
 		onLine:         func(line string) { m.appendCellOutput(live, cellID, line) },
 		onImage:        func(uri string) { m.appendCellImage(live, cellID, uri) },
@@ -405,10 +485,17 @@ func (m *colabRuntimeManager) watchReattachedLiveCell(
 		onInputRequest: func(reqCtx context.Context, prompt string, password bool) (string, error) {
 			return m.awaitCellInput(reqCtx, live, cellID, label, prompt, password)
 		},
-	})
+	}
+	err := m.watchBusyKernelWithHeartbeat(cellCtx, live, st, cb)
 	m.mu.Lock()
 	interrupted := live.cellInterrupted
 	m.mu.Unlock()
+	if errors.Is(err, errColabKernelDisconnected) && cellCtx.Err() == nil && !interrupted {
+		err = m.recoverCellWatchLoop(cellCtx, live, st, label, cb)
+		m.mu.Lock()
+		interrupted = live.cellInterrupted
+		m.mu.Unlock()
+	}
 	m.finishCellRun(live, cellID, label, startTime, err, interrupted)
 	if interrupted && ctx.Err() == nil {
 		return errors.New("已手动中断当前单元格执行")

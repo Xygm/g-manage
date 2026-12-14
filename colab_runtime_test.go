@@ -42,9 +42,15 @@ type mockColabServer struct {
 	existingKernels     []jupyterKernelInfo
 	createdKernelCount  int
 	failCreateKernel    bool
-	noBrowserSessions   bool
-	reattachKernelID    string
-	reattachFinishCh    chan struct{}
+	noBrowserSessions      bool
+	reattachKernelID       string
+	reattachFinishCh       chan struct{}
+	versionedAccessTokens  bool
+	tokenIssueSeq          int
+	rejectAssignmentsToken string
+	failAssignmentsCount   int
+	dropFirstReattachWS    bool
+	reattachWSConnCount    int
 }
 
 func newMockColabServer(t *testing.T) *mockColabServer {
@@ -69,7 +75,7 @@ func (m *mockColabServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/tun/m/assign":
 		m.handleAssign(w, r)
 	case r.URL.Path == "/tun/m/assignments":
-		m.handleAssignments(w)
+		m.handleAssignments(w, r)
 	case strings.HasPrefix(r.URL.Path, "/tun/m/unassign/"):
 		m.handleUnassign(w, r)
 	case strings.HasPrefix(r.URL.Path, "/tun/m/credentials-propagation/"):
@@ -105,16 +111,23 @@ func (m *mockColabServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (m *mockColabServer) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
+	m.mu.Lock()
+	m.tokenIssueSeq++
+	tok := "mock-colab-access"
+	if m.versionedAccessTokens {
+		tok = fmt.Sprintf("mock-colab-access-%d", m.tokenIssueSeq)
+	}
+	m.mu.Unlock()
 	if r.FormValue("grant_type") == "authorization_code" {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"access_token":  "mock-colab-access",
+			"access_token":  tok,
 			"refresh_token": "mock-colab-refresh-new",
 			"expires_in":    3600,
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"access_token": "mock-colab-access",
+		"access_token": tok,
 		"expires_in":   3600,
 	})
 }
@@ -197,13 +210,26 @@ func (m *mockColabServer) handleAssign(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, ")]}'\n"+string(b))
 }
 
-func (m *mockColabServer) handleAssignments(w http.ResponseWriter) {
+func (m *mockColabServer) handleAssignments(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
+	if m.failAssignmentsCount > 0 {
+		m.failAssignmentsCount--
+		m.mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, "network waking up")
+		return
+	}
+	rejectTok := m.rejectAssignmentsToken
 	list := make([]colabAssignment, 0, len(m.activeAssignments))
 	for _, v := range m.activeAssignments {
 		list = append(list, v)
 	}
 	m.mu.Unlock()
+	if rejectTok != "" && r.Header.Get("Authorization") == "Bearer "+rejectTok {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, "access token expired during sleep")
+		return
+	}
 	b, _ := json.Marshal(map[string]any{"assignments": list})
 	_, _ = io.WriteString(w, ")]}'\n"+string(b))
 }
@@ -344,9 +370,29 @@ func (m *mockColabServer) handleKernelWS(w http.ResponseWriter, r *http.Request)
 	reattachDone := m.reattachFinishCh
 	m.mu.Unlock()
 	if reattachKid != "" && strings.Contains(r.URL.Path, reattachKid) {
+		m.mu.Lock()
+		m.reattachWSConnCount++
+		wsIdx := m.reattachWSConnCount
+		dropFirst := m.dropFirstReattachWS
+		m.mu.Unlock()
+		if dropFirst && wsIdx == 1 {
+			_ = writeUnmaskedServerFrame(conn, 0x1, mockJupyterJSON("iopub", "stream", "prev-cell", map[string]any{
+				"name": "stdout",
+				"text": "BEFORE_SLEEP_LINE\n",
+			}))
+			m.mu.Lock()
+			m.failAssignmentsCount = 1
+			m.rejectAssignmentsToken = fmt.Sprintf("mock-colab-access-%d", m.tokenIssueSeq)
+			m.mu.Unlock()
+			return
+		}
+		liveLine := "REATTACHED_WORKER_LIVE_LINE\n"
+		if dropFirst {
+			liveLine = "AFTER_WAKE_LIVE_LINE\n"
+		}
 		_ = writeUnmaskedServerFrame(conn, 0x1, mockJupyterJSON("iopub", "stream", "prev-cell", map[string]any{
 			"name": "stdout",
-			"text": "REATTACHED_WORKER_LIVE_LINE\n",
+			"text": liveLine,
 		}))
 		if reattachDone != nil {
 			<-reattachDone
@@ -603,17 +649,23 @@ func writeUnmaskedServerFrame(w io.Writer, opcode byte, payload []byte) error {
 func setupColabRuntimeTestEnv(t *testing.T, mock *mockColabServer) (*App, Account, http.Handler) {
 	t.Helper()
 	origBase, origTok, origUser, origPA := colabBaseURL, colabOAuthTokenURL, colabUserInfoURL, colabPABaseURL
-	origHunt, origHB, origReconn := colabHuntRetryInterval, colabHeartbeatInterval, colabReconnectDelay
+	origHunt, origNet, origHB, origReconn := colabHuntRetryInterval, colabNetRetryInterval, colabHeartbeatInterval, colabReconnectDelay
+	origRecWait, origRecMax, origBootWait := colabSocketRecoverWait, colabSocketRecoverMaxWait, colabKernelBootRetryWait
 	colabBaseURL = mock.srv.URL
 	colabOAuthTokenURL = mock.srv.URL + "/oauth/token"
 	colabUserInfoURL = mock.srv.URL + "/oauth/userinfo"
 	colabPABaseURL = mock.srv.URL
 	colabHuntRetryInterval = 30 * time.Millisecond
+	colabNetRetryInterval = 30 * time.Millisecond
 	colabHeartbeatInterval = 60 * time.Millisecond
 	colabReconnectDelay = 30 * time.Millisecond
+	colabSocketRecoverWait = 20 * time.Millisecond
+	colabSocketRecoverMaxWait = 50 * time.Millisecond
+	colabKernelBootRetryWait = 20 * time.Millisecond
 	t.Cleanup(func() {
 		colabBaseURL, colabOAuthTokenURL, colabUserInfoURL, colabPABaseURL = origBase, origTok, origUser, origPA
-		colabHuntRetryInterval, colabHeartbeatInterval, colabReconnectDelay = origHunt, origHB, origReconn
+		colabHuntRetryInterval, colabNetRetryInterval, colabHeartbeatInterval, colabReconnectDelay = origHunt, origNet, origHB, origReconn
+		colabSocketRecoverWait, colabSocketRecoverMaxWait, colabKernelBootRetryWait = origRecWait, origRecMax, origBootWait
 	})
 
 	a, h := newColabTestApp(t)
@@ -1502,6 +1554,126 @@ func TestColabReattachWorksWhenProbeFailsUnderHeavyLoadAndSupportsInterrupt(t *t
 	})
 	if afterStop.ActiveCellID != "" {
 		t.Fatalf("中断后应退出运行态并保留 GPU 实例，got active=%q status=%q", afterStop.ActiveCellID, afterStop.Status)
+	}
+	app2.colabManager().stopRunnerOnly(acc.ID)
+}
+
+func TestColabKernelInitFailureNeverUnassignsAdoptedOrNewGPU(t *testing.T) {
+	mock := newMockColabServer(t)
+	mock.failCreateKernel = true
+	mock.activeAssignments["gpu-a100-adopted-keep"] = colabAssignment{
+		Accelerator: colabGPUA100,
+		Endpoint:    "gpu-a100-adopted-keep",
+		Variant:     1,
+		RuntimeProxyInfo: colabRuntimeProxyInfo{
+			Token: "tok-keep", TokenExpiresInSeconds: 3600, URL: mock.srv.URL,
+		},
+	}
+
+	_, acc, h := setupColabRuntimeTestEnv(t, mock)
+	rec := doColabReq(h, http.MethodPost, "/api/colab/sessions/start", map[string]any{
+		"account_id":   acc.ID,
+		"gpu":          "A100",
+		"high_ram":     true,
+		"mount_drive":  false,
+		"auto_resume":  true,
+		"connect_only": true,
+	}, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start 失败 %d: %s", rec.Code, rec.Body.String())
+	}
+	_ = waitForSessionStatus(t, h, acc.ID, func(v ColabSessionView) bool {
+		return v.AttemptCount >= 2
+	})
+	mock.mu.Lock()
+	unassignedMid := append([]string(nil), mock.unassignedHistory...)
+	mock.failCreateKernel = false
+	mock.mu.Unlock()
+	if len(unassignedMid) != 0 {
+		t.Fatalf("内核初始化失败绝不得自动销毁已有云端 GPU，got unassigned=%v", unassignedMid)
+	}
+
+	running := waitForSessionStatus(t, h, acc.ID, func(v ColabSessionView) bool {
+		return v.Status == colabStatusRunning && v.Endpoint == "gpu-a100-adopted-keep"
+	})
+	mock.mu.Lock()
+	unassignedAfter := append([]string(nil), mock.unassignedHistory...)
+	mock.mu.Unlock()
+	if len(unassignedAfter) != 0 || running.Endpoint != "gpu-a100-adopted-keep" {
+		t.Fatalf("网络恢复后应无缝接入原 A100 且零释放，got ep=%q unassigned=%v", running.Endpoint, unassignedAfter)
+	}
+}
+
+func TestColabSleepWakeRecoversRunningCellAndRefreshes401Token(t *testing.T) {
+	mock := newMockColabServer(t)
+	finishCh := make(chan struct{})
+	var closeFinish sync.Once
+	t.Cleanup(func() { closeFinish.Do(func() { close(finishCh) }) })
+	mock.noBrowserSessions = true
+	mock.failCreateKernel = true
+	mock.versionedAccessTokens = true
+	mock.dropFirstReattachWS = true
+	mock.reattachKernelID = "headless-worker-kernel"
+	mock.reattachFinishCh = finishCh
+	mock.activeAssignments["gpu-a100-sleep-keep"] = colabAssignment{
+		Accelerator: colabGPUA100, Endpoint: "gpu-a100-sleep-keep", Variant: 1,
+		RuntimeProxyInfo: colabRuntimeProxyInfo{Token: "tok-sleep", TokenExpiresInSeconds: 3600, URL: mock.srv.URL},
+	}
+	mock.existingKernels = []jupyterKernelInfo{
+		{ID: "headless-worker-kernel", Name: "python3", ExecutionState: "busy", Connections: 0},
+	}
+
+	app1, acc, h := setupColabRuntimeTestEnv(t, mock)
+	cells := []ColabCellSpec{
+		{ID: "c1", Title: "单元格 1", Code: "print('init')"},
+		{ID: "c4", Title: "单元格 4", Code: "print('worker-sleep')"},
+	}
+	if rec := doColabReq(h, http.MethodPut, fmt.Sprintf("/api/colab/sessions/%d/cells", acc.ID), map[string]any{
+		"name": "sleep-nb", "gpu": "A100", "high_ram": true, "mount_drive": false, "auto_resume": true, "cells": cells,
+	}, true); rec.Code != http.StatusOK {
+		t.Fatalf("保存单元格失败 %d: %s", rec.Code, rec.Body.String())
+	}
+	rtSaved, _ := json.Marshal(colabPersistedRuntime{
+		Endpoint: "gpu-a100-sleep-keep", KernelID: "headless-worker-kernel", ActiveCellID: "c4",
+		Cells: []ColabCellView{
+			{ID: "c1", Title: "单元格 1", Code: cells[0].Code, Status: colabCellIdle},
+			{ID: "c4", Title: "单元格 4", Code: cells[1].Code, Status: colabCellRunning, Outputs: []string{"PREV_BOOT"}},
+		},
+	})
+	if err := app1.store.SaveColabSessionRuntimeJSON(acc.ID, string(rtSaved)); err != nil {
+		t.Fatalf("写入 runtime_json 失败: %v", err)
+	}
+
+	app2, h2 := makeAppHarnessFromStore(t, app1.store)
+	app2.resumePersistedColabSessions()
+
+	recovered := waitForSessionStatus(t, h2, acc.ID, func(v ColabSessionView) bool {
+		if v.Status != colabStatusExecuting || v.ActiveCellID != "c4" || len(v.Cells) != 2 {
+			return false
+		}
+		joined := strings.Join(v.Cells[1].Outputs, "\n")
+		return strings.Contains(joined, "BEFORE_SLEEP_LINE") && strings.Contains(joined, "AFTER_WAKE_LIVE_LINE")
+	})
+	if recovered.ReconnectCount != 0 || recovered.Endpoint != "gpu-a100-sleep-keep" {
+		t.Fatalf("休眠断网恢复应原地重连原内核而非拆会话重连，got reconn=%d ep=%q", recovered.ReconnectCount, recovered.Endpoint)
+	}
+	mock.mu.Lock()
+	unassigned := append([]string(nil), mock.unassignedHistory...)
+	issued := mock.tokenIssueSeq
+	mock.mu.Unlock()
+	if len(unassigned) != 0 || issued < 3 {
+		t.Fatalf("休眠唤醒 401 应刷新令牌且零释放 GPU，got unassigned=%v issued=%d", unassigned, issued)
+	}
+	if gotAcc, err := app1.store.GetAccount(acc.ID); err != nil || gotAcc.ColabRefreshToken == "" {
+		t.Fatalf("401 刷新成功后不得误清 refresh_token，got err=%v tok=%+v", err, gotAcc)
+	}
+
+	closeFinish.Do(func() { close(finishCh) })
+	doneView := waitForSessionStatus(t, h2, acc.ID, func(v ColabSessionView) bool {
+		return v.Status == colabStatusRunning && len(v.Cells) == 2 && v.Cells[1].Status == colabCellDone
+	})
+	if doneView.Endpoint != "gpu-a100-sleep-keep" {
+		t.Fatalf("恢复收流完成后应继续保持原 GPU，got %q", doneView.Endpoint)
 	}
 	app2.colabManager().stopRunnerOnly(acc.ID)
 }
